@@ -8,40 +8,145 @@ use std::time::{Duration, Instant};
 use tungstenite::{Message, stream::MaybeTlsStream};
 
 const API: &str = "https://discord.com/api/v10";
-const GATEWAY: &str = "wss://gateway.discord.gg/?v=10&encoding=json";
-// GUILDS | GUILD_MESSAGES | DIRECT_MESSAGES | MESSAGE_CONTENT (user tokens ignore this)
-const INTENTS: u64 = 1 | 512 | 4096 | 32768;
+const GATEWAY: &str = "wss://gateway.discord.gg/?v=10&encoding=json&compress=zlib-stream";
+// GUILDS | GUILD_VOICE_STATES | GUILD_MESSAGES | GUILD_MESSAGE_REACTIONS | GUILD_MESSAGE_TYPING | DIRECT_MESSAGES
+// | DIRECT_MESSAGE_REACTIONS | DIRECT_MESSAGE_TYPING | MESSAGE_CONTENT (bots only: user tokens get everything)
+const INTENTS: u64 = 1 | 128 | 512 | 1024 | 2048 | 4096 | 8192 | 16384 | 32768;
 
 pub struct Guild {
     pub id: String,
     pub name: String,
+    pub icon: String, // CDN URL, empty if the server has none
     pub channels: Vec<Channel>,
+    pub emojis: Vec<Emoji>,
 }
 
 pub struct Channel {
     pub id: String,
     pub name: String,
+    pub icon: String,    // DMs: the person's avatar or the group's icon; empty for server channels
+    pub user_id: String, // 1:1 DMs: who it's with, for their online status
+    pub voice: bool,     // a server voice channel: clicking joins it
+    pub members: usize,  // group DMs: how many people (us included); 0 otherwise
+}
+
+pub struct Emoji {
+    pub name: String,
+    pub code: String, // what goes in a message: <:name:id> or <a:name:id>
+    pub url: String,
+    pub link: String, // FakeNitro: the emoji as an image link, for where it can't be used
+    pub animated: bool,
 }
 
 pub struct Msg {
+    pub id: String,
     pub channel_id: String,
-    pub author: String,
+    pub author_id: String,
+    pub author: String,   // display name
+    pub username: String, // the @handle
+    pub avatar: String,   // CDN URL of the author's profile picture
     pub content: String,
-    pub time: String,
-    pub attachments: Vec<(String, String)>, // (filename, url)
+    pub raw: String, // the text as Discord has it (<@id> mentions): what editing starts from
+    pub when: i64, // unix seconds; formatted at display time (12/24-hour setting)
+    pub dm: bool,            // gateway messages: sent in a DM or group DM (REST history has no guild_id, so it says true)
+    pub mentioned: Vec<String>, // user ids @mentioned
+    pub media: Vec<Media>,
+    pub edited: bool,
+    pub deleted: bool,         // only kept (and shown) with MessageLogger
+    pub history: Vec<String>,  // earlier versions, kept with MessageLogger
+    pub reply: Option<(String, String)>, // the message this answers: (author, text)
+    pub reactions: Vec<Reaction>,
+    pub kind: u64, // Discord message type: 0/19/20/23 are normal; others are system lines ("started a call", …)
+}
+
+#[derive(Clone)]
+pub struct Reaction {
+    pub key: String,   // for the API: the emoji itself, or name:id for custom ones
+    pub emoji: String, // what to draw: the emoji, or :name: for custom ones
+    pub url: String,   // custom emoji picture; empty for Unicode
+    pub count: u32,
+    pub me: bool,
+}
+
+fn reaction_of(e: &Value) -> Reaction {
+    let (name, id) = (s(&e["name"]), e["id"].as_str());
+    match id {
+        Some(id) => Reaction { key: format!("{name}:{id}"), emoji: format!(":{name}:"), url: emoji_url(id, e["animated"].as_bool() == Some(true)), count: 0, me: false },
+        None => Reaction { key: name.clone(), emoji: name, url: String::new(), count: 0, me: false },
+    }
+}
+
+/// `<@id>` mentions become @name, using the people the message itself lists.
+fn name_mentions(content: &str, mentions: &Value) -> String {
+    let mut out = content.to_owned();
+    for u in mentions.as_array().into_iter().flatten() {
+        let (id, name) = (s(&u["id"]), user_name(u));
+        out = out.replace(&format!("<@{id}>"), &format!("@{name}")).replace(&format!("<@!{id}>"), &format!("@{name}"));
+    }
+    out
+}
+
+#[derive(Clone, Default)]
+pub struct Presence {
+    pub status: String,         // online / idle / dnd / offline
+    pub platforms: Vec<String>, // desktop / mobile / web, where they're signed in
+    pub activity: String,       // custom status, or "Playing …" / "Listening to …"
+}
+
+/// Something shown under a message's text. `w`/`h` are the source size, for the layout.
+pub enum Media {
+    Image { url: String, full: String, w: f32, h: f32, link: String }, // `full`: for the in-app viewer; `link`: "open in browser"
+    Video { thumb: String, src: String, w: f32, h: f32, link: String }, // src: the MP4 to play in place; empty: open link (YouTube & co.)
+    Voice { url: String, secs: f32, wave: Vec<u8> },
+    File { name: String, url: String, size: u64 },
+    Embed { site: String, title: String, url: String, desc: String, color: Option<u32>, thumb: String }, // link previews
+}
+
+pub struct Gif {
+    pub preview: String,
+    pub url: String, // sending this link makes Discord embed the GIF
+    pub w: f32,
+    pub h: f32,
+}
+
+/// Piece of text: plain text, a custom emoji, or a Unicode emoji (both drawn as images).
+#[derive(Debug, PartialEq)]
+pub enum Seg<'a> {
+    Text(&'a str),
+    Emoji { name: &'a str, url: String },
+    Unicode(&'a str),
 }
 
 pub enum Ev {
-    Ready { me: String, guilds: Vec<Guild> },
+    Ready { me: String, me_id: String, avatar: String, status: String, nitro: bool, guilds: Vec<Guild>, presences: Vec<(String, Presence)> },
+    Presence(String, Presence), // user id
     Guild(Guild),
     Message(Msg),
+    Edit { channel_id: String, id: String, content: Option<(String, String)>, media: Option<Vec<Media>> }, // (shown, raw); None: unchanged
+    Delete { channel_id: String, id: String },
     History(String, Vec<Msg>),
     Status(String),
+    Log(String), // diagnostics: written to dancord.log only
     AuthFailed,
     Token(String),              // a login method produced a token
     Mfa(String),                // email login needs a 2FA code; holds the ticket
     Qr(usize, Vec<bool>),       // QR code to show: width, dark modules
     QrUser(String),             // QR scanned, waiting for confirmation on the phone
+    Gifs(Vec<Gif>),             // GIF search results
+    // calls
+    Users(Vec<(String, String, String)>), // (id, name, avatar) of people we may need to show
+    VoiceState { user_id: String, channel_id: Option<String>, session_id: String, flags: VoiceFlags }, // channel None: left
+    StreamCreate { key: String, rtc_server_id: String },          // a Go Live stream we start or watch has a media server
+    StreamServer { key: String, endpoint: String, token: String },
+    StreamDelete(String),
+    VoiceServer { token: String, endpoint: String, server_id: String },         // where to connect for our call
+    Call { channel_id: String, ringing: Vec<String> }, // a DM call started or changed; `ringing`: whose phone rings
+    CallEnd(String),
+    Older(String, Vec<Msg>),                          // earlier history, to put before what is loaded
+    Profile(Profile),
+    DmOpened(Channel),
+    Typing { channel_id: String, user_id: String },
+    React { channel_id: String, message_id: String, user_id: String, reaction: Reaction, add: bool },
 }
 
 pub type Ws = tungstenite::WebSocket<MaybeTlsStream<std::net::TcpStream>>;
@@ -68,25 +173,193 @@ fn user_name(u: &Value) -> String {
     u["global_name"].as_str().or(u["username"].as_str()).unwrap_or("?").to_owned()
 }
 
+/// The user's profile picture, or Discord's default one when they have none.
+fn avatar_url(u: &Value) -> String {
+    let id = s(&u["id"]);
+    if let Some(hash) = u["avatar"].as_str() {
+        return format!("https://cdn.discordapp.com/avatars/{id}/{hash}.png?size=64"); // .png also works for animated ones
+    }
+    // new usernames: (id >> 22) % 6; legacy "name#1234": discriminator % 5
+    let n = match s(&u["discriminator"]).parse::<u64>() {
+        Ok(d) if d != 0 => d % 5,
+        _ => (id.parse::<u64>().unwrap_or(0) >> 22) % 6,
+    };
+    format!("https://cdn.discordapp.com/embed/avatars/{n}.png")
+}
+
 fn parse_msg(v: &Value) -> Msg {
-    let time = chrono::DateTime::parse_from_rfc3339(v["timestamp"].as_str().unwrap_or_default())
-        .map(|t| t.with_timezone(&chrono::Local).format("%b %d %H:%M").to_string())
-        .unwrap_or_default();
-    let attachments = v["attachments"].as_array().into_iter().flatten()
-        .map(|a| (s(&a["filename"]), s(&a["url"])))
-        .collect();
-    Msg { channel_id: s(&v["channel_id"]), author: user_name(&v["author"]), content: s(&v["content"]), time, attachments }
+    let when = chrono::DateTime::parse_from_rfc3339(v["timestamp"].as_str().unwrap_or_default()).map_or(0, |t| t.timestamp());
+    let (content, media) = parse_body(v);
+    let r = &v["referenced_message"];
+    let reply = r.is_object().then(|| (user_name(&r["author"]), name_mentions(&s(&r["content"]), &r["mentions"])));
+    let reactions = v["reactions"].as_array().into_iter().flatten().map(|x| Reaction {
+        count: x["count"].as_u64().unwrap_or(1) as u32, me: x["me"].as_bool() == Some(true), ..reaction_of(&x["emoji"])
+    }).collect();
+    Msg { id: s(&v["id"]), channel_id: s(&v["channel_id"]), author_id: s(&v["author"]["id"]), author: user_name(&v["author"]),
+        username: s(&v["author"]["username"]), avatar: avatar_url(&v["author"]), content: name_mentions(&content, &v["mentions"]), raw: s(&v["content"]), when, media,
+        dm: v["guild_id"].is_null(), mentioned: v["mentions"].as_array().into_iter().flatten().map(|u| s(&u["id"])).collect(),
+        edited: !v["edited_timestamp"].is_null(), deleted: false, history: Vec::new(), reply, reactions, kind: v["type"].as_u64().unwrap_or(0) }
+}
+
+/// A message's text and its attachments + embeds.
+fn parse_body(v: &Value) -> (String, Vec<Media>) {
+    let mut content = s(&v["content"]);
+    let mut media: Vec<Media> = v["attachments"].as_array().into_iter().flatten().map(parse_attachment).collect();
+    for e in v["embeds"].as_array().into_iter().flatten() {
+        if let Some(m) = parse_embed(e) {
+            if matches!(e["type"].as_str(), Some("gifv" | "image")) && content.trim() == s(&e["url"]) { content.clear(); } // the link is the picture
+            media.push(m);
+        }
+    }
+    (content, media)
+}
+
+/// MESSAGE_UPDATE can be partial (e.g. only embeds resolved later); missing parts stay as they were.
+fn parse_edit(d: &Value) -> Ev {
+    let (content, media) = parse_body(d);
+    Ev::Edit {
+        channel_id: s(&d["channel_id"]), id: s(&d["id"]),
+        content: d.get("content").map(|_| (name_mentions(&content, &d["mentions"]), s(&d["content"]))), // a real edit: Discord sends the new text
+        media: (d.get("embeds").is_some() || d.get("attachments").is_some()).then_some(media),
+    }
+}
+
+fn dims(v: &Value) -> (f32, f32) {
+    (v["width"].as_f64().unwrap_or(400.0) as f32, v["height"].as_f64().unwrap_or(300.0) as f32)
+}
+
+/// Display size: the source scaled down (never up) to fit 400×300.
+pub fn fit(w: f32, h: f32) -> (f32, f32) {
+    let k = (400.0 / w).min(300.0 / h).min(1.0);
+    ((w * k).max(1.0), (h * k).max(1.0))
+}
+
+fn with_query(url: &str, q: &str) -> String {
+    format!("{url}{}{q}", if url.contains('?') { '&' } else { '?' })
+}
+
+/// Discord's media proxy resizes on request; fetching at display size keeps big photos out of memory.
+fn sized(proxy_url: &str, w: f32, h: f32) -> String {
+    let (dw, dh) = fit(w, h);
+    with_query(proxy_url, &format!("width={}&height={}", (dw * 2.0) as u32, (dh * 2.0) as u32)) // 2× for high-DPI screens
+}
+
+fn parse_attachment(a: &Value) -> Media {
+    let (url, proxy, kind) = (s(&a["url"]), s(&a["proxy_url"]), s(&a["content_type"]));
+    let (w, h) = dims(a);
+    if a["flags"].as_u64().unwrap_or(0) & 8192 != 0 || a["waveform"].is_string() { // IS_VOICE_MESSAGE
+        use base64::Engine;
+        let wave = base64::engine::general_purpose::STANDARD.decode(s(&a["waveform"])).unwrap_or_default();
+        return Media::Voice { url, secs: a["duration_secs"].as_f64().unwrap_or(0.0) as f32, wave };
+    }
+    match kind.split('/').next() {
+        Some("image") if kind == "image/gif" => Media::Image { url: proxy.clone(), full: proxy, w, h, link: url }, // resizing would drop the animation
+        Some("image") => Media::Image { url: sized(&proxy, w, h), full: proxy, w, h, link: url },
+        Some("video") => Media::Video { thumb: with_query(&proxy, "format=jpeg"), src: url.clone(), w, h, link: url }, // the proxy serves a frame
+        _ => Media::File { name: s(&a["filename"]), url, size: a["size"].as_u64().unwrap_or(0) },
+    }
+}
+
+fn parse_embed(e: &Value) -> Option<Media> {
+    let link = s(&e["url"]);
+    let thumb = &e["thumbnail"];
+    let (w, h) = dims(if e["video"].is_object() { &e["video"] } else { thumb });
+    match e["type"].as_str()? {
+        "image" => Some(Media::Image { url: sized(&s(&thumb["proxy_url"]), w, h), full: s(&thumb["proxy_url"]), w, h, link }),
+        "gifv" => Some(match gif_of(&s(&e["video"]["url"])) {
+            Some(url) => Media::Image { full: url.clone(), url, w, h, link },
+            None => Media::Video { thumb: s(&thumb["proxy_url"]), src: s(&e["video"]["url"]), w, h, link },
+        }),
+        "video" if thumb.is_object() => Some(Media::Video { thumb: s(&thumb["proxy_url"]), src: String::new(), w, h, link }), // YouTube & co.
+        "rich" | "link" | "article" if e["title"].is_string() || e["description"].is_string() => Some(Media::Embed {
+            site: s(&e["provider"]["name"]), title: s(&e["title"]), url: link, desc: s(&e["description"]),
+            color: e["color"].as_u64().map(|c| c as u32), thumb: s(&thumb["proxy_url"]),
+        }),
+        _ => None,
+    }
+}
+
+/// Tenor and Giphy serve each clip as a GIF too, which egui can animate (it can't play their MP4).
+// shortcut: relies on their URL schemes; anything else (or a changed scheme) gets a still thumbnail instead.
+fn gif_of(mp4: &str) -> Option<String> {
+    if mp4.contains("tenor.com/") && mp4.contains("AAAPo/") {
+        return Some(mp4.replacen("AAAPo/", "AAAAC/", 1).replace(".mp4", ".gif"));
+    }
+    (mp4.contains("giphy.com/") && mp4.ends_with(".mp4")).then(|| mp4.replace(".mp4", ".gif"))
+}
+
+fn emoji_url(id: &str, animated: bool) -> String {
+    format!("https://cdn.discordapp.com/emojis/{id}.{}?size=48", if animated { "gif" } else { "png" })
+}
+
+/// The Twemoji picture for one grapheme, if it's an emoji. Digits, ©, ™ and the like stay text.
+pub fn twemoji(g: &str) -> Option<&'static [u8]> {
+    use twemoji_assets::png::PngTwemojiAsset;
+    let pictographic = g.chars().any(|c| c as u32 >= 0x1F000 || c == '\u{FE0F}' || ('\u{2300}'..='\u{2BFF}').contains(&c));
+    if !pictographic { return None; }
+    let asset = PngTwemojiAsset::from_emoji(g).or_else(|| PngTwemojiAsset::from_emoji(&g.replace('\u{FE0F}', "")))?;
+    Some(**asset)
+}
+
+/// Splits plain text into text runs and Unicode emoji.
+fn push_text<'a>(out: &mut Vec<Seg<'a>>, t: &'a str) {
+    use unicode_segmentation::UnicodeSegmentation;
+    let mut start = 0;
+    for (i, g) in t.grapheme_indices(true) { // keeps 👨‍👩‍👧, flags and skin tones as one emoji
+        if twemoji(g).is_some() {
+            if start < i { out.push(Seg::Text(&t[start..i])); }
+            out.push(Seg::Unicode(g));
+            start = i + g.len();
+        }
+    }
+    if start < t.len() { out.push(Seg::Text(&t[start..])); }
+}
+
+/// Splits text into plain runs, custom emoji codes (`<:name:id>`, `<a:name:id>`) and Unicode emoji.
+pub fn segments(text: &str) -> Vec<Seg<'_>> {
+    fn emoji_at(s: &str) -> Option<(usize, Seg<'_>)> {
+        let (animated, body) = match s.strip_prefix("<a:") { Some(b) => (true, b), None => (false, s.strip_prefix("<:")?) };
+        let end = body.find('>')?;
+        let (name, id) = body[..end].split_once(':')?;
+        let ok = !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            && !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit());
+        ok.then(|| (s.len() - body.len() + end + 1, Seg::Emoji { name, url: emoji_url(id, animated) }))
+    }
+    let (mut out, mut pending, mut i) = (Vec::new(), 0, 0);
+    while let Some(off) = text[i..].find('<') {
+        let at = i + off;
+        match emoji_at(&text[at..]) {
+            Some((len, seg)) => {
+                if pending < at { push_text(&mut out, &text[pending..at]); }
+                out.push(seg);
+                (i, pending) = (at + len, at + len);
+            }
+            None => i = at + 1,
+        }
+    }
+    if pending < text.len() { push_text(&mut out, &text[pending..]); }
+    out
 }
 
 fn parse_guild(v: &Value) -> Option<Guild> {
     let name = v["name"].as_str().or(v["properties"]["name"].as_str())?; // unavailable guilds have no name
     let mut chans: Vec<&Value> = v["channels"].as_array().into_iter().flatten()
-        .filter(|c| matches!(c["type"].as_u64(), Some(0 | 5))) // text + announcement
+        .filter(|c| matches!(c["type"].as_u64(), Some(0 | 2 | 5))) // text, voice, announcement
         .collect();
     // shortcut: ignores categories and permission overwrites; hidden channels show and 403 on open.
     chans.sort_by_key(|c| c["position"].as_i64());
-    let channels = chans.iter().map(|c| Channel { id: s(&c["id"]), name: format!("# {}", s(&c["name"])) }).collect();
-    Some(Guild { id: s(&v["id"]), name: name.to_owned(), channels })
+    let channels = chans.iter().map(|c| {
+        let voice = c["type"].as_u64() == Some(2);
+        Channel { id: s(&c["id"]), name: format!("{} {}", if voice { "🔊" } else { "#" }, s(&c["name"])), icon: String::new(), user_id: String::new(), voice, members: 0 }
+    }).collect();
+    let emojis = v["emojis"].as_array().into_iter().flatten().filter(|e| e["available"].as_bool() != Some(false)).map(|e| {
+        let (name, id, animated) = (s(&e["name"]), s(&e["id"]), e["animated"].as_bool() == Some(true));
+        Emoji { code: format!("<{}:{name}:{id}>", if animated { "a" } else { "" }), url: emoji_url(&id, animated),
+            link: format!("https://cdn.discordapp.com/emojis/{id}.{}?size=48&name={name}", if animated { "gif" } else { "webp" }), name, animated }
+    }).collect();
+    let icon = v["icon"].as_str().or(v["properties"]["icon"].as_str())
+        .map_or(String::new(), |h| format!("https://cdn.discordapp.com/icons/{}/{h}.png?size=96", s(&v["id"])));
+    Some(Guild { id: s(&v["id"]), name: name.to_owned(), icon, channels, emojis })
 }
 
 fn parse_dms(d: &Value) -> Guild {
@@ -99,15 +372,121 @@ fn parse_dms(d: &Value) -> Guild {
             let users: Vec<String> = c["recipients"].as_array().into_iter().flatten().map(user_name).collect();
             name = if users.is_empty() { "DM".into() } else { users.join(", ") };
         }
-        Channel { id: s(&c["id"]), name }
+        let people: Vec<&Value> = c["recipients"].as_array().into_iter().flatten().collect();
+        let (icon, user_id) = match (c["icon"].as_str(), people.as_slice()) {
+            (Some(h), _) => (format!("https://cdn.discordapp.com/channel-icons/{}/{h}.png?size=64", s(&c["id"])), String::new()), // group icon
+            (None, [one]) => (avatar_url(one), s(&one["id"])), // 1:1 DM: their picture and status
+            _ => (String::new(), String::new()), // group without an icon: initials
+        };
+        let members = if c["type"].as_u64() == Some(3) { people.len() + 1 } else { 0 };
+        Channel { id: s(&c["id"]), name, icon, user_id, voice: false, members }
     }).collect();
-    Guild { id: "@me".into(), name: "Direct Messages".into(), channels }
+    Guild { id: "@me".into(), name: "Direct Messages".into(), icon: String::new(), channels, emojis: Vec::new() }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub struct VoiceFlags {
+    pub muted: bool,
+    pub deaf: bool,
+    pub streaming: bool, // Go Live
+}
+
+/// Who's in a server's voice channels (from READY / GUILD_CREATE), plus their names when the member is included.
+fn guild_voice(g: &Value, send: &impl Fn(Ev)) {
+    let states = g["voice_states"].as_array().into_iter().flatten();
+    let people: Vec<(String, String, String)> = states.clone().filter(|v| v["member"]["user"].is_object())
+        .map(|v| { let u = &v["member"]["user"]; (s(&u["id"]), user_name(u), avatar_url(u)) }).collect();
+    if !people.is_empty() { send(Ev::Users(people)); }
+    for v in states { send(voice_state(v)); }
+}
+
+/// Go Live stream keys: `guild:<guild>:<channel>:<user>`, or `call:<channel>:<user>` in DMs.
+pub fn stream_key(guild: Option<&str>, channel: &str, user: &str) -> String {
+    match guild { Some(g) => format!("guild:{g}:{channel}:{user}"), None => format!("call:{channel}:{user}") }
+}
+
+/// Gateway op 18: start a Go Live stream in the call we're in; op 22 unpauses it.
+pub fn stream_create_cmds(guild: Option<&str>, channel: &str, key: &str) -> [String; 2] {
+    [json!({"op": 18, "d": {"type": if guild.is_some() { "guild" } else { "call" }, "guild_id": guild, "channel_id": channel, "preferred_region": null}}).to_string(),
+     json!({"op": 22, "d": {"stream_key": key, "paused": false}}).to_string()]
+}
+
+/// Op 13: "is there a call in this DM?"; answered with CALL_CREATE if there is.
+pub fn call_connect_cmd(channel: &str) -> String { json!({"op": 13, "d": {"channel_id": channel}}).to_string() }
+
+/// Op 20: watch someone's stream. Op 19: stop streaming or watching.
+pub fn stream_watch_cmd(key: &str) -> String { json!({"op": 20, "d": {"stream_key": key}}).to_string() }
+pub fn stream_delete_cmd(key: &str) -> String { json!({"op": 19, "d": {"stream_key": key}}).to_string() }
+
+fn voice_state(d: &Value) -> Ev {
+    let on = |k: &str| d[k].as_bool() == Some(true);
+    Ev::VoiceState { user_id: s(&d["user_id"]), channel_id: d["channel_id"].as_str().map(str::to_owned), session_id: s(&d["session_id"]),
+        flags: VoiceFlags { muted: on("self_mute") || on("mute"), deaf: on("self_deaf") || on("deaf"), streaming: on("self_stream") } }
+}
+
+/// Everyone READY tells us about by name: DM recipients and the `users` list.
+fn ready_users(d: &Value) -> Vec<(String, String, String)> {
+    let dm_people = d["private_channels"].as_array().into_iter().flatten().flat_map(|c| c["recipients"].as_array().into_iter().flatten());
+    d["users"].as_array().into_iter().flatten().chain(dm_people).map(|u| (s(&u["id"]), user_name(u), avatar_url(u))).collect()
+}
+
+/// (user id, status) from a presence object; READY's merged lists use `user_id` instead of `user.id`.
+fn presence(p: &Value) -> Option<(String, Presence)> {
+    let id = p["user"]["id"].as_str().or(p["user_id"].as_str())?;
+    let platforms = p["client_status"].as_object().map(|m| m.keys().cloned().collect()).unwrap_or_default();
+    Some((id.to_owned(), Presence { status: p["status"].as_str().unwrap_or("offline").to_owned(), platforms, activity: activity(&p["activities"]) }))
+}
+
+/// What someone is up to, Discord-style: their custom status, else "Playing Rocket League" and so on.
+fn activity(list: &Value) -> String {
+    let acts: Vec<&Value> = list.as_array().into_iter().flatten().collect();
+    if let Some(c) = acts.iter().find(|a| a["type"].as_u64() == Some(4)) {
+        let text = s(&c["state"]).replace(char::is_control, " "); // one line in lists
+        let emoji = c["emoji"]["id"].is_null().then(|| s(&c["emoji"]["name"])).unwrap_or_default(); // Unicode emoji only
+        let custom = format!("{emoji} {text}").trim().to_owned();
+        if !custom.is_empty() { return custom; }
+    }
+    acts.iter().find(|a| a["type"].as_u64() != Some(4)).map_or(String::new(), |a| {
+        let name = s(&a["name"]);
+        match a["type"].as_u64() { Some(1) => format!("Streaming {name}"), Some(2) => format!("Listening to {name}"),
+            Some(3) => format!("Watching {name}"), Some(5) => format!("Competing in {name}"), _ => format!("Playing {name}") }
+    })
+}
+
+/// Friends' and server members' statuses as READY lists them (older and newer layouts both).
+// shortcut: big servers only send presences for members Discord deems relevant; others show no dot.
+fn ready_presences(d: &Value) -> Vec<(String, Presence)> {
+    let list = |v: &Value| v.as_array().cloned().unwrap_or_default();
+    let mut all = list(&d["presences"]);
+    all.extend(list(&d["merged_presences"]["friends"]));
+    for g in list(&d["merged_presences"]["guilds"]).iter().chain(list(&d["guilds"]).iter().map(|g| &g["presences"])) {
+        all.extend(list(g));
+    }
+    all.iter().filter_map(presence).collect()
 }
 
 /// Runs forever on its own thread, reconnecting on errors. Stops only on auth failure.
-pub fn run_gateway(token: String, tx: Sender<Ev>, ctx: Context) {
+/// `cmds`: raw gateway payloads to send (voice state updates for calls).
+/// What READY says about us, our servers and DMs, as UI events.
+fn ready_events(d: &Value) -> [Ev; 2] {
+    let mut guilds = vec![parse_dms(d)];
+    guilds.extend(d["guilds"].as_array().into_iter().flatten().filter_map(parse_guild));
+    let status = d["user_settings"]["status"].as_str().or(d["sessions"][0]["status"].as_str()).unwrap_or("online").to_owned();
+    [Ev::Ready { me: user_name(&d["user"]), me_id: s(&d["user"]["id"]), avatar: avatar_url(&d["user"]), status,
+        nitro: d["user"]["premium_type"].as_u64().unwrap_or(0) > 0, guilds, presences: ready_presences(d) },
+     Ev::Users(ready_users(d))]
+}
+
+/// `cache`: where the last READY is kept. It's shown straight away (Discord takes a second or two to
+/// send a fresh one) and replaced when that arrives; voice states aren't replayed, they'd be stale.
+pub fn run_gateway(token: String, tx: Sender<Ev>, ctx: Context, cmds: std::sync::mpsc::Receiver<String>, cache: Option<std::path::PathBuf>) {
+    if let Some(d) = cache.as_ref().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice::<Value>(&b).ok()) {
+        for ev in ready_events(&d) { let _ = tx.send(ev); }
+        ctx.request_repaint();
+    }
+    let cache = cache.as_deref();
     loop {
-        match session(&token, &tx, &ctx) {
+        match session(&token, &tx, &ctx, &cmds, cache) {
             Ok(()) => return,
             Err(e) => { let _ = tx.send(Ev::Status(format!("Disconnected ({e}), reconnecting…"))); ctx.request_repaint(); }
         }
@@ -115,13 +494,14 @@ pub fn run_gateway(token: String, tx: Sender<Ev>, ctx: Context) {
     }
 }
 
-fn session(token: &str, tx: &Sender<Ev>, ctx: &Context) -> Result<(), Box<dyn std::error::Error>> {
+fn session(token: &str, tx: &Sender<Ev>, ctx: &Context, cmds: &std::sync::mpsc::Receiver<String>, cache: Option<&std::path::Path>) -> Result<(), Box<dyn std::error::Error>> {
     let send = |ev| { let _ = tx.send(ev); ctx.request_repaint(); };
     // READY lists every guild and can exceed tungstenite's 16 MiB frame default on big accounts.
     let limits = tungstenite::protocol::WebSocketConfig::default()
         .max_frame_size(Some(256 << 20)).max_message_size(Some(256 << 20));
     let (mut ws, _) = tungstenite::client::connect_with_config(GATEWAY, Some(limits), 3)?;
-    let hello: Value = serde_json::from_str(ws.read()?.to_text()?)?;
+    let mut z = flate2::write::ZlibDecoder::new(Vec::new()); // one inflater for the whole connection
+    let hello: Value = serde_json::from_str(&inflate(&mut z, &ws.read()?.into_data())?.ok_or("HELLO split across messages")?)?;
     let interval = Duration::from_millis(hello["d"]["heartbeat_interval"].as_u64().unwrap_or(41_250));
     set_read_timeout(&mut ws)?;
     let identify = json!({"op": 2, "d": {"token": token, "intents": INTENTS,
@@ -136,8 +516,16 @@ fn session(token: &str, tx: &Sender<Ev>, ctx: &Context) -> Result<(), Box<dyn st
             ws.send(Message::text(json!({"op": 1, "d": seq}).to_string()))?;
             next_beat = Instant::now() + interval;
         }
+        loop {
+            match cmds.try_recv() {
+                Ok(cmd) => ws.send(Message::text(cmd))?,
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => { let _ = ws.close(None); return Ok(()); } // the app logged out
+            }
+        }
         let text = match ws.read() {
-            Ok(Message::Text(t)) => t,
+            Ok(Message::Binary(b)) => match inflate(&mut z, &b)? { Some(t) => t, None => continue }, // rest of the payload to come
+            Ok(Message::Text(t)) => t.to_string(),
             Ok(Message::Close(f)) => {
                 if f.as_ref().is_some_and(|f| u16::from(f.code) == 4004) {
                     send(Ev::AuthFailed);
@@ -156,12 +544,44 @@ fn session(token: &str, tx: &Sender<Ev>, ctx: &Context) -> Result<(), Box<dyn st
                 let d = &v["d"];
                 match v["t"].as_str() {
                     Some("READY") => {
-                        let mut guilds = vec![parse_dms(d)];
-                        guilds.extend(d["guilds"].as_array().into_iter().flatten().filter_map(parse_guild));
-                        send(Ev::Ready { me: user_name(&d["user"]), guilds });
+                        // Discord only tells us about running DM calls when asked (op 13, as its own client does per DM)
+                        let evs = ready_events(d);
+                        if let Ev::Ready { guilds, .. } = &evs[0] {
+                            for c in guilds[0].channels.iter().take(20) { ws.send(Message::text(call_connect_cmd(&c.id)))?; }
+                        }
+                        // a failed send means the app logged out meanwhile: don't write its account back to disk
+                        if !evs.into_iter().all(|ev| tx.send(ev).is_ok()) { return Ok(()); }
+                        ctx.request_repaint();
+                        for g in d["guilds"].as_array().into_iter().flatten() { guild_voice(g, &send); }
+                        if let Some(p) = cache { let _ = std::fs::write(p, d.to_string()); } // shown at the next launch while this one loads
                     }
-                    Some("GUILD_CREATE") => if let Some(g) = parse_guild(d) { send(Ev::Guild(g)) },
+                    Some("GUILD_CREATE") => {
+                        for p in d["presences"].as_array().into_iter().flatten().filter_map(presence) { send(Ev::Presence(p.0, p.1)); }
+                        guild_voice(d, &send);
+                        if let Some(g) = parse_guild(d) { send(Ev::Guild(g)) }
+                    }
+                    Some("PRESENCE_UPDATE") => if let Some((id, st)) = presence(d) { send(Ev::Presence(id, st)) },
+                    Some("VOICE_STATE_UPDATE") => send(voice_state(d)),
+                    Some("VOICE_SERVER_UPDATE") => send(Ev::VoiceServer {
+                        token: s(&d["token"]), endpoint: s(&d["endpoint"]),
+                        server_id: d["guild_id"].as_str().or(d["channel_id"].as_str()).unwrap_or_default().to_owned(), // DMs: the channel
+                    }),
+                    Some("CALL_CREATE" | "CALL_UPDATE") => {
+                        for vs in d["voice_states"].as_array().into_iter().flatten() { send(voice_state(vs)); }
+                        let ringing = d["ringing"].as_array().into_iter().flatten().filter_map(|r| r.as_str().map(str::to_owned)).collect();
+                        send(Ev::Call { channel_id: s(&d["channel_id"]), ringing });
+                    }
+                    Some("CALL_DELETE") => send(Ev::CallEnd(s(&d["channel_id"]))),
+                    Some("STREAM_CREATE") => send(Ev::StreamCreate { key: s(&d["stream_key"]), rtc_server_id: s(&d["rtc_server_id"]) }),
+                    Some("STREAM_SERVER_UPDATE") => send(Ev::StreamServer { key: s(&d["stream_key"]), endpoint: s(&d["endpoint"]), token: s(&d["token"]) }),
+                    Some("STREAM_DELETE") => send(Ev::StreamDelete(s(&d["stream_key"]))),
                     Some("MESSAGE_CREATE") => send(Ev::Message(parse_msg(d))),
+                    Some("MESSAGE_UPDATE") => send(parse_edit(d)),
+                    Some("MESSAGE_DELETE") => send(Ev::Delete { channel_id: s(&d["channel_id"]), id: s(&d["id"]) }),
+                    Some("TYPING_START") => send(Ev::Typing { channel_id: s(&d["channel_id"]), user_id: s(&d["user_id"]) }),
+                    Some(t @ ("MESSAGE_REACTION_ADD" | "MESSAGE_REACTION_REMOVE")) => send(Ev::React {
+                        channel_id: s(&d["channel_id"]), message_id: s(&d["message_id"]), user_id: s(&d["user_id"]),
+                        reaction: reaction_of(&d["emoji"]), add: t == "MESSAGE_REACTION_ADD" }),
                     _ => {}
                 }
             }
@@ -170,6 +590,16 @@ fn session(token: &str, tx: &Sender<Ev>, ctx: &Context) -> Result<(), Box<dyn st
             _ => {}
         }
     }
+}
+
+/// zlib-stream: Discord ends every payload with a sync flush (00 00 FF FF). A payload can span several
+/// websocket messages, so until that suffix arrives the output is kept and None returned.
+fn inflate(z: &mut flate2::write::ZlibDecoder<Vec<u8>>, data: &[u8]) -> std::io::Result<Option<String>> {
+    use std::io::Write;
+    z.write_all(data)?;
+    if !data.ends_with(&[0, 0, 0xff, 0xff]) { return Ok(None); }
+    z.flush()?;
+    String::from_utf8(std::mem::take(z.get_mut())).map(Some).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
 fn get(token: &str, path: &str) -> Result<Value, ureq::Error> {
@@ -188,20 +618,217 @@ pub fn fetch_history(token: String, channel: String, tx: Sender<Ev>, ctx: Contex
 }
 
 /// The sent message comes back through the gateway as MESSAGE_CREATE, so nothing is added locally.
-pub fn send_message(token: String, channel: String, content: String, tx: Sender<Ev>, ctx: Context) {
+/// `reply_to`: the message id this answers.
+pub fn send_message(token: String, channel: String, content: String, reply_to: Option<String>, tx: Sender<Ev>, ctx: Context) {
+    let body = json!({"content": content, "message_reference": reply_to.map(|id| json!({"message_id": id}))});
+    rest(token, "POST", format!("/channels/{channel}/messages"), Some(body), "Send failed", tx, ctx);
+}
+
+pub fn edit_message(token: String, channel: String, id: String, content: String, tx: Sender<Ev>, ctx: Context) {
+    rest(token, "PATCH", format!("/channels/{channel}/messages/{id}"), Some(json!({"content": content})), "Edit failed", tx, ctx);
+}
+
+pub fn delete_message(token: String, channel: String, id: String, tx: Sender<Ev>, ctx: Context) {
+    rest(token, "DELETE", format!("/channels/{channel}/messages/{id}"), None, "Delete failed", tx, ctx);
+}
+
+/// Closes a DM, or leaves a group DM.
+pub fn close_channel(token: String, channel: String, tx: Sender<Ev>, ctx: Context) {
+    rest(token, "DELETE", format!("/channels/{channel}"), None, "Couldn't leave", tx, ctx);
+}
+
+/// Pins a message to its channel.
+pub fn pin(token: String, channel: String, id: String, tx: Sender<Ev>, ctx: Context) {
+    rest(token, "PUT", format!("/channels/{channel}/pins/{id}"), None, "Pin failed", tx, ctx);
+}
+
+/// Adds (or with `add` false, removes) our reaction. `key`: the emoji, or name:id for custom ones.
+pub fn react(token: String, channel: String, id: String, key: &str, add: bool, tx: Sender<Ev>, ctx: Context) {
+    let path = format!("/channels/{channel}/messages/{id}/reactions/{}/@me", percent(key));
+    rest(token, if add { "PUT" } else { "DELETE" }, path, None, "Reaction failed", tx, ctx);
+}
+
+/// Shows "… is typing" to others for ~10 s.
+pub fn typing(token: String, channel: String, tx: Sender<Ev>, ctx: Context) {
+    rest(token, "POST", format!("/channels/{channel}/typing"), Some(json!({})), "Typing", tx, ctx);
+}
+
+/// Uploads files (with optional text) as one message.
+pub fn upload(token: String, channel: String, content: String, files: Vec<std::path::PathBuf>, tx: Sender<Ev>, ctx: Context) {
     std::thread::spawn(move || {
-        let r = ureq::post(format!("{API}/channels/{channel}/messages"))
-            .header("Authorization", &token)
-            .send_json(json!({"content": content}));
+        let r = (|| -> Result<(), Box<dyn std::error::Error>> {
+            let boundary = format!("dancord{:016x}", rand::random::<u64>());
+            let mut body = Vec::new();
+            let attachments: Vec<Value> = files.iter().enumerate()
+                .map(|(i, f)| json!({"id": i, "filename": f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()})).collect();
+            let part = |body: &mut Vec<u8>, head: String, data: &[u8]| {
+                body.extend(format!("--{boundary}\r\n{head}\r\n\r\n").as_bytes());
+                body.extend(data);
+                body.extend(b"\r\n");
+            };
+            part(&mut body, "Content-Disposition: form-data; name=\"payload_json\"\r\nContent-Type: application/json".into(),
+                json!({"content": content, "attachments": attachments}).to_string().as_bytes());
+            for (i, f) in files.iter().enumerate() {
+                let name = f.file_name().map(|n| n.to_string_lossy().replace('"', "")).unwrap_or_default();
+                part(&mut body, format!("Content-Disposition: form-data; name=\"files[{i}]\"; filename=\"{name}\"\r\nContent-Type: application/octet-stream"),
+                    &std::fs::read(f)?);
+            }
+            body.extend(format!("--{boundary}--\r\n").as_bytes());
+            ureq::post(format!("{API}/channels/{channel}/messages")).header("Authorization", &token)
+                .header("Content-Type", &format!("multipart/form-data; boundary={boundary}")).send(&body[..])?;
+            Ok(())
+        })();
+        if let Err(e) = r { let _ = tx.send(Ev::Status(format!("Upload failed: {e}"))); ctx.request_repaint(); }
+    });
+}
+
+/// What a profile card shows.
+pub struct Profile {
+    pub id: String,
+    pub name: String,
+    pub username: String,
+    pub avatar: String,
+    pub banner: String,       // picture URL, empty if none
+    pub color: Option<u32>,   // banner colour when there's no picture
+    pub pronouns: String,
+    pub bio: String,
+    pub badges: Vec<(String, String)>,   // (description, icon URL)
+    pub accounts: Vec<(String, String)>, // (service, name): Steam, YouTube, …
+    pub mutual: Vec<String>,             // guild ids
+    pub since: i64,                      // account created, unix seconds (from the snowflake id)
+}
+
+fn parse_profile(v: &Value) -> Profile {
+    let (u, p) = (&v["user"], &v["user_profile"]);
+    let id = s(&u["id"]);
+    let banner = u["banner"].as_str().or(p["banner"].as_str())
+        .map_or(String::new(), |h| format!("https://cdn.discordapp.com/banners/{id}/{h}.png?size=600"));
+    let color = u["banner_color"].as_str().and_then(|c| u32::from_str_radix(c.trim_start_matches('#'), 16).ok())
+        .or(u["accent_color"].as_u64().map(|c| c as u32)).filter(|&c| c != 0);
+    let avatar = avatar_url(u).replace("size=64", "size=256");
+    Profile {
+        since: (id.parse::<u64>().unwrap_or(0) >> 22) as i64 / 1000 + 1_420_070_400, // Discord's epoch is 2015
+        name: user_name(u), username: s(&u["username"]), avatar, banner, color,
+        pronouns: s(&p["pronouns"]), bio: p["bio"].as_str().filter(|b| !b.is_empty()).or(u["bio"].as_str()).unwrap_or_default().to_owned(),
+        badges: v["badges"].as_array().into_iter().flatten()
+            .map(|b| (s(&b["description"]), format!("https://cdn.discordapp.com/badge-icons/{}.png", s(&b["icon"])))).collect(),
+        accounts: v["connected_accounts"].as_array().into_iter().flatten().map(|a| (s(&a["type"]), s(&a["name"]))).collect(),
+        mutual: v["mutual_guilds"].as_array().into_iter().flatten().map(|g| s(&g["id"])).collect(),
+        id,
+    }
+}
+
+pub fn fetch_profile(token: String, user: String, tx: Sender<Ev>, ctx: Context) {
+    std::thread::spawn(move || {
+        let ev = match get(&token, &format!("/users/{user}/profile?with_mutual_guilds=true")) {
+            Ok(v) => Ev::Profile(parse_profile(&v)),
+            Err(e) => Ev::Status(format!("Couldn't load the profile: {e}")),
+        };
+        let _ = tx.send(ev);
+        ctx.request_repaint();
+    });
+}
+
+/// Opens (or creates) the DM with someone; the channel comes back as `Ev::DmOpened`.
+pub fn open_dm(token: String, user: String, tx: Sender<Ev>, ctx: Context) {
+    std::thread::spawn(move || {
+        let r = ureq::post(format!("{API}/users/@me/channels")).header("Authorization", &token)
+            .send_json(json!({"recipient_id": user})).and_then(|mut r| r.body_mut().read_json::<Value>());
+        let _ = tx.send(match r {
+            Ok(c) => Ev::DmOpened(parse_dms(&json!({"private_channels": [c]})).channels.remove(0)),
+            Err(e) => Ev::Status(format!("Couldn't open the DM: {e}")),
+        });
+        ctx.request_repaint();
+    });
+}
+
+/// The 50 messages before `before`, for scrolling back.
+pub fn fetch_older(token: String, channel: String, before: String, tx: Sender<Ev>, ctx: Context) {
+    std::thread::spawn(move || {
+        let ev = match get(&token, &format!("/channels/{channel}/messages?limit=50&before={before}")) {
+            Ok(v) => Ev::Older(channel, v.as_array().into_iter().flatten().rev().map(parse_msg).collect()),
+            Err(e) => Ev::Status(format!("Couldn't load older messages: {e}")),
+        };
+        let _ = tx.send(ev);
+        ctx.request_repaint();
+    });
+}
+
+/// Fire-and-forget REST call on its own thread; failures show in the status line.
+fn rest(token: String, method: &'static str, path: String, body: Option<Value>, what: &'static str, tx: Sender<Ev>, ctx: Context) {
+    std::thread::spawn(move || {
+        let url = format!("{API}{path}");
+        let r = match (method, body) {
+            ("POST", Some(b)) => ureq::post(&url).header("Authorization", &token).send_json(b),
+            ("PATCH", Some(b)) => ureq::patch(&url).header("Authorization", &token).send_json(b),
+            ("PUT", _) => ureq::put(&url).header("Authorization", &token).send_empty(),
+            _ => ureq::delete(&url).header("Authorization", &token).call(),
+        };
         if let Err(e) = r {
-            let _ = tx.send(Ev::Status(format!("Send failed: {e}")));
+            let _ = tx.send(Ev::Status(format!("{what}: {e}")));
             ctx.request_repaint();
         }
     });
 }
 
+/// Percent-encodes everything but unreserved URL characters (emoji in reaction paths).
+fn percent(s: &str) -> String {
+    s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~:".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
+/// Rings the other people in a DM / group DM once we've joined its call.
+pub fn ring(token: String, channel: String) {
+    std::thread::spawn(move || {
+        let _ = ureq::post(format!("{API}/channels/{channel}/call/ring")).header("Authorization", &token)
+            .send_json(json!({"recipients": null}));
+    });
+}
+
+/// Gateway op 4: join (`channel` Some) or leave (None) a voice channel or DM call.
+pub fn voice_state_cmd(guild: Option<&str>, channel: Option<&str>, mute: bool, deaf: bool) -> String {
+    json!({"op": 4, "d": {"guild_id": guild, "channel_id": channel, "self_mute": mute, "self_deaf": deaf}}).to_string()
+}
+
+/// Discord's own GIF search (the picker in the official app uses it too).
+pub fn search_gifs(token: String, query: String, tx: Sender<Ev>, ctx: Context) {
+    std::thread::spawn(move || {
+        let r = ureq::get(format!("{API}/gifs/search")).header("Authorization", &token)
+            .query("q", &query).query("media_format", "tinygif").query("provider", "tenor").query("locale", "en-US")
+            .call().and_then(|mut r| r.body_mut().read_json::<Value>());
+        let _ = tx.send(match r {
+            Ok(v) => Ev::Gifs(v.as_array().into_iter().flatten().map(|g| {
+                let (w, h) = dims(g);
+                Gif { preview: s(&g["src"]), url: s(&g["url"]), w, h }
+            }).collect()),
+            Err(e) => Ev::Status(format!("GIF search failed: {e}")),
+        });
+        ctx.request_repaint();
+    });
+}
+
 #[cfg(test)]
 mod tests {
+    /// Two messages from one zlib stream, as the gateway sends them (sync flush after each).
+    #[test]
+    fn zlib_stream() {
+        use flate2::{Compress, Compression, FlushCompress};
+        let mut c = Compress::new(Compression::default(), true);
+        let mut z = flate2::write::ZlibDecoder::new(Vec::new());
+        for msg in [r#"{"op":10}"#, r#"{"op":0,"t":"READY"}"#] {
+            let mut out = Vec::with_capacity(256);
+            c.compress_vec(msg.as_bytes(), &mut out, FlushCompress::Sync).unwrap();
+            assert!(out.ends_with(&[0, 0, 0xff, 0xff]));
+            assert_eq!(super::inflate(&mut z, &out).unwrap().unwrap(), msg);
+        }
+        // one payload in two websocket messages: nothing until the suffix, then all of it
+        let msg = r#"{"op":0,"t":"MESSAGE_CREATE","d":{"content":"héllo"}}"#;
+        let mut out = Vec::with_capacity(256);
+        c.compress_vec(msg.as_bytes(), &mut out, FlushCompress::Sync).unwrap();
+        let (a, b) = out.split_at(out.len() / 2);
+        assert_eq!(super::inflate(&mut z, a).unwrap(), None);
+        assert_eq!(super::inflate(&mut z, b).unwrap().unwrap(), msg);
+    }
+
     use super::*;
 
     #[test]
@@ -210,7 +837,8 @@ mod tests {
             {"id": "b", "name": "two", "type": 0, "position": 2},
             {"id": "v", "name": "voice", "type": 2, "position": 0},
             {"id": "a", "name": "one", "type": 5, "position": 1}]})).unwrap();
-        assert_eq!(g.channels.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["a", "b"]);
+        assert_eq!(g.channels.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["v", "a", "b"]);
+        assert!(g.channels[0].voice && g.channels[0].name == "🔊 voice" && !g.channels[1].voice);
         assert!(parse_guild(&json!({"id": "2", "unavailable": true})).is_none());
 
         let dms = parse_dms(&json!({"private_channels": [
@@ -220,8 +848,123 @@ mod tests {
 
         let m = parse_msg(&json!({"channel_id": "c", "content": "hi", "author": {"username": "u"},
             "timestamp": "2026-01-01T00:00:00+00:00", "attachments": [{"filename": "f.png", "url": "http://x"}]}));
-        assert_eq!((m.author.as_str(), m.content.as_str(), m.attachments.len()), ("u", "hi", 1));
-        assert!(!m.time.is_empty());
+        assert_eq!((m.author.as_str(), m.content.as_str(), m.media.len()), ("u", "hi", 1));
+        assert!(matches!(&m.media[0], Media::File { name, .. } if name == "f.png")); // no content_type: plain file
+        assert!(m.when > 0 && m.dm);
+
+        assert_eq!(avatar_url(&json!({"id": "80351110224678912", "avatar": "abc"})),
+            "https://cdn.discordapp.com/avatars/80351110224678912/abc.png?size=64");
+        assert_eq!(avatar_url(&json!({"id": "1", "discriminator": "1337", "avatar": null})), "https://cdn.discordapp.com/embed/avatars/2.png");
+        assert_eq!(avatar_url(&json!({"id": "80351110224678912", "discriminator": "0"})),
+            format!("https://cdn.discordapp.com/embed/avatars/{}.png", (80351110224678912u64 >> 22) % 6));
+    }
+
+    #[test]
+    fn parses_media() {
+        let a = |j: Value| parse_attachment(&j);
+        assert!(matches!(a(json!({"content_type": "image/png", "url": "u", "proxy_url": "https://p/x.png?ex=1", "width": 800, "height": 600})),
+            Media::Image { url, link, .. } if url == "https://p/x.png?ex=1&width=800&height=600" && link == "u"));
+        assert!(matches!(a(json!({"content_type": "image/gif", "url": "u", "proxy_url": "p"})), Media::Image { url, .. } if url == "p"));
+        assert!(matches!(a(json!({"content_type": "video/mp4", "url": "u", "proxy_url": "p"})), Media::Video { thumb, .. } if thumb == "p?format=jpeg"));
+        assert!(matches!(a(json!({"content_type": "audio/ogg", "flags": 8192, "duration_secs": 2.5, "waveform": "AAD/", "url": "u"})),
+            Media::Voice { secs, wave, .. } if secs == 2.5 && wave == [0, 0, 255]));
+
+        let gif = parse_embed(&json!({"type": "gifv", "url": "https://tenor.com/view/x",
+            "video": {"url": "https://media.tenor.com/abcAAAPo/cat.mp4", "width": 200, "height": 100}})).unwrap();
+        assert!(matches!(gif, Media::Image { url, w, .. } if url == "https://media.tenor.com/abcAAAAC/cat.gif" && w == 200.0));
+        let m = parse_msg(&json!({"content": "https://tenor.com/view/x", "author": {}, "embeds": [{"type": "gifv", "url": "https://tenor.com/view/x",
+            "video": {"url": "https://other.example/v.mp4"}, "thumbnail": {"proxy_url": "t"}}]}));
+        assert!(m.content.is_empty() && matches!(&m.media[0], Media::Video { thumb, .. } if thumb == "t"));
+
+        assert_eq!(fit(800.0, 600.0), (400.0, 300.0));
+        assert_eq!(fit(100.0, 50.0), (100.0, 50.0));
+    }
+
+    #[test]
+    fn parses_mentions_replies_reactions() {
+        let m = parse_msg(&json!({"id": "1", "author": {"username": "a"}, "content": "hi <@5> and <@!5>",
+            "mentions": [{"id": "5", "username": "bob", "global_name": "Bob"}],
+            "referenced_message": {"author": {"username": "c"}, "content": "earlier <@5>", "mentions": [{"id": "5", "username": "bob"}]},
+            "reactions": [{"count": 3, "me": true, "emoji": {"name": "👍", "id": null}}, {"count": 1, "emoji": {"name": "pog", "id": "77"}}]}));
+        assert_eq!(m.content, "hi @Bob and @Bob");
+        assert_eq!(m.raw, "hi <@5> and <@!5>"); // editing must send the mentions back, not the names
+        assert_eq!(m.reply, Some(("c".into(), "earlier @bob".into())));
+        assert_eq!((m.reactions[0].key.as_str(), m.reactions[0].count, m.reactions[0].me), ("👍", 3, true));
+        assert_eq!((m.reactions[1].key.as_str(), m.reactions[1].emoji.as_str()), ("pog:77", ":pog:"));
+        assert_eq!(percent("👍"), "%F0%9F%91%8D");
+        assert_eq!(percent("pog:77"), "pog:77");
+    }
+
+    #[test]
+    fn parses_activities_embeds_calls() {
+        assert_eq!(activity(&json!([{"type": 0, "name": "Rocket League"}])), "Playing Rocket League");
+        assert_eq!(activity(&json!([{"type": 2, "name": "Spotify"}, {"type": 4, "state": "chess", "emoji": {"name": "♟"}}])), "♟ chess");
+        assert_eq!(activity(&json!([])), "");
+        let e = parse_embed(&json!({"type": "link", "url": "https://dafont.com", "title": "911 Porscha Font", "description": "d", "provider": {"name": "dafont"}}));
+        assert!(matches!(e, Some(Media::Embed { title, site, .. }) if title == "911 Porscha Font" && site == "dafont"));
+        let m = parse_msg(&json!({"type": 3, "author": {"username": "v"}, "content": ""}));
+        assert_eq!(m.kind, 3);
+        let dms = parse_dms(&json!({"private_channels": [{"id": "g", "type": 3, "recipients": [{"id": "1"}, {"id": "2"}, {"id": "3"}]}]}));
+        assert_eq!(dms.channels[0].members, 4);
+        assert_eq!(call_connect_cmd("5"), r#"{"d":{"channel_id":"5"},"op":13}"#);
+    }
+
+    #[test]
+    fn parses_profiles() {
+        let p = parse_profile(&json!({"user": {"id": "824262617601146900", "username": "u", "global_name": "U", "avatar": "a", "banner": "b", "banner_color": "#ff0000"},
+            "user_profile": {"bio": "hi", "pronouns": "they/them"}, "badges": [{"description": "Nitro", "icon": "i"}],
+            "connected_accounts": [{"type": "steam", "name": "S"}], "mutual_guilds": [{"id": "9"}]}));
+        assert_eq!((p.name.as_str(), p.bio.as_str(), p.pronouns.as_str(), p.color), ("U", "hi", "they/them", Some(0xff0000)));
+        assert_eq!(p.banner, "https://cdn.discordapp.com/banners/824262617601146900/b.png?size=600");
+        assert!(p.avatar.ends_with("size=256"));
+        assert_eq!((p.badges[0].1.as_str(), p.accounts.len(), p.mutual.as_slice()), ("https://cdn.discordapp.com/badge-icons/i.png", 1, &["9".to_owned()][..]));
+        assert_eq!(chrono::DateTime::from_timestamp(p.since, 0).unwrap().format("%Y").to_string(), "2021"); // from the snowflake
+    }
+
+    #[test]
+    fn parses_edits() {
+        let full = parse_edit(&json!({"id": "m", "channel_id": "c", "content": "new", "embeds": []}));
+        assert!(matches!(full, Ev::Edit { content: Some((c, _)), media: Some(m), .. } if c == "new" && m.is_empty()));
+        let embeds_only = parse_edit(&json!({"id": "m", "channel_id": "c", "embeds": []})); // link preview arrived later
+        assert!(matches!(embeds_only, Ev::Edit { content: None, media: Some(_), .. }));
+        let m = parse_msg(&json!({"id": "1", "author": {"username": "bob", "global_name": "Bob"}, "edited_timestamp": "2026-01-01T00:00:00+00:00"}));
+        assert!(m.edited && m.username == "bob" && m.author == "Bob");
+    }
+
+    #[test]
+    fn splits_custom_emoji() {
+        assert_eq!(segments("hi <:wave:123> and <a:spin:45>!"), [
+            Seg::Text("hi "), Seg::Emoji { name: "wave", url: "https://cdn.discordapp.com/emojis/123.png?size=48".into() },
+            Seg::Text(" and "), Seg::Emoji { name: "spin", url: "https://cdn.discordapp.com/emojis/45.gif?size=48".into() }, Seg::Text("!")]);
+        assert_eq!(segments("a < b <:x:> <@123>"), [Seg::Text("a < b <:x:> <@123>")]);
+        assert_eq!(segments(""), []);
+    }
+
+    #[test]
+    fn splits_unicode_emoji() {
+        assert_eq!(segments("hi 👋🏽 ok 👨‍👩‍👧!"), [Seg::Text("hi "), Seg::Unicode("👋🏽"), Seg::Text(" ok "), Seg::Unicode("👨‍👩‍👧"), Seg::Text("!")]);
+        assert_eq!(segments("❤️🇬🇧"), [Seg::Unicode("❤️"), Seg::Unicode("🇬🇧")]);
+        assert_eq!(segments("1 © ™ # *"), [Seg::Text("1 © ™ # *")]); // these have Twemoji too but are text here
+        assert!(twemoji("😀").is_some_and(|png| png.starts_with(b"\x89PNG")));
+    }
+
+    #[test]
+    fn dm_icons_and_presence() {
+        let dms = parse_dms(&json!({"private_channels": [
+            {"id": "1", "recipients": [{"id": "9", "username": "x", "avatar": "h"}]},
+            {"id": "2", "icon": "g", "recipients": [{"id": "8"}, {"id": "7"}]},
+            {"id": "3", "recipients": [{"id": "8"}, {"id": "7"}]}]}));
+        let c: Vec<(&str, &str)> = dms.channels.iter().map(|c| (c.icon.as_str(), c.user_id.as_str())).collect();
+        assert_eq!(c, [("https://cdn.discordapp.com/avatars/9/h.png?size=64", "9"),
+            ("https://cdn.discordapp.com/channel-icons/2/g.png?size=64", ""), ("", "")]);
+
+        let ready = json!({"presences": [{"user": {"id": "9"}, "status": "idle"}],
+            "merged_presences": {"friends": [{"user_id": "8", "status": "dnd"}], "guilds": [[{"user_id": "7", "status": "online"}]]},
+            "guilds": [{"presences": [{"user": {"id": "6"}}]}]});
+        let got: Vec<(String, String)> = ready_presences(&ready).into_iter().map(|(id, p)| (id, p.status)).collect();
+        assert_eq!(got, [("9", "idle"), ("8", "dnd"), ("7", "online"), ("6", "offline")].map(|(a, b)| (a.to_owned(), b.to_owned())));
+        let (_, p) = presence(&json!({"user": {"id": "1"}, "status": "online", "client_status": {"desktop": "online", "mobile": "idle"}})).unwrap();
+        assert_eq!(p.platforms, ["desktop", "mobile"]);
     }
 }
 
@@ -229,12 +972,14 @@ mod tests {
 mod live {
     use super::*;
 
+
     /// `cargo test -- --ignored gateway_live`: a bad token must end in AuthFailed, not a reconnect loop.
     #[test]
     #[ignore]
     fn gateway_live() {
         let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || run_gateway("not-a-token".into(), tx, Context::default()));
+        let (_cmds, cmd_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || run_gateway("not-a-token".into(), tx, Context::default(), cmd_rx, None));
         loop {
             match rx.recv_timeout(Duration::from_secs(30)).expect("no answer within 30s") {
                 Ev::AuthFailed => break,

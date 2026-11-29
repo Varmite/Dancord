@@ -4,14 +4,36 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+aes-gcm = "0.10.3"
 base64 = "0.23.1"
+chacha20poly1305 = "0.10.1"
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
+flate2 = "1.1.11" # gateway zlib-stream: READY shrinks ~5x
 eframe = { version = "0.37.0", default-features = false, features = ["glow", "default_fonts", "accesskit", "wayland", "x11", "links", "clipboard"] }
+egui_extras = { version = "0.37.0", features = ["http", "image", "gif", "webp"] }
+hmac = "0.13.0"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+openmls = "0.9.2"
+openmls_basic_credential = "0.6.0"
+openmls_rust_crypto = "0.6.0"
+openmls_traits = "0.6.0"
+openh264 = "0.9.10" # H.264 for screen sharing (Cisco's C library, compiled in)
+opus-pure = "0.2.5"
 qrcode = { version = "0.15.0", default-features = false }
+rand = "0.10.4"
+rfd = "0.18.0" # native open-file dialog
+rodio = { version = "0.23.0", default-features = false, features = ["playback", "recording", "experimental"] } # recording: microphone for calls; experimental: picking the speakers
 rsa = "0.10.0"
 serde_json = "1.0.154"
+sha2 = "0.11.2"
 tungstenite = { version = "0.30.0", features = ["rustls-tls-webpki-roots"] }
+twemoji-assets = { version = "1.5.1", default-features = false, features = ["png"] } # colour emoji as images (egui fonts are single-colour)
+unicode-segmentation = "1.12"
 ureq = { version = "3.5.2", features = ["json"] }
+xcap = "0.9.11" # screen capture for screen sharing
+symphonia-codec-aac = "0.6.1"
+symphonia-core = "0.6.1"
+mp4parse = { version = "0.17.0", features = ["unstable-api"] } # Firefox's MP4 reader; the sample table is behind this flag
 
 [profile.release]
 lto = "thin"

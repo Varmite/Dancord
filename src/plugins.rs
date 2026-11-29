@@ -1,0 +1,122 @@
+//! App settings and the Vencord-style extras (plugins, all off by default). Saved as settings.json next to the token.
+
+use serde_json::{Value, json};
+use std::path::PathBuf;
+
+#[derive(Clone, PartialEq)]
+pub struct Settings {
+    // plugins
+    pub message_logger: bool,
+    pub view_icons: bool,
+    pub show_me_your_name: bool,
+    pub fake_nitro: bool,
+    pub clear_urls: bool,
+    pub platform_indicators: bool,
+    pub silent_typing: bool,
+    // appearance
+    pub zoom: f32,
+    pub compact: bool,
+    pub time_24h: bool,
+    // notifications
+    pub flash: bool, // flash the taskbar for DMs and mentions while the window is in the background
+    pub muted: Vec<String>, // channel and server ids muted from the right-click menu: no sound, flash or badge
+    // voice
+    pub mic: String,      // device name; empty: the system default
+    pub speakers: String,
+    pub mic_gate: f32,    // mic level (RMS) that counts as talking
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings { message_logger: false, view_icons: false, show_me_your_name: false, fake_nitro: false, clear_urls: false,
+            platform_indicators: false, silent_typing: false, zoom: 1.0, compact: false, time_24h: true, flash: true,
+            muted: Vec::new(), mic: String::new(), speakers: String::new(), mic_gate: 0.012 }
+    }
+}
+
+type Flag = fn(&mut Settings) -> &mut bool;
+
+/// (settings.json key, field, name, what it does) for the Plugins page, in display order.
+pub const PLUGINS: [(&str, Flag, &str, &str); 7] = [
+    ("message_logger", |s| &mut s.message_logger, "MessageLogger", "Keep deleted messages (shown in red) and earlier versions of edited ones."),
+    ("view_icons", |s| &mut s.view_icons, "ViewIcons", "Click avatars and banners in profiles, or right-click server icons, to see them full size."),
+    ("show_me_your_name", |s| &mut s.show_me_your_name, "ShowMeYourName", "Show the @username next to display names."),
+    ("fake_nitro", |s| &mut s.fake_nitro, "FakeNitro", "Use emoji from all your servers anywhere; ones you can't use are sent as image links."),
+    ("clear_urls", |s| &mut s.clear_urls, "ClearURLs", "Remove tracking parameters (utm_*, fbclid, si, …) from links you send."),
+    ("platform_indicators", |s| &mut s.platform_indicators, "PlatformIndicators", "Show whether people are on desktop, mobile or web."),
+    ("silent_typing", |s| &mut s.silent_typing, "SilentTyping", "Don't let others see when you're typing."),
+];
+
+/// Every on/off setting with its key in settings.json: the plugins plus these.
+fn flags() -> impl Iterator<Item = (&'static str, Flag)> {
+    const OTHER: [(&str, Flag); 3] = [("compact", |s| &mut s.compact), ("time_24h", |s| &mut s.time_24h), ("flash", |s| &mut s.flash)];
+    PLUGINS.into_iter().map(|(key, field, _, _)| (key, field)).chain(OTHER)
+}
+
+impl Settings {
+    /// Missing or broken entries keep their defaults.
+    pub fn load(path: Option<PathBuf>) -> Self {
+        let v: Value = path.and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        let mut s = Settings::default();
+        for (key, field) in flags() { if let Some(b) = v[key].as_bool() { *field(&mut s) = b; } }
+        if let Some(z) = v["zoom"].as_f64() { s.zoom = (z as f32).clamp(0.6, 2.0); }
+        if let Some(g) = v["mic_gate"].as_f64() { s.mic_gate = (g as f32).clamp(0.0, 0.2); }
+        s.mic = v["mic"].as_str().unwrap_or_default().to_owned();
+        s.speakers = v["speakers"].as_str().unwrap_or_default().to_owned();
+        s.muted = v["muted"].as_array().into_iter().flatten().filter_map(|m| m.as_str().map(str::to_owned)).collect();
+        s
+    }
+
+    pub fn save(&self, path: Option<PathBuf>) {
+        let Some(p) = path else { return };
+        let mut copy = self.clone();
+        let mut v = json!({"zoom": self.zoom, "mic_gate": self.mic_gate, "mic": self.mic, "speakers": self.speakers, "muted": self.muted});
+        for (key, field) in flags() { v[key] = json!(*field(&mut copy)); }
+        let _ = std::fs::create_dir_all(p.parent().unwrap()).and_then(|_| std::fs::write(&p, v.to_string()));
+    }
+}
+
+/// Query parameters that only exist to track clicks.
+fn is_tracking(key: &str) -> bool {
+    const EXACT: [&str; 14] = ["fbclid", "gclid", "dclid", "msclkid", "igshid", "igsh", "mc_eid", "mc_cid", "yclid", "_hsenc", "_hsmi",
+        "ref_src", "ref_url", "si"]; // si: YouTube / Spotify share ids
+    key.starts_with("utm_") || EXACT.contains(&key)
+}
+
+/// ClearURLs: strips tracking parameters from every http(s) link in `text`, leaving everything else as typed.
+pub fn clear_urls(text: &str) -> String {
+    text.split_inclusive(char::is_whitespace).map(|word| {
+        let (body, ws) = word.split_at(word.trim_end().len());
+        if !(body.starts_with("http://") || body.starts_with("https://")) { return word.to_owned(); }
+        let Some((base, rest)) = body.split_once('?') else { return word.to_owned() };
+        let (query, frag) = rest.split_once('#').map_or((rest, None), |(q, f)| (q, Some(f)));
+        let kept: Vec<&str> = query.split('&').filter(|p| !p.is_empty() && !is_tracking(p.split('=').next().unwrap_or(""))).collect();
+        let mut out = base.to_owned();
+        if !kept.is_empty() { out = format!("{out}?{}", kept.join("&")); }
+        if let Some(f) = frag { out = format!("{out}#{f}"); }
+        out + ws
+    }).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clears_tracking_params() {
+        assert_eq!(clear_urls("see https://youtu.be/abc?si=XyZ and https://x.com/a?utm_source=t&id=5#top ok"),
+            "see https://youtu.be/abc and https://x.com/a?id=5#top ok");
+        assert_eq!(clear_urls("https://a.com/?fbclid=1"), "https://a.com/");
+        assert_eq!(clear_urls("no links? here=1 &utm_x=2"), "no links? here=1 &utm_x=2");
+        assert_eq!(clear_urls("https://a.com/?q=1\nnext"), "https://a.com/?q=1\nnext");
+    }
+
+    #[test]
+    fn settings_round_trip() {
+        let p = std::env::temp_dir().join(format!("dancord-settings-test-{}.json", std::process::id()));
+        let s = Settings { fake_nitro: true, clear_urls: true, zoom: 1.25, time_24h: false, mic: "USB Mic".into(), ..Default::default() };
+        s.save(Some(p.clone()));
+        assert!(Settings::load(Some(p.clone())) == s);
+        let _ = std::fs::remove_file(p);
+    }
+}

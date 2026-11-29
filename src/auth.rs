@@ -3,12 +3,14 @@
 use crate::discord::{Ev, is_timeout, s, set_read_timeout};
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-use eframe::egui::Context;
+use eframe::egui::{Context, OpenUrl};
 use rsa::pkcs8::EncodePublicKey;
 use rsa::sha2::{Digest, Sha256};
-use rsa::{Generate, PrivateKey};
+use rsa::PrivateKey;
 use serde_json::{Value, json};
 use std::error::Error;
+use std::io::{Read, Write};
+use std::net::TcpListener;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
@@ -20,12 +22,58 @@ use tungstenite::http::HeaderValue;
 const AUTH_API: &str = "https://discord.com/api/v9";
 const REMOTE_AUTH: &str = "wss://remote-auth-gateway.discord.gg/?v=2";
 
-fn post(path: &str, body: Value) -> Result<Value, String> {
-    ureq::post(format!("{AUTH_API}{path}"))
-        .config().http_status_as_error(false).build() // error bodies say what went wrong
-        .send_json(body).map_err(|e| e.to_string())?
-        .body_mut().read_json().map_err(|e| e.to_string())
+/// POSTs to Discord; if it asks for a captcha, shows it in the browser and retries once with the answer.
+fn post(path: &str, body: Value, ctx: &Context) -> Result<Value, String> {
+    let call = |headers: &[(&str, String)]| -> Result<Value, String> {
+        let mut req = ureq::post(format!("{AUTH_API}{path}"))
+            .config().http_status_as_error(false).build(); // error bodies say what went wrong
+        for (k, v) in headers.iter().filter(|(_, v)| !v.is_empty()) { req = req.header(*k, v); }
+        req.send_json(&body).map_err(|e| e.to_string())?.body_mut().read_json().map_err(|e| e.to_string())
+    };
+    let v = call(&[])?;
+    if v["captcha_sitekey"].is_null() { return Ok(v); }
+    let key = solve_captcha(&v, ctx).map_err(|e| format!("captcha: {e}"))?;
+    call(&[("X-Captcha-Key", key), ("X-Captcha-Rqtoken", s(&v["captcha_rqtoken"])),
+           ("X-Captcha-Session-Id", s(&v["captcha_session_id"]))])
 }
+
+/// Opens Discord's hCaptcha in the browser on a one-shot local page and waits for the solved token.
+fn solve_captcha(v: &Value, ctx: &Context) -> std::io::Result<String> {
+    let srv = TcpListener::bind("127.0.0.1:0")?;
+    let page = CAPTCHA_PAGE.replace("SITEKEY", &v["captcha_sitekey"].to_string()) // JSON strings are safe JS literals
+        .replace("RQDATA", &v["captcha_rqdata"].to_string());
+    ctx.open_url(OpenUrl::new_tab(format!("http://{}/", srv.local_addr()?)));
+    ctx.request_repaint(); // the URL opens at the end of the next frame
+    serve_captcha(srv, &page)
+}
+
+// shortcut: blocks the login thread until the captcha is solved (closing the tab hangs it), add a timeout if that bites.
+fn serve_captcha(srv: TcpListener, page: &str) -> std::io::Result<String> {
+    for conn in srv.incoming() {
+        let mut c = conn?;
+        let mut buf = [0u8; 8192];
+        let n = c.read(&mut buf)?;
+        let req = String::from_utf8_lossy(&buf[..n]);
+        let path = req.split_whitespace().nth(1).unwrap_or("/");
+        let token = path.strip_prefix("/done?t=").map(str::to_owned); // hCaptcha tokens are URL-safe
+        let html = if token.is_some() { "Done, you can close this tab and go back to Dancord." } else { page };
+        c.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}", html.len()).as_bytes())?;
+        if let Some(t) = token { return Ok(t); }
+    }
+    unreachable!("incoming() never ends")
+}
+
+const CAPTCHA_PAGE: &str = r#"<!DOCTYPE html><html><head><title>Dancord captcha</title></head>
+<body style="font-family:sans-serif;display:grid;place-items:center;height:90vh">
+<div><p>Discord wants a captcha before logging you in.</p><div id="c"></div></div>
+<script>
+function go() {
+  const id = hcaptcha.render("c", {sitekey: SITEKEY, callback: t => location = "/done?t=" + encodeURIComponent(t)});
+  if (RQDATA) hcaptcha.setData(id, {rqdata: RQDATA});
+}
+</script>
+<script src="https://js.hcaptcha.com/1/api.js?render=explicit&onload=go" async defer></script>
+</body></html>"#;
 
 /// The most specific error message in a Discord error body (nested field errors beat the top-level one).
 fn first_message(v: &Value) -> Option<String> {
@@ -46,8 +94,8 @@ fn outcome(v: Value) -> Ev {
             else { Ev::Status("This account's 2FA isn't an authenticator app. Use the QR code.".into()) };
     }
     if !v["captcha_key"].is_null() {
-        // Captchas are not solved here on purpose; the QR login avoids them.
-        return Ev::Status("Discord wants a captcha for email login, which Dancord can't show. Use the QR code or a token.".into());
+        // post() already showed the captcha once; asking again means the answer was refused.
+        return Ev::Status("Discord didn't accept the captcha. Try again, or log in with a token.".into());
     }
     Ev::Status(first_message(&v).unwrap_or_else(|| "Login failed.".into()))
 }
@@ -60,14 +108,16 @@ fn bg(tx: Sender<Ev>, ctx: Context, f: impl FnOnce() -> Ev + Send + 'static) {
 }
 
 pub fn login_email(email: String, password: String, tx: Sender<Ev>, ctx: Context) {
-    bg(tx, ctx, move || match post("/auth/login", json!({"login": email, "password": password, "undelete": false})) {
+    let c = ctx.clone();
+    bg(tx, ctx, move || match post("/auth/login", json!({"login": email, "password": password, "undelete": false}), &c) {
         Ok(v) => outcome(v),
         Err(e) => Ev::Status(format!("Login failed: {e}")),
     });
 }
 
 pub fn login_mfa(ticket: String, code: String, tx: Sender<Ev>, ctx: Context) {
-    bg(tx, ctx, move || match post("/auth/mfa/totp", json!({"code": code, "ticket": ticket})) {
+    let c = ctx.clone();
+    bg(tx, ctx, move || match post("/auth/mfa/totp", json!({"code": code, "ticket": ticket}), &c) {
         Ok(v) => outcome(v),
         Err(e) => Ev::Status(format!("2FA failed: {e}")),
     });
@@ -86,7 +136,7 @@ pub fn run_qr(stop: Arc<AtomicBool>, tx: Sender<Ev>, ctx: Context) {
 
 fn qr_session(stop: &AtomicBool, tx: &Sender<Ev>, ctx: &Context) -> Result<(), Box<dyn Error>> {
     let send = |ev| { let _ = tx.send(ev); ctx.request_repaint(); };
-    let key = PrivateKey::generate();
+    let key = PrivateKey::new(&mut rand::rng(), 2048)?; // Discord rejects anything but 2048-bit (rsa 0.10 defaults to 3072)
     let decrypt = |b64: &Value| -> Result<Vec<u8>, Box<dyn Error>> {
         Ok(key.oaep_decrypt::<Sha256>(&STANDARD.decode(b64.as_str().unwrap_or_default())?)?)
     };
@@ -130,11 +180,9 @@ fn qr_session(stop: &AtomicBool, tx: &Sender<Ev>, ctx: &Context) -> Result<(), B
                 send(Ev::QrUser(payload.split(':').nth(3).unwrap_or("you").to_owned()));
             }
             Some("pending_login") => {
-                let r = post("/users/@me/remote-auth/login", json!({"ticket": v["ticket"]}))?;
+                let r = post("/users/@me/remote-auth/login", json!({"ticket": v["ticket"]}), ctx)?;
                 send(match r.get("encrypted_token") {
                     Some(enc) => Ev::Token(String::from_utf8(decrypt(enc)?)?),
-                    None if !r["captcha_key"].is_null() =>
-                        Ev::Status("Discord wants a captcha to finish the QR login, which Dancord can't show. Log in with a token instead.".into()),
                     None => outcome(r),
                 });
                 return Ok(());
@@ -158,6 +206,16 @@ mod tests {
         assert!(matches!(outcome(json!({"captcha_key": ["captcha-required"]})), Ev::Status(m) if m.contains("captcha")));
         let bad = json!({"message": "Invalid Form Body", "errors": {"login": {"_errors": [{"message": "Login or password is invalid."}]}}});
         assert!(matches!(outcome(bad), Ev::Status(m) if m == "Login or password is invalid."));
+    }
+
+    #[test]
+    fn captcha_page_returns_token() {
+        let srv = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", srv.local_addr().unwrap());
+        let t = std::thread::spawn(move || serve_captcha(srv, "PAGE"));
+        assert_eq!(ureq::get(&url).call().unwrap().body_mut().read_to_string().unwrap(), "PAGE");
+        ureq::get(format!("{url}/done?t=P1_abc.def-g")).call().unwrap();
+        assert_eq!(t.join().unwrap().unwrap(), "P1_abc.def-g");
     }
 }
 
