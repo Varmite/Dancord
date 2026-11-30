@@ -314,17 +314,35 @@ impl Transport {
 /// Mic -> 20 ms frames -> Opus -> DAVE -> RTP -> transport encryption -> UDP. A level gate keeps
 /// silence off the wire (and lights the speaking ring only when you talk).
 fn send_loop(sock: UdpSocket, tr: &Transport, ssrc: u32, sh: &Shared, me: &str, ctx: &Context) -> Result<(), Box<dyn Error>> {
-    let chosen = rodio::microphone::available_inputs()?.into_iter().find(|d| !sh.devices.0.is_empty() && d.to_string() == sh.devices.0);
-    let mic = match chosen { // the saved device if it's still plugged in, else the system default
-        Some(d) => rodio::microphone::MicrophoneBuilder::new().device(d)?.default_config()?.open_stream()?,
-        None => rodio::microphone::MicrophoneBuilder::new().default_device()?.default_config()?.open_stream()?,
+    let open = || -> Result<_, Box<dyn Error>> {
+        let chosen = rodio::microphone::available_inputs()?.into_iter().find(|d| !sh.devices.0.is_empty() && d.to_string() == sh.devices.0);
+        let mic = match chosen { // the saved device if it's still plugged in, else the system default
+            Some(d) => rodio::microphone::MicrophoneBuilder::new().device(d)?.default_config()?.open_stream()?,
+            None => rodio::microphone::MicrophoneBuilder::new().default_device()?.default_config()?.open_stream()?,
+        };
+        Ok(rodio::source::UniformSourceIterator::new(mic, NonZero::new(1).unwrap(), NonZero::new(RATE).unwrap()))
     };
-    let mut mic = rodio::source::UniformSourceIterator::new(mic, NonZero::new(1).unwrap(), NonZero::new(RATE).unwrap());
+    let mut mic = open()?;
+    let mut failing = 0u32; // reopens since the last sample
     let mut enc = OpusEncoder::new(RATE as i32, 1, Application::Voip)?;
     let (mut frame, mut packet) = ([0f32; FRAME], vec![0u8; MAX_PACKET_BYTES]);
     let (mut seq, mut ts, mut counter, mut hang, mut tail) = (0u16, 0u32, 0u32, 0u32, 0u32);
     while !sh.stop.load(Ordering::Relaxed) {
-        for s in frame.iter_mut() { *s = mic.next().ok_or("microphone disconnected")?; } // blocks for ~20 ms of audio; None forever once the device fails
+        for s in frame.iter_mut() { // blocks for ~20 ms of audio
+            *s = loop {
+                if let Some(x) = mic.next() { failing = 0; break x; }
+                // rodio ends the stream for good on any driver report, even a harmless glitch (an xrun): open it again,
+                // quickly the first time, then once a second while the device stays gone (unplugged)
+                if sh.stop.load(Ordering::Relaxed) { return Ok(()); }
+                std::thread::sleep(Duration::from_millis(if failing > 0 { 1000 } else { 20 }));
+                failing += 1;
+                match open() {
+                    Ok(m) => { mic = m; diag(sh, "microphone stream ended; reopened it"); }
+                    Err(e) if failing == 1 => problem(sh, ctx, "Microphone", &*e),
+                    Err(_) => {}
+                }
+            };
+        }
         ts = ts.wrapping_add(FRAME as u32);
         let rms = (frame.iter().map(|s| s * s).sum::<f32>() / FRAME as f32).sqrt();
         let quiet = sh.muted.load(Ordering::Relaxed) || sh.deafened.load(Ordering::Relaxed);
