@@ -7,6 +7,7 @@ mod discord;
 mod logo;
 mod plugins;
 mod sound;
+mod update;
 mod video;
 mod voice;
 
@@ -74,6 +75,8 @@ struct App {
     settings: plugins::Settings,
     show_settings: bool,
     show_members: bool, // the group DM member list on the right
+    update: Option<update::Release>, // a newer version to offer
+    updating: Option<Arc<std::sync::atomic::AtomicU32>>, // its download progress, 0–100 (update::FAILED: try again)
     viewer: Option<(String, String)>, // in-app image viewer: (picture URL, link for "open in browser")
     // calls
     gw: Option<Sender<String>>,                // raw payloads for the main gateway
@@ -142,7 +145,7 @@ impl App {
             .or_else(|| std::fs::read_to_string(token_path()?).ok())
             .map(|t| t.trim().to_owned()).filter(|t| !t.is_empty());
         let mut app = App { ctx: ctx.clone(), tx, rx, token: None, token_input: String::new(), me: String::new(), me_avatar: String::new(), me_id: String::new(), presence: HashMap::new(), nitro: false,
-            settings: plugins::Settings::load(settings_path()), show_settings: false, show_members: true, viewer: None, status: String::new(),
+            settings: plugins::Settings::load(settings_path()), show_settings: false, show_members: true, update: None, updating: None, viewer: None, status: String::new(),
             gw: None, users: HashMap::new(), in_voice: HashMap::new(), joining: None, voice_session: None, voice_server: None,
             ring_on_join: false, call: None, incoming: None, voice_flags: HashMap::new(), sharing: None, watching: None, pending_watch: None,
             stream_frame: Arc::default(), stream_tex: None, reply_to: None, editing: None, typing: HashMap::new(),
@@ -153,6 +156,7 @@ impl App {
             logo: ctx.load_texture("logo", egui::ColorImage::from_rgba_unmultiplied([128, 128], &logo::logo_rgba(128)), Default::default()) };
         ctx.set_zoom_factor(app.settings.zoom);
         match token { Some(t) => app.login(t), None => app.start_qr() }
+        if cfg!(windows) && !cfg!(debug_assertions) { update::check(app.tx.clone(), ctx.clone()); } // installers are Windows-only; dev builds stay put
         app
     }
 
@@ -317,6 +321,7 @@ impl App {
                     }
                 }
             }
+            Ev::Update(r) => self.update = Some(r),
             Ev::Status(s) => { log(&s); self.status = s; }
             Ev::Log(s) => log(&s),
             Ev::AuthFailed => {
@@ -2221,7 +2226,38 @@ impl eframe::App for App {
         // ringing: a call coming in, or ours going out with nobody there yet (DM calls)
         let alone = self.joining.as_ref().is_some_and(|(g, c)| g.is_none() && self.in_voice.get(c).is_none_or(|p| p.iter().all(|u| *u == self.me_id)));
         self.sounds.ring(if self.incoming.is_some() { Some(true) } else if alone { Some(false) } else { None });
+        self.update_bar(ui);
         if self.token.is_some() { self.main_ui(ui) } else { self.login_ui(ui) }
+    }
+}
+
+impl App {
+    /// "A new version is out": Update now downloads it here, with progress, then installs it and restarts.
+    fn update_bar(&mut self, ui: &mut egui::Ui) {
+        let Some(r) = &self.update else { return };
+        let progress = self.updating.as_ref().map(|p| p.load(Ordering::Relaxed)).filter(|&p| p != update::FAILED);
+        let (mut go, mut later) = (false, false);
+        Panel::top("update").frame(Frame::new().fill(ACCENT.linear_multiply(0.3)).inner_margin(Margin::symmetric(16, 8))).show(ui, |ui| ui.horizontal(|ui| {
+            match progress {
+                Some(p) => {
+                    ui.label(RichText::new(format!("Downloading Dancord {}…", r.version)).strong().color(TEXT));
+                    ui.add(egui::ProgressBar::new(p as f32 / 100.0).desired_width(220.0).show_percentage());
+                }
+                None => {
+                    ui.label(RichText::new(format!("Dancord {} is available (you have {})", r.version, env!("CARGO_PKG_VERSION"))).strong().color(TEXT));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        later = ui.button("Later").clicked();
+                        go = ui.add(egui::Button::new(RichText::new("Update now").strong().color(Color32::WHITE)).fill(ACCENT)).clicked();
+                    });
+                }
+            }
+        }));
+        if go {
+            let p = Arc::new(std::sync::atomic::AtomicU32::new(0));
+            update::install(r.clone(), p.clone(), self.tx.clone(), self.ctx.clone());
+            self.updating = Some(p);
+        }
+        if later { self.update = None; }
     }
 }
 

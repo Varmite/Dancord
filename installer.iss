@@ -34,4 +34,5 @@ Name: "{autoprograms}\Dancord"; Filename: "{app}\dancord.exe"
 Name: "{autodesktop}\Dancord"; Filename: "{app}\dancord.exe"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\dancord.exe"; Description: "{cm:LaunchProgram,Dancord}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\dancord.exe"; Description: "{cm:LaunchProgram,Dancord}"; Flags: nowait postinstall
+; no skipifsilent: in-app updates install with /SILENT, and the app should come back afterwards

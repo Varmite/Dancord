@@ -128,6 +128,7 @@ pub enum Ev {
     History(String, Vec<Msg>),
     Status(String),
     Log(String), // diagnostics: written to dancord.log only
+    Update(crate::update::Release), // a newer Dancord is on GitHub
     AuthFailed,
     Token(String),              // a login method produced a token
     Mfa(String),                // email login needs a 2FA code; holds the ticket
