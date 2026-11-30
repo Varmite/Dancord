@@ -276,6 +276,22 @@ impl Dave {
     }
 }
 
+impl Dave {
+    /// A frame from an ssrc nobody has told us the owner of yet: whichever member's key opens it sent it. Only
+    /// encrypted frames (an AEAD tag can't be faked without the key), never our own.
+    pub fn decrypt_unknown(&mut self, frame: &[u8]) -> Option<(u64, Vec<u8>)> {
+        if !frame.ends_with(&MAGIC) { return None; }
+        let (nonce, body, tag, clear) = parse_frame(frame)?;
+        let me = self.me;
+        for ratchets in [&mut self.recv, &mut self.recv_old] {
+            for (&user, r) in ratchets.iter_mut().filter(|(u, _)| **u != me) {
+                if let Some(plain) = open(r.key(nonce >> 24), nonce, body, tag, &clear) { return Some((user, plain)); }
+            }
+        }
+        None
+    }
+}
+
 #[cfg(test)]
 impl Dave {
     /// Test helper: the same key for sending and for receiving from `user`.
@@ -301,16 +317,39 @@ pub fn nal_units(frame: &[u8]) -> Vec<&[u8]> {
     }).collect()
 }
 
-/// The frame with 4-byte start codes, and the ranges DAVE leaves readable: every start code and NAL
-/// header byte, and whole non-video NAL units (SPS, PPS, SEI, …), merged where adjacent.
+/// How many bytes of a slice, after its NAL header, cover its first three Exp-Golomb numbers (first_mb_in_slice,
+/// slice_type, pic_parameter_set_id). Discord's receivers read the PPS id before decrypting, to put frames together,
+/// so these stay readable. Exactly libdave's BytesCoveringH264PPS: emulation-prevention bytes (00 00 03) are stepped
+/// over, and a run of 32 zero bits counts as malformed (0).
+fn bytes_covering_pps(p: &[u8]) -> usize {
+    let (mut bit, mut zeros, mut parsed) = (0usize, 0, 0);
+    while bit < p.len() * 8 && parsed < 3 {
+        let (i, at) = (bit / 8, bit % 8);
+        if at == 0 && i >= 2 && p[i] == 3 && p[i - 1] == 0 && p[i - 2] == 0 { bit += 8; continue; }
+        if p[i] & (0x80 >> at) == 0 {
+            zeros += 1;
+            bit += 1;
+            if zeros >= 32 { return 0; }
+        } else {
+            parsed += 1;
+            bit += 1 + zeros;
+            zeros = 0;
+        }
+    }
+    bit / 8 + 1
+}
+
+/// The frame with 4-byte start codes (what WebRTC turns them all into on the receiving side), and the ranges DAVE
+/// leaves readable, as libdave does: for slices (NAL types 1 and 5) the start code, NAL header and the bytes up to
+/// the PPS id; every other NAL unit (SPS, PPS, SEI, …) whole. Merged where adjacent.
 fn h264_layout(frame: &[u8]) -> (Vec<u8>, Vec<(usize, usize)>) {
     let (mut out, mut clear): (Vec<u8>, Vec<(usize, usize)>) = (Vec::new(), Vec::new());
     for nal in nal_units(frame) {
         let start = out.len();
         out.extend([0, 0, 0, 1]);
         out.extend(nal);
-        let video = matches!(nal.first().map(|b| b & 0x1f), Some(1..=5)); // VCL NAL unit types
-        let len = if video { 5 } else { 4 + nal.len() };
+        let slice = matches!(nal.first().map(|b| b & 0x1f), Some(1 | 5));
+        let len = 4 + if slice { (1 + bytes_covering_pps(&nal[1..])).min(nal.len()) } else { nal.len() };
         match clear.last_mut() {
             Some((o, l)) if *o + *l == start => *l += len,
             _ => clear.push((start, len)),
@@ -474,18 +513,30 @@ mod tests {
     }
 
     #[test]
+    fn slice_header_numbers() {
+        assert_eq!(bytes_covering_pps(&[0b1110_0000]), 1); // three one-bit numbers (all 0) in the first byte
+        assert_eq!(bytes_covering_pps(&[9, 9, 9, 9]), 4); // 0001001 = 8, three times: ends in byte 3
+        assert_eq!(bytes_covering_pps(&[0, 0, 0, 0, 0]), 0); // 32 zero bits: malformed
+        // two one-bit numbers, then a long third one whose zero run meets 00 00 03: the 03 is an emulation-prevention
+        // byte, not data, so it's stepped over (the 1 is then bit 32, 22 bits follow: up to bit 55, byte 7).
+        // Counted as data, its 1 bits would end the run instead (bit 59: 8).
+        assert_eq!(bytes_covering_pps(&[0b1100_0000, 0, 0, 3, 0b1000_0000]), 7);
+    }
+
+    #[test]
     fn h264_frames() {
         // SPS, PPS (3-byte start code), then an IDR slice
         let frame = [&[0, 0, 0, 1, 0x67, 1, 2, 3][..], &[0, 0, 1, 0x68, 4, 5], &[0, 0, 0, 1, 0x65, 9, 9, 9, 9, 9, 9]].concat();
         assert_eq!(nal_units(&frame), [&[0x67, 1, 2, 3][..], &[0x68, 4, 5], &[0x65, 9, 9, 9, 9, 9, 9]]);
         let (laid, clear) = h264_layout(&frame);
         assert_eq!(&laid[8..12], &[0, 0, 0, 1]); // 3-byte start code made 4
-        assert_eq!(clear, [(0, 8 + 7 + 5)]); // SPS + PPS whole, then the slice's start code and header
+        // SPS + PPS whole, then the slice's start code, header, and the 4 bytes holding its first three numbers
+        assert_eq!(clear, [(0, 8 + 7 + 4 + 1 + 4)]);
         let mut tx = Ratchet::new(vec![1; 16]);
         let mut rx = tx.clone();
         let out = seal(tx.key(0), 7, &laid, &clear);
-        assert_eq!(&out[..20], &laid[..20]); // readable as-is
-        assert_ne!(&out[20..26], &laid[20..26]); // slice data encrypted
+        assert_eq!(&out[..24], &laid[..24]); // readable as-is
+        assert_ne!(&out[24..26], &laid[24..26]); // slice data encrypted
         let (n, body, tag, c) = parse_frame(&out).unwrap();
         assert_eq!(c, clear);
         assert_eq!(open(rx.key(0), n, body, tag, &c).unwrap(), laid);
@@ -539,5 +590,9 @@ mod tests {
         assert_eq!(a.decrypt(2, &b.encrypt(b"hi")).unwrap(), b"hi");
         assert!(b.decrypt(1, b"injected").is_none()); // plain audio is refused once DAVE is on
         assert!(b.decrypt(0, &frame).is_none()); // and so is an unknown sender
+        assert_eq!(b.decrypt_unknown(&frame), Some((1, b"hello".to_vec()))); // until a member's key opens it: theirs
+        assert!(b.decrypt_unknown(b"plain").is_none()); // plain frames never get a name
+        let mine = a.encrypt(b"mine");
+        assert!(a.decrypt_unknown(&mine).is_none()); // nor do our own
     }
 }

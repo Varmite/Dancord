@@ -7,6 +7,7 @@ edition = "2024"
 aes-gcm = "0.10.3"
 base64 = "0.23.1"
 chacha20poly1305 = "0.10.1"
+cpal = "0.18.2" # the microphone directly: rodio's wrapper quits on harmless driver hiccups
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
 flate2 = "1.1.11" # gateway zlib-stream: READY shrinks ~5x
 eframe = { version = "0.37.0", default-features = false, features = ["glow", "default_fonts", "accesskit", "wayland", "x11", "links", "clipboard"] }
@@ -24,6 +25,7 @@ rand = "0.10.4"
 rfd = "0.18.0" # native open-file dialog
 rodio = { version = "0.23.0", default-features = false, features = ["playback", "recording", "experimental"] } # recording: microphone for calls; experimental: picking the speakers
 rsa = "0.10.0"
+sonora = "0.3.0" # WebRTC audio processing in pure Rust: echo cancellation (AEC3) for calls
 serde_json = "1.0.154"
 sha2 = "0.11.2"
 tungstenite = { version = "0.30.0", features = ["rustls-tls-webpki-roots"] }

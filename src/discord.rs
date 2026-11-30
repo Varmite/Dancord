@@ -137,6 +137,9 @@ pub enum Ev {
     Gifs(Vec<Gif>),             // GIF search results
     // calls
     Users(Vec<(String, String, String)>), // (id, name, avatar) of people we may need to show
+    Relationships(Vec<(String, u8)>), // everyone we're friends with, blocked or have a request with: (user id, type), from READY
+    Relationship { id: String, kind: Option<u8> }, // one changed; None: gone (unfriended, request ignored or cancelled)
+    FriendRequest(Result<String, String>), // how sending one went, in words for the Add Friend page
     VoiceState { user_id: String, channel_id: Option<String>, session_id: String, flags: VoiceFlags }, // channel None: left
     StreamCreate { key: String, rtc_server_id: String },          // a Go Live stream we start or watch has a media server
     StreamServer { key: String, endpoint: String, token: String },
@@ -437,7 +440,19 @@ fn voice_state(d: &Value) -> Ev {
 /// Everyone READY tells us about by name: DM recipients and the `users` list.
 fn ready_users(d: &Value) -> Vec<(String, String, String)> {
     let dm_people = d["private_channels"].as_array().into_iter().flatten().flat_map(|c| c["recipients"].as_array().into_iter().flatten());
-    d["users"].as_array().into_iter().flatten().chain(dm_people).map(|u| (s(&u["id"]), user_name(u), avatar_url(u))).collect()
+    let related = d["relationships"].as_array().into_iter().flatten().map(|r| &r["user"]).filter(|u| u.is_object()); // older READYs carry them here
+    d["users"].as_array().into_iter().flatten().chain(dm_people).chain(related).map(|u| (s(&u["id"]), user_name(u), avatar_url(u))).collect()
+}
+
+/// Relationship types, as Discord numbers them (2 is blocked).
+pub const FRIEND: u8 = 1;
+pub const INCOMING: u8 = 3; // a request to us
+pub const OUTGOING: u8 = 4; // our request, not answered yet
+
+/// (user id, type) for everyone READY lists as a friend, blocked, or with a request either way.
+fn ready_relationships(d: &Value) -> Vec<(String, u8)> {
+    d["relationships"].as_array().into_iter().flatten()
+        .filter_map(|r| Some((r["id"].as_str().or(r["user_id"].as_str())?.to_owned(), r["type"].as_u64()? as u8))).collect()
 }
 
 /// (user id, status) from a presence object; READY's merged lists use `user_id` instead of `user.id`.
@@ -478,13 +493,13 @@ fn ready_presences(d: &Value) -> Vec<(String, Presence)> {
 /// Runs forever on its own thread, reconnecting on errors. Stops only on auth failure.
 /// `cmds`: raw gateway payloads to send (voice state updates for calls).
 /// What READY says about us, our servers and DMs, as UI events.
-fn ready_events(d: &Value) -> [Ev; 2] {
+fn ready_events(d: &Value) -> [Ev; 3] {
     let mut guilds = vec![parse_dms(d)];
     guilds.extend(d["guilds"].as_array().into_iter().flatten().filter_map(parse_guild));
     let status = d["user_settings"]["status"].as_str().or(d["sessions"][0]["status"].as_str()).unwrap_or("online").to_owned();
     [Ev::Ready { me: user_name(&d["user"]), me_id: s(&d["user"]["id"]), avatar: avatar_url(&d["user"]), status,
         nitro: d["user"]["premium_type"].as_u64().unwrap_or(0) > 0, guilds, presences: ready_presences(d) },
-     Ev::Users(ready_users(d))]
+     Ev::Users(ready_users(d)), Ev::Relationships(ready_relationships(d))]
 }
 
 /// `cache`: where the last READY is kept. It's shown straight away (Discord takes a second or two to
@@ -589,6 +604,12 @@ fn session(token: &str, tx: &Sender<Ev>, ctx: &Context, cmds: &std::sync::mpsc::
                     Some("MESSAGE_UPDATE") => send(parse_edit(d)),
                     Some("MESSAGE_DELETE") => send(Ev::Delete { channel_id: s(&d["channel_id"]), id: s(&d["id"]) }),
                     Some("TYPING_START") => send(Ev::Typing { channel_id: s(&d["channel_id"]), user_id: s(&d["user_id"]) }),
+                    Some("RELATIONSHIP_ADD" | "RELATIONSHIP_UPDATE") => {
+                        let u = &d["user"];
+                        if u.is_object() { send(Ev::Users(vec![(s(&u["id"]), user_name(u), avatar_url(u))])); }
+                        if let Some(t) = d["type"].as_u64() { send(Ev::Relationship { id: s(&d["id"]), kind: Some(t as u8) }); }
+                    }
+                    Some("RELATIONSHIP_REMOVE") => send(Ev::Relationship { id: s(&d["id"]), kind: None }),
                     Some(t @ ("MESSAGE_REACTION_ADD" | "MESSAGE_REACTION_REMOVE")) => send(Ev::React {
                         channel_id: s(&d["channel_id"]), message_id: s(&d["message_id"]), user_id: s(&d["user_id"]),
                         reaction: reaction_of(&d["emoji"]), add: t == "MESSAGE_REACTION_ADD" }),
@@ -764,6 +785,64 @@ pub fn fetch_older(token: String, channel: String, before: String, tx: Sender<Ev
     });
 }
 
+/// "name", "@name" or the old "name#1234", as the Add Friend box takes them, into Discord's request body.
+fn friend_body(input: &str) -> Value {
+    let name = input.trim().trim_start_matches('@');
+    match name.rsplit_once('#') {
+        Some((n, d)) if d.len() == 4 && d.bytes().all(|b| b.is_ascii_digit()) => json!({"username": n, "discriminator": d.parse::<u16>().unwrap_or(0)}),
+        _ => json!({"username": name, "discriminator": null}),
+    }
+}
+
+/// What Discord's refusal of a relationship change means, in the words its own app uses where it has them.
+fn friend_error(v: &Value) -> String {
+    if !v["captcha_key"].is_null() || !v["captcha_sitekey"].is_null() {
+        return "Discord wants a captcha for this one: send it from the Discord app or website.".into();
+    }
+    match v["code"].as_u64() {
+        Some(80004) => "Hm, didn't work. Double check that the username is correct.".into(),
+        Some(80007) => "You're already friends with that user!".into(),
+        Some(80000) => "That user isn't accepting friend requests.".into(),
+        _ => v["message"].as_str().map_or("Something went wrong. Try again.".to_owned(), str::to_owned),
+    }
+}
+
+/// One relationship call (POST/PUT with a JSON body, or DELETE). Err: why not, readable.
+fn friend_call(token: &str, method: &str, path: &str, body: Value) -> Result<(), String> {
+    let url = format!("{API}{path}");
+    let r = match method {
+        "POST" => ureq::post(&url).config().http_status_as_error(false).build().header("Authorization", token).send_json(body),
+        "PUT" => ureq::put(&url).config().http_status_as_error(false).build().header("Authorization", token).send_json(body),
+        _ => ureq::delete(&url).config().http_status_as_error(false).build().header("Authorization", token).call(),
+    };
+    let mut r = r.map_err(|e| format!("Couldn't reach Discord: {e}"))?;
+    if r.status().is_success() { return Ok(()); }
+    Err(friend_error(&r.body_mut().read_json::<Value>().unwrap_or_default()))
+}
+
+/// Sends a friend request by username; how it went comes back as Ev::FriendRequest. The new pending request
+/// itself arrives from the gateway (RELATIONSHIP_ADD), like every other change.
+pub fn send_friend_request(token: String, username: String, tx: Sender<Ev>, ctx: Context) {
+    std::thread::spawn(move || {
+        let name = username.trim().trim_start_matches('@').to_owned();
+        let r = friend_call(&token, "POST", "/users/@me/relationships", friend_body(&username))
+            .map(|()| format!("Success! Your friend request to {name} was sent."));
+        let _ = tx.send(Ev::FriendRequest(r));
+        ctx.request_repaint();
+    });
+}
+
+/// `accept`: accept their request (PUT). Otherwise remove the friend, ignore their request or cancel ours (DELETE).
+pub fn set_friend(token: String, user: String, accept: bool, tx: Sender<Ev>, ctx: Context) {
+    std::thread::spawn(move || {
+        let path = format!("/users/@me/relationships/{user}");
+        if let Err(e) = friend_call(&token, if accept { "PUT" } else { "DELETE" }, &path, json!({})) {
+            let _ = tx.send(Ev::Status(e));
+            ctx.request_repaint();
+        }
+    });
+}
+
 /// Fire-and-forget REST call on its own thread; failures show in the status line.
 fn rest(token: String, method: &'static str, path: String, body: Option<Value>, what: &'static str, tx: Sender<Ev>, ctx: Context) {
     std::thread::spawn(move || {
@@ -903,6 +982,20 @@ mod tests {
         assert_eq!((m.reactions[1].key.as_str(), m.reactions[1].emoji.as_str()), ("pog:77", ":pog:"));
         assert_eq!(percent("👍"), "%F0%9F%91%8D");
         assert_eq!(percent("pog:77"), "pog:77");
+    }
+
+    #[test]
+    fn friends_and_requests() {
+        let d = json!({"relationships": [{"id": "1", "type": 1, "user": {"id": "1", "username": "ann"}}, {"id": "2", "type": 3},
+            {"user_id": "3", "type": 4}, {"id": "4"}]}); // the last has no type: skipped
+        assert_eq!(ready_relationships(&d), [("1".into(), FRIEND), ("2".into(), INCOMING), ("3".into(), OUTGOING)]);
+        assert!(ready_users(&d).iter().any(|(id, name, _)| id == "1" && name == "ann")); // names come along
+        assert_eq!(friend_body(" @Ann "), json!({"username": "Ann", "discriminator": null}));
+        assert_eq!(friend_body("old#0420"), json!({"username": "old", "discriminator": 420}));
+        assert_eq!(friend_body("odd#name"), json!({"username": "odd#name", "discriminator": null}));
+        assert_eq!(friend_error(&json!({"code": 80004, "message": "No users with DiscordTag exist"})), "Hm, didn't work. Double check that the username is correct.");
+        assert!(friend_error(&json!({"captcha_key": ["captcha-required"], "captcha_sitekey": "x"})).contains("captcha"));
+        assert_eq!(friend_error(&json!({"code": 1, "message": "Nope"})), "Nope"); // anything else: Discord's own words
     }
 
     #[test]

@@ -75,6 +75,11 @@ struct App {
     settings: plugins::Settings,
     show_settings: bool,
     show_members: bool, // the group DM member list on the right
+    relationships: HashMap<String, u8>, // user id -> discord::FRIEND / INCOMING / OUTGOING (2: blocked)
+    friends_tab: usize,                 // the Friends page: Online, All, Pending, Add Friend
+    friend_name: String,                // the Add Friend box
+    friend_result: Option<Result<String, String>>, // how the last request went
+    unfriend: Option<String>,           // whose Remove was clicked once: a second click removes
     update: Option<update::Release>, // a newer version to offer
     updating: Option<Arc<std::sync::atomic::AtomicU32>>, // its download progress, 0–100 (update::FAILED: try again)
     viewer: Option<(String, String)>, // in-app image viewer: (picture URL, link for "open in browser")
@@ -145,7 +150,7 @@ impl App {
             .or_else(|| std::fs::read_to_string(token_path()?).ok())
             .map(|t| t.trim().to_owned()).filter(|t| !t.is_empty());
         let mut app = App { ctx: ctx.clone(), tx, rx, token: None, token_input: String::new(), me: String::new(), me_avatar: String::new(), me_id: String::new(), presence: HashMap::new(), nitro: false,
-            settings: plugins::Settings::load(settings_path()), show_settings: false, show_members: true, update: None, updating: None, viewer: None, status: String::new(),
+            settings: plugins::Settings::load(settings_path()), show_settings: false, show_members: true, relationships: HashMap::new(), friends_tab: 0, friend_name: String::new(), friend_result: None, unfriend: None, update: None, updating: None, viewer: None, status: String::new(),
             gw: None, users: HashMap::new(), in_voice: HashMap::new(), joining: None, voice_session: None, voice_server: None,
             ring_on_join: false, call: None, incoming: None, voice_flags: HashMap::new(), sharing: None, watching: None, pending_watch: None,
             stream_frame: Arc::default(), stream_tex: None, reply_to: None, editing: None, typing: HashMap::new(),
@@ -221,12 +226,24 @@ impl App {
                 None => self.guilds.push(g),
             },
             Ev::Users(list) => for (id, name, avatar) in list { self.users.insert(id, (name, avatar)); },
+            Ev::Relationships(list) => self.relationships = list.into_iter().collect(),
+            Ev::Relationship { id, kind } => match kind {
+                Some(k) => { self.relationships.insert(id, k); }
+                None => { self.relationships.remove(&id); }
+            },
+            Ev::FriendRequest(r) => {
+                if r.is_ok() { self.friend_name.clear(); }
+                self.friend_result = Some(r);
+            }
             Ev::VoiceState { user_id, channel_id, session_id, flags } => {
                 // someone coming into or leaving our call (us included, on joining) gets Discord's join / leave sound
                 let ours = self.joining.as_ref().map(|(_, c)| c.clone());
                 let was = ours.as_ref().is_some_and(|c| self.in_voice.get(c).is_some_and(|p| p.contains(&user_id)));
                 let now = ours.is_some() && channel_id == ours;
                 if now && !was { self.sounds.play(Sfx::Join); } else if was && !now && user_id != self.me_id { self.sounds.play(Sfx::Leave); }
+                // anyone in our call (us too) going live or stopping, as Discord sounds it
+                let streamed = self.voice_flags.get(&user_id).is_some_and(|f| f.streaming);
+                if now && was && flags.streaming != streamed { self.sounds.play(if flags.streaming { Sfx::StreamStart } else { Sfx::StreamStop }); }
                 for people in self.in_voice.values_mut() { people.retain(|u| *u != user_id); }
                 if let Some(ch) = &channel_id { self.in_voice.entry(ch.clone()).or_default().push(user_id.clone()); }
                 self.voice_flags.insert(user_id.clone(), flags);
@@ -411,7 +428,7 @@ impl App {
             // a stream's DAVE group is keyed one below its media server id (as Discord's clients do)
             let dave_channel = rtc.parse::<u64>().map_or_else(|_| rtc.clone(), |n| (n - 1).to_string());
             let t = call::Target { endpoint: endpoint.clone(), token: token.clone(), session_id: session.clone(), server_id: rtc.clone(),
-                user_id: me.clone(), channel_id: dave_channel, mic: String::new(), speakers: String::new(), video: Some(video), volumes: HashMap::new() };
+                user_id: me.clone(), channel_id: dave_channel, mic: String::new(), speakers: String::new(), video: Some(video), volumes: HashMap::new(), gains: (1.0, 1.0), echo: false };
             s.conn = Some(call::start(t, 0.0, self.tx.clone(), self.ctx.clone()));
         }
     }
@@ -443,7 +460,8 @@ impl App {
         if self.call.is_some() { return; }
         let t = call::Target { endpoint: endpoint.clone(), token: token.clone(), session_id: session.clone(), server_id: server_id.clone(),
             user_id: self.me_id.clone(), channel_id: channel.clone(), mic: self.settings.mic.clone(), speakers: self.settings.speakers.clone(), video: None,
-            volumes: self.settings.volumes.iter().filter_map(|(id, g)| Some((id.parse().ok()?, *g))).collect() };
+            volumes: self.settings.volumes.keys().chain(&self.settings.muted_users).filter_map(|id| Some((id.parse().ok()?, self.gain_of(id)))).collect(),
+            gains: (self.settings.input_volume, self.settings.output_volume), echo: self.settings.echo_cancellation };
         self.call = Some(call::start(t, self.settings.mic_gate, self.tx.clone(), self.ctx.clone()));
         if std::mem::take(&mut self.ring_on_join) { discord::ring(self.token.clone().unwrap(), channel.clone()); }
     }
@@ -522,6 +540,16 @@ impl App {
         if let (Some(user), Some((guild, channel))) = (c.watch, self.joining.clone()) { self.watch(guild, channel, &user); }
         if c.leave { self.leave_call(); }
         if let Some((id, pos)) = c.menu { self.ctx_menu = Some(CtxMenu { target: Target::User { id }, pos, confirm: false }); }
+    }
+
+    /// How loud we play someone in calls: their User Volume, or nothing if we muted them.
+    fn gain_of(&self, id: &str) -> f32 {
+        if self.settings.muted_users.iter().any(|m| m == id) { 0.0 } else { self.settings.volumes.get(id).copied().unwrap_or(1.0) }
+    }
+
+    /// Pushes someone's volume or mute into the running call (callers save the settings).
+    fn apply_gain(&self, id: &str) {
+        if let (Some(c), Ok(u)) = (&self.call, id.parse::<u64>()) { c.volumes.lock().unwrap().insert(u, self.gain_of(id)); }
     }
 
     /// (name, avatar) for a user id, as far as we know them.
@@ -688,6 +716,7 @@ impl App {
         let channel_name = current.map(|c| c.name.clone());
         let group = current.filter(|c| self.guild == 0 && !c.members.is_empty()).map(|c| c.members.clone()); // group DM: who's in it
         let header_icon = current.filter(|_| self.guild == 0).map(|c| (c.icon.clone(), c.user_id.clone())); // DMs sit in slot 0
+        let speaking = self.call.as_ref().map(|c| c.speaking.lock().unwrap().clone()).unwrap_or_default(); // for the green rings
         let presence = &self.presence;
         let status_of = |user_id: &str| presence.get(user_id).map(|p| p.status.as_str());
         let (mut settings_click, mut call_clicks, mut join) = (false, CallClicks::default(), None::<(Option<String>, String)>);
@@ -695,6 +724,7 @@ impl App {
         let mut watch: Option<(Option<String>, String, String)> = None; // (guild, channel, streamer) clicked in the channel list
         let mut filter = self.dm_filter.clone();
         let mut menu_open = None; // a channel or DM right-clicked in the list
+        let mut friends_click = false;
         let side = Panel::left("channels").resizable(true).default_size(294.0).frame(Frame::new().fill(SIDEBAR)).show(ui, |ui| {
             Panel::bottom("me-pad").exact_size(ME_SPACE).frame(Frame::NONE).show(ui, |_| {});
             if self.joining.is_some() {
@@ -722,6 +752,8 @@ impl App {
                 Frame::new().inner_margin(Margin { left: 8, right: 8, top: 8, bottom: 8 }).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
                     if dm {
+                        let pending = self.relationships.values().filter(|&&t| t == discord::INCOMING).count();
+                        friends_click = friends_row(ui, self.channel.is_none(), pending);
                         ui.add_space(8.0);
                         ui.horizontal(|ui| { ui.add_space(10.0); ui.label(RichText::new("Direct Messages").size(14.0).color(MUTED)); });
                         ui.add_space(4.0);
@@ -754,7 +786,10 @@ impl App {
                                 let flags = self.voice_flags.get(id).copied().unwrap_or_default();
                                 let r = ui.horizontal(|ui| {
                                     ui.add_space(32.0);
-                                    avatar(ui, &name, &pic, 24.0, None, SIDEBAR);
+                                    let a = avatar(ui, &name, &pic, 24.0, None, SIDEBAR);
+                                    if speaking.get(id).is_some_and(|t| t.elapsed() < Duration::from_millis(300)) {
+                                        ui.painter().circle_stroke(a.rect.center(), 13.5, Stroke::new(2.0, ONLINE)); // talking
+                                    }
                                     rich_text(ui, &name, 14.0, false, |t| RichText::new(t).size(14.0).color(CHANNEL));
                                     if flags.deaf { ui.label(RichText::new("🔇").small().color(MUTED)); }
                                     else if flags.muted { ui.label(RichText::new("🎙̸").small().color(MUTED)).on_hover_text("Muted"); }
@@ -764,6 +799,10 @@ impl App {
                                     }
                                 }).response;
                                 let r = ui.interact(r.rect, ui.scope_id().with(("vc", id)), Sense::click());
+                                if r.secondary_clicked() {
+                                    menu_open = Some(CtxMenu { target: Target::User { id: id.clone() }, pos: r.interact_pointer_pos().unwrap_or(r.rect.center()), confirm: false });
+                                }
+                                if r.clicked() && !flags.streaming { profile_click = Some(id.clone()); }
                                 if flags.streaming && *id != self.me_id && r.on_hover_text("Watch stream").clicked() {
                                     watch = Some((Some(g.id.clone()), c.id.clone(), id.clone()));
                                 }
@@ -806,7 +845,7 @@ impl App {
 
         let head = Panel::top("header").exact_size(HEAD).frame(Frame::new().fill(MAIN).inner_margin(Margin::symmetric(16, 0))).show(ui, |ui| {
             ui.horizontal_centered(|ui| {
-                let name = channel_name.as_deref().unwrap_or("Dancord");
+                let name = channel_name.as_deref().unwrap_or(if self.guild == 0 { "Friends" } else { "Dancord" });
                 if let Some((icon, user_id)) = &header_icon {
                     let st = if user_id.is_empty() { None } else { status_of(user_id) };
                     if avatar(ui, name, icon, 24.0, st, MAIN).clicked() && !user_id.is_empty() { profile_click = Some(user_id.clone()); }
@@ -875,6 +914,7 @@ impl App {
         }
         if settings_click { self.show_settings = !self.show_settings; }
         self.dm_filter = filter;
+        if friends_click { self.channel = None; }
         if menu_open.is_some() { self.ctx_menu = menu_open; }
         if let Some(id) = profile_click { self.open_profile(id); }
         self.apply_call_clicks(call_clicks);
@@ -947,6 +987,7 @@ impl App {
             self.picker_ui(&ch);
         }
         CentralPanel::default().frame(Frame::new().fill(MAIN)).show(ui, |ui| {
+            if self.guild == 0 && self.channel.is_none() { self.friends_ui(ui); return; } // the DM home: Friends, as in Discord
             let Some(list) = self.channel.as_ref().and_then(|c| self.msgs.get(c)) else {
                 ui.centered_and_justified(|ui| ui.label(RichText::new("Pick a channel to start chatting").size(16.0).color(MUTED)));
                 return;
@@ -1185,7 +1226,7 @@ impl App {
         let muted = match &target {
             Target::Dm { id, .. } | Target::Channel { id, .. } => self.settings.muted.contains(id),
             Target::Guild(i) => self.guilds.get(*i).is_some_and(|g| self.settings.muted.contains(&g.id)),
-            Target::User { .. } => false,
+            Target::User { id } => self.settings.muted_users.contains(id), // muted for us in calls
         };
         // someone else in our call: their volume, in percent, for the slider
         let mut volume = match &target {
@@ -1194,6 +1235,9 @@ impl App {
             _ => None,
         };
         let before = volume;
+        let mut settled = false; // the volume slider was let go
+        // where we stand with them, for Add / Accept / Cancel / Remove Friend (nothing for ourselves or people we blocked)
+        let rel = match &target { Target::User { id } if *id != self.me_id => Some(self.relationships.get(id).copied()), _ => None };
         let mut pick = None;
         let card = menu_card(&ctx, "ctx-menu", menu.pos, |ui| {
             let mut item = |ui: &mut egui::Ui, label: &str, key: &'static str, danger: bool| if menu_item(ui, label, danger) { pick = Some(key); };
@@ -1227,11 +1271,20 @@ impl App {
                     item(ui, "Profile", "profile", false);
                     item(ui, "Message", "message", false);
                     item(ui, "Mention", "mention", false);
+                    match rel {
+                        Some(None) => item(ui, "Add Friend", "friend_add", false),
+                        Some(Some(discord::INCOMING)) => item(ui, "Accept Friend Request", "friend_add", false),
+                        Some(Some(discord::OUTGOING)) => item(ui, "Cancel Friend Request", "friend_drop", false),
+                        Some(Some(discord::FRIEND)) => item(ui, if confirm { "Click again to remove" } else { "Remove Friend" }, "friend_drop", true),
+                        _ => {}
+                    }
                     if let Some(v) = volume.as_mut() {
                         menu_sep(ui);
+                        item(ui, if muted { "Unmute" } else { "Mute" }, "local_mute", false); // only for us, like Discord's
                         ui.label(RichText::new("User Volume").size(13.0).color(MUTED));
                         ui.spacing_mut().slider_width = 150.0;
-                        ui.add(egui::Slider::new(v, 50.0..=400.0).step_by(1.0).suffix("%"));
+                        let r = ui.add(egui::Slider::new(v, 50.0..=400.0).step_by(1.0).suffix("%"));
+                        settled = r.drag_stopped() || (r.changed() && !r.dragged()); // let go, or a click or key: save then
                     }
                     menu_sep(ui);
                     item(ui, "Copy User ID", "copy_user", false);
@@ -1241,14 +1294,15 @@ impl App {
         if let (Target::User { id }, Some(v)) = (&target, volume.filter(|_| volume != before)) {
             let gain = v / 100.0;
             if gain == 1.0 { self.settings.volumes.remove(id); } else { self.settings.volumes.insert(id.clone(), gain); }
-            if let (Some(c), Ok(u)) = (&self.call, id.parse::<u64>()) { c.volumes.lock().unwrap().insert(u, gain); }
-            self.settings.save(settings_path());
+            self.apply_gain(id);
         }
+        if settled { self.settings.save(settings_path()); } // once, not on every frame of a drag
         let Some(key) = pick else {
             if ctx.input(|i| i.pointer.any_pressed() || i.key_pressed(Key::Escape)) && !card.response.contains_pointer() { self.ctx_menu = None; }
             return;
         };
-        if key == "close" && matches!(target, Target::Dm { group: true, .. }) && !confirm { // leaving a group asks twice
+        let unfriending = key == "friend_drop" && rel == Some(Some(discord::FRIEND));
+        if (unfriending || key == "close" && matches!(target, Target::Dm { group: true, .. })) && !confirm { // leaving a group or a friendship asks twice
             if let Some(m) = &mut self.ctx_menu { m.confirm = true; }
             return;
         }
@@ -1277,6 +1331,13 @@ impl App {
             ("mention", Target::User { id }) => {
                 self.input.push_str(&format!("<@{id}> "));
                 ctx.memory_mut(|m| m.request_focus(composer_id()));
+            }
+            ("friend_add", Target::User { id }) => discord::set_friend(token, id, true, tx, ctx), // sends a request, or accepts theirs
+            ("friend_drop", Target::User { id }) => discord::set_friend(token, id, false, tx, ctx),
+            ("local_mute", Target::User { id }) => {
+                if muted { self.settings.muted_users.retain(|m| *m != id); } else { self.settings.muted_users.push(id.clone()); }
+                self.apply_gain(&id);
+                self.settings.save(settings_path());
             }
             _ => {}
         }
@@ -1410,94 +1471,325 @@ impl App {
         } else if modal.should_close() && self.viewer.is_none() { self.profile = None; }
     }
 
+    /// Discord's Friends page: Online, All, Pending (accept, ignore or cancel requests) and Add Friend (send one).
+    fn friends_ui(&mut self, ui: &mut egui::Ui) {
+        use discord::{FRIEND, INCOMING, OUTGOING};
+        let pending = self.relationships.values().filter(|&&t| t == INCOMING).count();
+        let mut act: Option<(&'static str, String)> = None;
+        Frame::new().inner_margin(Margin::symmetric(24, 16)).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                for (i, name) in ["Online", "All", "Pending"].into_iter().enumerate() {
+                    let on = self.friends_tab == i;
+                    let r = ui.add(egui::Button::new(RichText::new(name).size(15.0).color(if on { TEXT } else { CHANNEL }))
+                        .fill(if on { SELECTED } else { Color32::TRANSPARENT }).corner_radius(4).min_size(vec2(0.0, 28.0)));
+                    if r.clicked() { self.friends_tab = i; }
+                    if i == 2 && pending > 0 { // Discord's red count on Pending
+                        let (b, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
+                        mention_badge(ui, b.center(), pending as u32, MAIN);
+                    }
+                }
+                let add = self.friends_tab == 3;
+                let r = ui.add(egui::Button::new(RichText::new("Add Friend").size(15.0).strong().color(if add { ONLINE } else { Color32::WHITE }))
+                    .fill(if add { Color32::TRANSPARENT } else { ONLINE }).corner_radius(4).min_size(vec2(0.0, 28.0)));
+                if r.clicked() { self.friends_tab = 3; }
+            });
+            ui.add_space(12.0);
+            divider(ui);
+            ui.add_space(16.0);
+            if self.friends_tab == 3 {
+                ui.label(RichText::new("ADD FRIEND").size(16.0).strong().color(TEXT));
+                ui.label(RichText::new("You can add friends with their Discord username.").size(14.0).color(MUTED));
+                ui.add_space(14.0);
+                let edge = match &self.friend_result { Some(Ok(_)) => ONLINE, Some(Err(_)) => DELETED, None => BORDER };
+                let ready = !self.friend_name.trim().trim_start_matches('@').is_empty();
+                let mut send = false;
+                Frame::new().fill(RAIL).stroke(Stroke::new(1.0, edge)).corner_radius(8).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let w = (ui.available_width() - 190.0).max(120.0);
+                        let r = ui.add(input(&mut self.friend_name, w).hint_text("Username").font(FontId::proportional(16.0)).background_color(RAIL));
+                        if r.changed() { self.friend_result = None; }
+                        send |= ready && r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            send |= ui.add_enabled(ready, egui::Button::new(RichText::new("Send Friend Request").strong().color(Color32::WHITE))
+                                .fill(ACCENT).min_size(vec2(170.0, 32.0))).clicked();
+                        });
+                    });
+                });
+                if let Some(r) = &self.friend_result {
+                    let (text, color) = match r { Ok(t) => (t, ONLINE), Err(t) => (t, DELETED) };
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(text).size(14.0).color(color));
+                }
+                if send {
+                    self.friend_result = None;
+                    discord::send_friend_request(self.token.clone().unwrap_or_default(), self.friend_name.clone(), self.tx.clone(), self.ctx.clone());
+                }
+                return;
+            }
+            let tab = self.friends_tab;
+            let online = |id: &str| self.presence.get(id).is_some_and(|p| p.status != "offline");
+            let mut people: Vec<(String, u8)> = self.relationships.iter()
+                .filter(|&(id, &t)| match tab { 0 => t == FRIEND && online(id), 1 => t == FRIEND, _ => t == INCOMING || t == OUTGOING })
+                .map(|(id, &t)| (id.clone(), t)).collect();
+            people.sort_by_cached_key(|(id, t)| (*t != INCOMING, self.person(id).0.to_lowercase())); // incoming first, then by name
+            field_label(ui, &format!("{} — {}", ["ONLINE", "ALL FRIENDS", "PENDING"][tab], people.len()));
+            ui.add_space(8.0);
+            if people.is_empty() {
+                ui.add_space(60.0);
+                let empty = ["No one's around right now.", "No friends yet. Add some with Add Friend!", "There are no pending friend requests."][tab];
+                ui.vertical_centered(|ui| ui.label(RichText::new(empty).size(15.0).color(MUTED)));
+                return;
+            }
+            ScrollArea::vertical().auto_shrink(false).show(ui, |ui| for (id, t) in &people {
+                let (name, pic) = self.person(id);
+                let st = self.presence.get(id).map_or("offline", |p| p.status.as_str());
+                divider(ui);
+                ui.horizontal(|ui| {
+                    ui.set_min_height(60.0);
+                    if avatar(ui, &name, &pic, 32.0, Some(st), MAIN).clicked() { act = Some(("profile", id.clone())); }
+                    ui.add_space(4.0);
+                    ui.vertical(|ui| {
+                        ui.add_space(10.0);
+                        rich_text(ui, &name, 16.0, false, |x| RichText::new(x).strong().size(16.0).color(TEXT));
+                        let sub = match *t {
+                            INCOMING => "Incoming Friend Request".to_owned(),
+                            OUTGOING => "Outgoing Friend Request".to_owned(),
+                            _ => self.presence.get(id).filter(|p| !p.activity.is_empty()).map_or(status_label(st).to_owned(), |p| p.activity.clone()),
+                        };
+                        ui.add(egui::Label::new(RichText::new(sub).size(13.0).color(MUTED)).truncate());
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| match *t {
+                        INCOMING => {
+                            if round_button(ui, "✕", DELETED, "Ignore") { act = Some(("drop", id.clone())); }
+                            if round_button(ui, "✔", ONLINE, "Accept") { act = Some(("accept", id.clone())); }
+                        }
+                        OUTGOING => if round_button(ui, "✕", DELETED, "Cancel") { act = Some(("drop", id.clone())); },
+                        _ => {
+                            if self.unfriend.as_deref() == Some(id.as_str()) { // asked once already: say what it does
+                                if ui.add(egui::Button::new(RichText::new("Remove Friend").strong().color(Color32::WHITE)).fill(DELETED).min_size(vec2(0.0, 32.0))).clicked() {
+                                    act = Some(("drop", id.clone()));
+                                }
+                            } else if round_button(ui, "✕", DELETED, "Remove Friend") { act = Some(("confirm", id.clone())); }
+                            if round_button(ui, "message", TEXT, "Message") { act = Some(("message", id.clone())); }
+                        }
+                    });
+                });
+            });
+        });
+        let Some((what, id)) = act else { return };
+        let (token, tx, ctx) = (self.token.clone().unwrap_or_default(), self.tx.clone(), self.ctx.clone());
+        match what {
+            "accept" => discord::set_friend(token, id, true, tx, ctx),
+            "drop" => { self.unfriend = None; discord::set_friend(token, id, false, tx, ctx) }
+            "confirm" => self.unfriend = Some(id),
+            "message" => discord::open_dm(token, id, tx, ctx),
+            _ => self.open_profile(id),
+        }
+    }
+
+    /// User Settings, laid out like Discord's: a full-window page, grouped tabs on the left, the page on the right.
     fn settings_ui(&mut self) {
         if !self.show_settings { return; }
         let (ctx, before) = (self.ctx.clone(), self.settings.clone());
-        let mut open = true;
-        let mut log_out = false;
-        const TABS: [&str; 6] = ["Appearance", "Notifications", "Voice", "Privacy", "Plugins", "Account"];
-        egui::Window::new(RichText::new("Settings").strong().color(TEXT)).open(&mut open).collapsible(false).resizable(false).fixed_size(vec2(560.0, 420.0))
-            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-            .frame(Frame::new().fill(SIDEBAR).corner_radius(10).inner_margin(18).shadow(Shadow { offset: [0, 6], blur: 28, spread: 0, color: Color32::from_black_alpha(150) }))
-            .show(&ctx, |ui| ui.horizontal_top(|ui| {
-                ui.vertical(|ui| {
-                    ui.set_width(130.0);
-                    for (i, tab) in TABS.iter().enumerate() { ui.selectable_value(&mut self.settings_tab, i, *tab); }
-                });
-                ui.separator();
-                ScrollArea::vertical().auto_shrink(false).show(ui, |ui| ui.vertical(|ui| { // vertical: the row around it is horizontal
-                    let s = &mut self.settings;
-                    let about = |ui: &mut egui::Ui, text: &str| { ui.label(RichText::new(text).small().color(MUTED)); ui.add_space(8.0); };
-                    match self.settings_tab {
-                        0 => {
-                            field_label(ui, "ZOOM");
-                            // the zoom applies on release: rescaling mid-drag moves the slider under the mouse
-                            let mut z = self.zoom_draft.unwrap_or(s.zoom);
-                            let r = ui.add(egui::Slider::new(&mut z, 0.7..=1.6).step_by(0.05).custom_formatter(|z, _| format!("{:.0}%", z * 100.0)));
-                            if r.dragged() { self.zoom_draft = Some(z); }
-                            else if r.drag_stopped() || r.changed() { s.zoom = z; self.zoom_draft = None; }
-                            about(ui, "Makes everything bigger or smaller. Ctrl + / Ctrl − do the same.");
-                            ui.checkbox(&mut s.compact, "Compact message layout");
-                            about(ui, "Hides avatars in chat and packs messages tighter.");
-                            ui.checkbox(&mut s.time_24h, "24-hour time");
-                            about(ui, "14:05 instead of 2:05 PM.");
-                        }
-                        1 => {
-                            ui.checkbox(&mut s.flash, "Flash the taskbar for new messages");
-                            about(ui, "For DMs and messages that @mention you, while Dancord is in the background.");
-                        }
-                        2 => {
-                            let (mics, outs) = self.devices.get_or_insert_with(|| (
-                                rodio::microphone::available_inputs().map(|l| l.iter().map(|d| d.to_string()).collect()).unwrap_or_default(),
-                                rodio::speakers::available_outputs().map(|l| l.iter().map(|d| d.to_string()).collect()).unwrap_or_default(),
-                            ));
-                            for (label, current, list) in [("INPUT DEVICE", &mut s.mic, &*mics), ("OUTPUT DEVICE", &mut s.speakers, &*outs)] {
-                                field_label(ui, label);
-                                let shown = if current.is_empty() { "System default".to_owned() } else { current.clone() };
-                                egui::ComboBox::from_id_salt(label).width(320.0).selected_text(shown).show_ui(ui, |ui| {
-                                    ui.selectable_value(current, String::new(), "System default");
-                                    for d in list { ui.selectable_value(current, d.clone(), d); }
-                                });
-                                ui.add_space(8.0);
-                            }
-                            about(ui, "Device changes apply to the next call.");
-                            field_label(ui, "INPUT SENSITIVITY");
-                            ui.add(egui::Slider::new(&mut s.mic_gate, 0.0..=0.08).custom_formatter(|g, _| format!("{:.0}", g * 1000.0)));
-                            about(ui, "How loud you need to be before others hear you. Raise it if background noise gets through.");
-                            if ui.button("Refresh devices").clicked() { self.devices = None; }
-                        }
-                        3 => {
-                            ui.checkbox(&mut s.silent_typing, "Hide that I'm typing");
-                            about(ui, "Others won't see \"… is typing\" for you (Vencord's SilentTyping).");
-                            ui.checkbox(&mut s.clear_urls, "Strip tracking from links I send");
-                            about(ui, "ClearURLs: removes utm_*, fbclid, si and similar from links.");
-                        }
-                        4 => {
-                            about(ui, "Vencord-style extras. All are off until you turn them on.");
-                            for (_, field, name, text) in plugins::PLUGINS {
-                                ui.checkbox(field(s), RichText::new(name).strong().color(TEXT));
-                                ui.indent(name, |ui| about(ui, text));
-                            }
-                        }
-                        _ => {
-                            field_label(ui, "LOGGED IN AS");
-                            rich_text(ui, &self.me, 15.0, false, |t| RichText::new(t).strong().color(TEXT));
-                            ui.add_space(12.0);
-                            if ui.add(egui::Button::new(RichText::new("Log out").strong().color(Color32::WHITE)).fill(Color32::from_rgb(0xd8, 0x3c, 0x3e))).clicked() {
-                                log_out = true;
-                            }
-                            about(ui, "Forgets the saved login on this computer.");
-                        }
+        let (mut close, mut log_out) = (ctx.input(|i| i.key_pressed(Key::Escape)) && self.ctx_menu.is_none() && self.menu.is_none(), false);
+        ctx.memory_mut(|m| m.surrender_focus(composer_id())); // typing (and Enter) mustn't reach the chat underneath
+        const NAV: [(&str, &[(usize, &str)]); 3] = [
+            ("USER SETTINGS", &[(0, "My Account")]),
+            ("APP SETTINGS", &[(1, "Appearance"), (2, "Voice & Video"), (3, "Notifications"), (4, "Privacy & Safety")]),
+            ("DANCORD", &[(5, "Plugins")]),
+        ];
+        let screen = ctx.content_rect();
+        let side_w = ((screen.width() - 780.0) / 2.0).max(218.0); // the tabs hug the page, as in Discord
+        let side = Rect::from_min_max(screen.min, egui::pos2(screen.left() + side_w, screen.bottom()));
+        let page_left = side.right() + 40.0;
+        let page = Rect::from_min_max(egui::pos2(page_left, screen.top() + 60.0), egui::pos2((page_left + 740.0).min(screen.right() - 90.0), screen.bottom()));
+        egui::Area::new(egui::Id::unique("settings")).fixed_pos(screen.min).order(egui::Order::Foreground).show(&ctx, |ui| {
+            ui.set_min_size(screen.size());
+            ui.painter().rect_filled(screen, 0.0, MAIN);
+            ui.painter().rect_filled(side, 0.0, RAIL);
+            // tabs
+            ui.scope_builder(egui::UiBuilder::new().max_rect(Rect::from_min_max(egui::pos2((side.right() - 218.0).max(side.left()), side.top() + 60.0), side.max).shrink2(vec2(6.0, 0.0))), |ui| {
+                ScrollArea::vertical().id_salt("settings-nav").show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    for (header, tabs) in NAV {
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(header).size(12.0).strong().color(MUTED));
+                        ui.add_space(2.0);
+                        for &(i, name) in tabs { if nav_item(ui, name, self.settings_tab == i, false) { self.settings_tab = i; } }
+                        ui.add_space(6.0);
+                        divider(ui);
                     }
-                }));
-            }));
-        if !open { self.show_settings = false; }
+                    if nav_item(ui, "Log Out", false, true) { log_out = true; }
+                    ui.add_space(6.0);
+                    divider(ui);
+                    ui.label(RichText::new(format!("Dancord {} ({})", env!("CARGO_PKG_VERSION"), std::env::consts::OS)).size(12.0).color(MUTED));
+                });
+            });
+            // close button: a ringed ✕ with ESC under it
+            let x = egui::pos2(page.right() + 40.0, page.top() + 18.0);
+            let r = ui.interact(Rect::from_center_size(x, Vec2::splat(36.0)), ui.scope_id().with("settings-close"), Sense::click());
+            let c = if r.hovered() { TEXT } else { MUTED };
+            ui.painter().circle_stroke(x, 17.0, Stroke::new(2.0, c));
+            ui.painter().text(x, Align2::CENTER_CENTER, "✕", FontId::proportional(16.0), c);
+            ui.painter().text(x + vec2(0.0, 30.0), Align2::CENTER_CENTER, "ESC", FontId::proportional(13.0), MUTED);
+            close |= r.clicked();
+            // the page
+            ui.scope_builder(egui::UiBuilder::new().max_rect(page), |ui| {
+                ScrollArea::vertical().id_salt("settings-page").auto_shrink(false).show(ui, |ui| {
+                    ui.set_max_width(page.width());
+                    let title = NAV.iter().flat_map(|(_, t)| t.iter()).find(|(i, _)| *i == self.settings_tab).map_or("", |(_, n)| *n);
+                    ui.label(RichText::new(title).size(20.0).strong().color(TEXT));
+                    ui.add_space(20.0);
+                    log_out |= self.settings_page(ui);
+                    ui.add_space(60.0);
+                });
+            });
+        });
+        if close { self.show_settings = false; }
         if self.settings != before {
             if self.settings.zoom != before.zoom { ctx.set_zoom_factor(self.settings.zoom); }
-            if let Some(c) = &self.call { c.gate.store(self.settings.mic_gate.to_bits(), Ordering::Relaxed); }
+            if let Some(c) = &self.call {
+                c.gate.store(self.settings.mic_gate.to_bits(), Ordering::Relaxed);
+                c.input_gain.store(self.settings.input_volume.to_bits(), Ordering::Relaxed);
+                c.output_gain.store(self.settings.output_volume.to_bits(), Ordering::Relaxed);
+                c.echo.store(self.settings.echo_cancellation, Ordering::Relaxed);
+            }
             self.settings.save(settings_path());
         }
         if log_out { self.log_out(); }
+    }
+
+    /// The open settings tab's contents; true when Log Out was clicked.
+    fn settings_page(&mut self, ui: &mut egui::Ui) -> bool {
+        let mut log_out = false;
+        let s = &mut self.settings;
+        match self.settings_tab {
+            0 => { // My Account: Discord's profile card
+                Frame::new().fill(RAIL).corner_radius(8).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    let (banner, _) = ui.allocate_exact_size(vec2(ui.available_width(), 100.0), Sense::hover());
+                    ui.painter().rect_filled(banner, CornerRadius { nw: 8, ne: 8, sw: 0, se: 0 }, ACCENT);
+                    let pic = Rect::from_min_size(egui::pos2(banner.left() + 16.0, banner.bottom() - 40.0), Vec2::splat(80.0));
+                    ui.painter().circle_filled(pic.center(), 46.0, RAIL);
+                    let mine = self.presence.get(&self.me_id).map_or("online", |p| p.status.as_str());
+                    paint_avatar(ui, pic, &self.me, &self.me_avatar, Some(mine), RAIL);
+                    ui.horizontal(|ui| {
+                        ui.add_space(112.0);
+                        rich_text(ui, &self.me, 20.0, false, |t| RichText::new(t).size(20.0).strong().color(TEXT));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.add_space(16.0);
+                            if ui.add(egui::Button::new(RichText::new("Copy User ID").color(TEXT)).fill(SELECTED).min_size(vec2(0.0, 32.0))).clicked() {
+                                ui.ctx().copy_text(self.me_id.clone());
+                            }
+                        });
+                    });
+                    ui.add_space(16.0);
+                });
+                ui.add_space(40.0);
+                divider(ui);
+                ui.add_space(20.0);
+                field_label(ui, "LOG OUT");
+                ui.label(RichText::new("Forgets the saved login on this computer.").size(14.0).color(MUTED));
+                ui.add_space(8.0);
+                if ui.add(egui::Button::new(RichText::new("Log Out").strong().color(Color32::WHITE)).fill(DELETED).min_size(vec2(96.0, 32.0))).clicked() {
+                    log_out = true;
+                }
+            }
+            1 => {
+                field_label(ui, "MESSAGE DISPLAY");
+                ui.add_space(4.0);
+                if radio_row(ui, !s.compact, "Cozy: modern, beautiful, and easy on your eyes.") { s.compact = false; }
+                if radio_row(ui, s.compact, "Compact: fit more messages on screen at one time.") { s.compact = true; }
+                ui.add_space(20.0);
+                divider(ui);
+                ui.add_space(20.0);
+                field_label(ui, "ZOOM LEVEL");
+                // the zoom applies on release: rescaling mid-drag moves the slider under the mouse
+                let mut z = self.zoom_draft.unwrap_or(s.zoom);
+                ui.spacing_mut().slider_width = (ui.available_width() - 70.0).min(500.0);
+                let r = ui.add(egui::Slider::new(&mut z, 0.7..=1.6).step_by(0.05).custom_formatter(|z, _| format!("{:.0}%", z * 100.0)));
+                if r.dragged() { self.zoom_draft = Some(z); }
+                else if r.drag_stopped() || r.changed() { s.zoom = z; self.zoom_draft = None; }
+                ui.label(RichText::new("You can also change the zoom with Ctrl + and Ctrl −.").size(14.0).color(MUTED));
+                ui.add_space(20.0);
+                divider(ui);
+                ui.add_space(20.0);
+                switch_row(ui, &mut s.time_24h, "24-Hour Time", "Show 14:05 instead of 2:05 PM.");
+            }
+            2 => {
+                let (mics, outs) = self.devices.get_or_insert_with(|| (
+                    rodio::microphone::available_inputs().map(|l| l.iter().map(|d| d.to_string()).collect()).unwrap_or_default(),
+                    rodio::speakers::available_outputs().map(|l| l.iter().map(|d| d.to_string()).collect()).unwrap_or_default(),
+                ));
+                ui.columns(2, |cols| {
+                    let sides = [("INPUT DEVICE", "INPUT VOLUME", &mut s.mic, &*mics, &mut s.input_volume), ("OUTPUT DEVICE", "OUTPUT VOLUME", &mut s.speakers, &*outs, &mut s.output_volume)];
+                    for (ui, (label, vol_label, current, list, volume)) in cols.iter_mut().zip(sides) {
+                        field_label(ui, label);
+                        let shown = if current.is_empty() { "Default".to_owned() } else { current.clone() };
+                        egui::ComboBox::from_id_salt(label).width(ui.available_width() - 12.0).selected_text(shown).show_ui(ui, |ui| {
+                            ui.selectable_value(current, String::new(), "Default");
+                            for d in list { ui.selectable_value(current, d.clone(), d); }
+                        });
+                        ui.add_space(16.0);
+                        field_label(ui, vol_label);
+                        let mut p = *volume * 100.0;
+                        ui.spacing_mut().slider_width = ui.available_width() - 80.0;
+                        if ui.add(egui::Slider::new(&mut p, 0.0..=200.0).step_by(1.0).suffix("%")).changed() { *volume = p / 100.0; }
+                    }
+                });
+                ui.add_space(8.0);
+                if ui.link(RichText::new("Refresh device list").size(14.0)).clicked() { self.devices = None; }
+                ui.label(RichText::new("Device changes apply to your next call; volumes change right away.").size(14.0).color(MUTED));
+                ui.add_space(20.0);
+                divider(ui);
+                ui.add_space(20.0);
+                field_label(ui, "INPUT SENSITIVITY");
+                ui.spacing_mut().slider_width = (ui.available_width() - 70.0).min(500.0);
+                ui.add(egui::Slider::new(&mut s.mic_gate, 0.0..=0.08).custom_formatter(|g, _| format!("{:.0}", g * 1000.0)));
+                ui.label(RichText::new("How loud you need to be before others hear you. Raise it if background noise gets through.").size(14.0).color(MUTED));
+                ui.add_space(20.0);
+                divider(ui);
+                ui.add_space(20.0);
+                field_label(ui, "VOICE PROCESSING");
+                ui.add_space(8.0);
+                switch_row(ui, &mut s.echo_cancellation, "Echo Cancellation",
+                    "Stops others hearing themselves when your speakers' sound gets into your mic. Changes right away, even mid-call.");
+                field_label(ui, "PEOPLE");
+                ui.label(RichText::new(format!("{} with a custom volume, {} muted. Right-click someone in a call to change it.",
+                    s.volumes.len(), s.muted_users.len())).size(14.0).color(MUTED));
+                if (!s.volumes.is_empty() || !s.muted_users.is_empty()) && ui.button("Reset everyone to 100%").clicked() {
+                    s.volumes.clear();
+                    s.muted_users.clear();
+                    if let Some(c) = &self.call { c.volumes.lock().unwrap().clear(); }
+                }
+            }
+            3 => switch_row(ui, &mut s.flash, "Flash the Taskbar", "For DMs and messages that @mention you, while Dancord is in the background."),
+            4 => {
+                switch_row(ui, &mut s.silent_typing, "Hide That I'm Typing", "Others won't see \"… is typing\" for you (Vencord's SilentTyping).");
+                switch_row(ui, &mut s.clear_urls, "Strip Tracking From Links", "ClearURLs: removes utm_*, fbclid, si and similar from links you send.");
+            }
+            _ => { // Plugins: Vencord's grid of cards
+                ui.label(RichText::new("Vencord-style extras. All are off until you turn them on.").size(14.0).color(MUTED));
+                ui.add_space(16.0);
+                ui.columns(2, |cols| for (n, (_, field, name, text)) in plugins::PLUGINS.into_iter().enumerate() {
+                    let ui = &mut cols[n % 2];
+                    Frame::new().fill(RAIL).corner_radius(8).inner_margin(14).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(name).size(16.0).strong().color(TEXT));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let on = field(s);
+                                if switch(ui, *on).clicked() { *on = !*on; }
+                            });
+                        });
+                        ui.label(RichText::new(text).size(13.0).color(MUTED));
+                    });
+                    ui.add_space(8.0);
+                });
+            }
+        }
+        log_out
     }
 
     /// Ends everything tied to this login and goes back to the login screen.
@@ -1659,6 +1951,88 @@ fn install_fonts(ctx: &egui::Context) {
 
 fn field_label(ui: &mut egui::Ui, text: &str) {
     ui.label(RichText::new(text).size(12.0).strong().color(MUTED));
+}
+
+/// The Friends entry at the top of the DM list: a person icon, and the incoming requests' red count. True when clicked.
+fn friends_row(ui: &mut egui::Ui, selected: bool, pending: usize) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::click());
+    let hot = resp.hovered();
+    if selected || hot { ui.painter().rect_filled(rect, 4.0, if selected { SELECTED } else { HOVER }); }
+    let color = if selected || hot { TEXT } else { CHANNEL };
+    let c = rect.left_center() + vec2(26.0, 0.0);
+    ui.painter().circle_filled(c + vec2(0.0, -4.0), 4.5, color); // head
+    ui.painter().rect_filled(Rect::from_center_size(c + vec2(0.0, 6.0), vec2(14.0, 7.0)), CornerRadius { nw: 6, ne: 6, sw: 1, se: 1 }, color); // shoulders
+    ui.painter().text(rect.left_center() + vec2(52.0, 0.0), Align2::LEFT_CENTER, "Friends", FontId::proportional(16.0), color);
+    if pending > 0 { mention_badge(ui, rect.right_center() - vec2(18.0, 0.0), pending as u32, if selected { SELECTED } else { SIDEBAR }); }
+    resp.clicked()
+}
+
+/// A round action button as on the Friends page; `glyph` "message" is a drawn speech bubble. True when clicked.
+fn round_button(ui: &mut egui::Ui, glyph: &str, hot_color: Color32, tip: &str) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::click());
+    let hot = resp.hovered();
+    let p = ui.painter();
+    p.circle_filled(rect.center(), 18.0, if hot { SELECTED } else { RAIL });
+    let color = if hot { hot_color } else { MUTED };
+    if glyph == "message" {
+        let c = rect.center();
+        p.rect_filled(Rect::from_center_size(c + vec2(0.0, -1.0), vec2(16.0, 12.0)), 4.0, color);
+        p.add(egui::Shape::convex_polygon(vec![c + vec2(-5.0, 4.0), c + vec2(-1.0, 4.0), c + vec2(-6.0, 9.0)], color, Stroke::NONE));
+    } else {
+        p.text(rect.center(), Align2::CENTER_CENTER, glyph, FontId::proportional(16.0), color);
+    }
+    resp.on_hover_text(tip).clicked()
+}
+
+/// A thin full-width line between settings sections.
+fn divider(ui: &mut egui::Ui) {
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+    ui.painter().hline(r.x_range(), r.center().y, Stroke::new(1.0, LINE));
+}
+
+/// Discord's on/off switch: green with the knob right when on, grey with it left when off.
+fn switch(ui: &mut egui::Ui, on: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(40.0, 24.0), Sense::click());
+    let t = ui.ctx().animate_bool_responsive(resp.id, on);
+    let off = Color32::from_rgb(0x72, 0x76, 0x7d);
+    ui.painter().rect_filled(rect, 12.0, off.lerp_to_gamma(Color32::from_rgb(0x23, 0xa5, 0x5a), t));
+    let x = egui::lerp(rect.left() + 12.0..=rect.right() - 12.0, t);
+    ui.painter().circle_filled(egui::pos2(x, rect.center().y), 9.0, Color32::WHITE);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// A setting with its switch on the right and what it does underneath, then a divider.
+fn switch_row(ui: &mut egui::Ui, on: &mut bool, title: &str, about: &str) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(title).size(16.0).color(TEXT));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| if switch(ui, *on).clicked() { *on = !*on; });
+    });
+    ui.label(RichText::new(about).size(14.0).color(MUTED));
+    ui.add_space(20.0);
+    divider(ui);
+    ui.add_space(20.0);
+}
+
+/// One choice of several, as a full-width bar with a radio dot; true when clicked.
+fn radio_row(ui: &mut egui::Ui, selected: bool, label: &str) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::click());
+    ui.painter().rect_filled(rect, 4.0, if selected { SELECTED } else if resp.hovered() { HOVER } else { RAIL });
+    let dot = egui::pos2(rect.left() + 22.0, rect.center().y);
+    ui.painter().circle_stroke(dot, 9.0, Stroke::new(2.0, if selected { TEXT } else { MUTED }));
+    if selected { ui.painter().circle_filled(dot, 5.0, TEXT); }
+    ui.painter().text(dot + vec2(22.0, 0.0), Align2::LEFT_CENTER, label, FontId::proportional(15.0), TEXT);
+    ui.add_space(6.0);
+    resp.clicked()
+}
+
+/// A settings tab in the left column; Log Out is the red one.
+fn nav_item(ui: &mut egui::Ui, label: &str, selected: bool, danger: bool) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::click());
+    let hot = resp.hovered();
+    if selected || hot { ui.painter().rect_filled(rect, 4.0, if selected { SELECTED } else { HOVER }); }
+    let color = if danger { DELETED } else if selected || hot { TEXT } else { CHANNEL };
+    ui.painter().text(rect.left_center() + vec2(10.0, 0.0), Align2::LEFT_CENTER, label, FontId::proportional(16.0), color);
+    resp.clicked()
 }
 
 fn input(text: &mut String, w: f32) -> TextEdit<'_> {

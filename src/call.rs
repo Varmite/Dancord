@@ -22,6 +22,7 @@ use tungstenite::Message;
 
 const RATE: u32 = 48_000;
 const FRAME: usize = 960; // 20 ms
+const TEN_MS: usize = 480; // the echo canceller's frame
 const SILENCE: [u8; 3] = [0xF8, 0xFF, 0xFE];
 
 /// Where to connect, from the main gateway's VOICE_STATE_UPDATE + VOICE_SERVER_UPDATE.
@@ -36,6 +37,8 @@ pub struct Target {
     pub speakers: String,
     pub video: Option<Video>, // a Go Live connection instead of a voice one
     pub volumes: HashMap<u64, f32>, // user id -> playback gain; missing: 1.0
+    pub gains: (f32, f32), // (input, output) volume: 1.0 is as-is
+    pub echo: bool, // echo cancellation
 }
 
 /// Screen sharing: send our screen, or watch someone's (the latest decoded frame lands in the slot).
@@ -58,6 +61,9 @@ pub struct Call {
     pub connected: Arc<AtomicBool>,
     pub gate: Arc<AtomicU32>, // mic sensitivity (f32 bits), changeable mid-call
     pub volumes: Arc<Mutex<HashMap<u64, f32>>>, // per-person playback gain, changeable mid-call
+    pub input_gain: Arc<AtomicU32>,  // mic volume (f32 bits), changeable mid-call
+    pub output_gain: Arc<AtomicU32>, // everyone's volume (f32 bits), on top of their own
+    pub echo: Arc<AtomicBool>, // echo cancellation on, changeable mid-call
 }
 
 #[derive(Clone)]
@@ -70,6 +76,9 @@ struct Shared {
     users: Arc<Mutex<HashMap<u32, u64>>>, // ssrc -> user id, from Speaking messages
     gate: Arc<AtomicU32>,
     volumes: Arc<Mutex<HashMap<u64, f32>>>,
+    gains: (Arc<AtomicU32>, Arc<AtomicU32>), // (input, output)
+    echo: Arc<AtomicBool>,
+    reference: Arc<Mutex<VecDeque<f32>>>, // what the speakers play, mono 48 kHz, for the echo canceller
     devices: (String, String), // (mic, speakers)
     stats: Arc<Stats>,
     tx: Sender<Ev>,
@@ -105,15 +114,17 @@ fn diag(sh: &Shared, what: &str) {
 pub fn start(t: Target, gate: f32, tx: Sender<Ev>, ctx: Context) -> Call {
     let call = Call { stop: Arc::default(), muted: Arc::default(), deafened: Arc::default(),
         speaking: Arc::default(), connected: Arc::default(), gate: Arc::new(AtomicU32::new(gate.to_bits())),
-        volumes: Arc::new(Mutex::new(t.volumes.clone())) };
+        volumes: Arc::new(Mutex::new(t.volumes.clone())), input_gain: Arc::new(AtomicU32::new(t.gains.0.to_bits())),
+        output_gain: Arc::new(AtomicU32::new(t.gains.1.to_bits())), echo: Arc::new(AtomicBool::new(t.echo)) };
     let (stop, muted, deafened, speaking, connected) =
         (call.stop.clone(), call.muted.clone(), call.deafened.clone(), call.speaking.clone(), call.connected.clone());
-    let (gate, volumes) = (call.gate.clone(), call.volumes.clone());
+    let (gate, volumes, gains) = (call.gate.clone(), call.volumes.clone(), (call.input_gain.clone(), call.output_gain.clone()));
+    let echo = call.echo.clone();
     std::thread::spawn(move || {
         let r = (|| -> Result<(), Box<dyn Error>> {
             let dave = Dave::new(t.user_id.parse()?, t.channel_id.parse()?).map_err(|e| e.to_string())?;
             let sh = Shared { stop: stop.clone(), muted, deafened, speaking, dave: Arc::new(Mutex::new(dave)), users: Arc::default(),
-                gate, volumes, devices: (t.mic.clone(), t.speakers.clone()), tx: tx.clone(), stats: Arc::default() };
+                gate, volumes, gains, echo, reference: Arc::default(), devices: (t.mic.clone(), t.speakers.clone()), tx: tx.clone(), stats: Arc::default() };
             run(&t, sh, &connected, &ctx)
         })();
         stop.store(true, Ordering::Relaxed); // also ends the audio threads
@@ -181,7 +192,7 @@ fn run(t: &Target, sh: Shared, connected: &AtomicBool, ctx: &Context) -> Result<
                         let key: Vec<u8> = d["secret_key"].as_array().into_iter().flatten().filter_map(|b| b.as_u64().map(|b| b as u8)).collect();
                         let transport = Arc::new(Transport::new(d["mode"].as_str().unwrap_or_default(), &key)?);
                         sh.dave.lock().unwrap().version = d["dave_protocol_version"].as_u64().unwrap_or(0) as u8;
-                        diag(&sh, &format!("session ready: mode {} dave v{}", d["mode"], d["dave_protocol_version"]));
+                        diag(&sh, &format!("session ready: mode {} dave v{} audio {} video {}", d["mode"], d["dave_protocol_version"], d["audio_codec"], d["video_codec"]));
                         let (sock, ssrc) = udp.as_ref().ok_or("session before ready")?;
                         let (s1, s2, t1, t2, ssrc, me) = (sh.clone(), sh.clone(), transport.clone(), transport, *ssrc, t.user_id.clone());
                         let (u1, u2) = (sock.try_clone()?, sock.try_clone()?);
@@ -198,7 +209,10 @@ fn run(t: &Target, sh: Shared, connected: &AtomicBool, ctx: &Context) -> Result<
                                 ws.send(Message::text(json!({"op": 12, "d": {"audio_ssrc": ssrc, "video_ssrc": v, "rtx_ssrc": rtx,
                                     "streams": [{"type": "video", "rid": "100", "ssrc": v, "active": true, "quality": 100, "rtx_ssrc": rtx,
                                         "max_bitrate": 2_500_000, "max_framerate": FPS, "max_resolution": {"type": "fixed", "width": VIDEO_W, "height": VIDEO_H}}]}}).to_string()))?;
-                                std::thread::spawn(move || { if let Err(e) = video_send_loop(u1, &t1, v, &s1, &c1) { problem(&s1, &c1, "Screen share", &*e) } });
+                                let wants_key = Arc::new(AtomicBool::new(false)); // a viewer asked for a keyframe
+                                let (w1, s2) = (wants_key.clone(), s1.clone());
+                                std::thread::spawn(move || keyframe_requests(u2, &t2, &s2, &w1));
+                                std::thread::spawn(move || { if let Err(e) = video_send_loop(u1, &t1, v, &s1, &c1, &wants_key) { problem(&s1, &c1, "Screen share", &*e) } });
                             }
                             Some(Video::Watch(slot)) => {
                                 ws.send(Message::text(json!({"op": 15, "d": {"any": 100}}).to_string()))?; // "send me video"
@@ -311,19 +325,113 @@ impl Transport {
     }
 }
 
+/// The microphone, straight from cpal. Drivers report all sorts of things the stream carries on through (overruns,
+/// route changes, …); treating those as the end and reopening chopped voices into pieces, many times a second. So
+/// a report is only noted (`report`, for the call log), and the stream counts as ended only when it really has: cpal's
+/// capture thread stops (it drops our channel), or nothing comes for 2 s.
+struct Mic {
+    _stream: cpal::Stream,
+    rx: std::sync::mpsc::Receiver<Vec<f32>>,
+    chunk: std::vec::IntoIter<f32>,
+    config: cpal::StreamConfig,
+}
+
+impl Mic {
+    /// The saved device (`name` as the settings list shows it) if it's still plugged in, else the system default.
+    /// `report`: where the driver's latest complaint goes.
+    fn open(name: &str, report: Arc<Mutex<Option<String>>>) -> Result<Self, Box<dyn Error>> {
+        use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+        let chosen = rodio::microphone::available_inputs()?.into_iter().find(|d| !name.is_empty() && d.to_string() == name);
+        let device = match chosen {
+            Some(d) => d.into_inner(),
+            None => cpal::default_host().default_input_device().ok_or("no microphone found")?,
+        };
+        let supported = device.default_input_config()?;
+        let config = supported.config();
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<f32>>(64); // ~0.5 s or more; full: drop, don't fall behind
+        type Report = Arc<Mutex<Option<String>>>;
+        fn build<T: cpal::SizedSample>(device: &cpal::Device, config: &cpal::StreamConfig, tx: std::sync::mpsc::SyncSender<Vec<f32>>, report: Report)
+            -> Result<cpal::Stream, cpal::Error> where f32: cpal::FromSample<T> {
+            device.build_input_stream::<T, _, _>(config.clone(), move |data, _| { let _ = tx.try_send(data.iter().map(|s| s.to_sample::<f32>()).collect()); },
+                move |e: cpal::Error| { *report.lock().unwrap() = Some(format!("{:?}: {e}", e.kind())); },
+                None)
+        }
+        let stream = match supported.sample_format() {
+            cpal::SampleFormat::F32 => build::<f32>(&device, &config, tx, report),
+            cpal::SampleFormat::I16 => build::<i16>(&device, &config, tx, report),
+            cpal::SampleFormat::I32 => build::<i32>(&device, &config, tx, report),
+            cpal::SampleFormat::U16 => build::<u16>(&device, &config, tx, report),
+            f => return Err(format!("unsupported microphone format {f}").into()),
+        }?;
+        stream.play()?;
+        Ok(Mic { _stream: stream, rx, chunk: Vec::new().into_iter(), config })
+    }
+}
+
+impl Iterator for Mic {
+    type Item = f32;
+    fn next(&mut self) -> Option<f32> {
+        loop {
+            if let Some(s) = self.chunk.next() { return Some(s); }
+            // Disconnected: cpal's capture thread has stopped. Timeout: 2 s of nothing, the device has stalled.
+            self.chunk = self.rx.recv_timeout(Duration::from_secs(2)).ok()?.into_iter();
+        }
+    }
+}
+
+impl rodio::Source for Mic {
+    fn current_span_len(&self) -> Option<usize> { None }
+    fn channels(&self) -> rodio::ChannelCount { NonZero::new(self.config.channels.max(1)).unwrap() }
+    fn sample_rate(&self) -> rodio::SampleRate { NonZero::new(self.config.sample_rate.max(1)).unwrap() }
+    fn total_duration(&self) -> Option<Duration> { None }
+}
+
+/// Echo cancellation with WebRTC's AEC3 (what Discord and browsers use): what our speakers play is the reference,
+/// and its echo is taken back out of the microphone before it's sent. AEC3 finds the speaker-to-mic delay itself.
+struct Echo {
+    apm: sonora::AudioProcessing,
+    reference: Arc<Mutex<VecDeque<f32>>>, // mono 48 kHz, filled by Mix
+}
+
+impl Echo {
+    fn new(reference: Arc<Mutex<VecDeque<f32>>>) -> Self {
+        let config = sonora::Config { echo_canceller: Some(Default::default()), ..Default::default() };
+        let mono = sonora::StreamConfig::new(RATE, 1);
+        let mut apm = sonora::AudioProcessing::builder().config(config).capture_config(mono).render_config(mono).build();
+        let _ = apm.set_stream_delay_ms(40); // a first guess (output + input buffering); AEC3 measures the real delay
+        reference.lock().unwrap().clear(); // start in step: anything older is long played
+        Echo { apm, reference }
+    }
+
+    /// One 20 ms mic frame, in place: first everything played since the last one, then the mic in 10 ms halves
+    /// (the frame size AEC3 works in).
+    fn process(&mut self, frame: &mut [f32; FRAME]) {
+        let played: Vec<f32> = {
+            let mut r = self.reference.lock().unwrap();
+            let whole = r.len() / TEN_MS * TEN_MS;
+            r.drain(..whole).collect()
+        };
+        let mut out = [0f32; TEN_MS];
+        for chunk in played.chunks_exact(TEN_MS) { let _ = self.apm.process_render_f32(&[chunk], &mut [&mut out]); }
+        for half in frame.chunks_exact_mut(TEN_MS) {
+            let input: [f32; TEN_MS] = half.try_into().unwrap();
+            if self.apm.process_capture_f32(&[&input], &mut [&mut out]).is_ok() { half.copy_from_slice(&out); } // on error: send it as is
+        }
+    }
+}
+
 /// Mic -> 20 ms frames -> Opus -> DAVE -> RTP -> transport encryption -> UDP. A level gate keeps
 /// silence off the wire (and lights the speaking ring only when you talk).
 fn send_loop(sock: UdpSocket, tr: &Transport, ssrc: u32, sh: &Shared, me: &str, ctx: &Context) -> Result<(), Box<dyn Error>> {
+    let report: Arc<Mutex<Option<String>>> = Arc::default(); // what the driver last complained about
     let open = || -> Result<_, Box<dyn Error>> {
-        let chosen = rodio::microphone::available_inputs()?.into_iter().find(|d| !sh.devices.0.is_empty() && d.to_string() == sh.devices.0);
-        let mic = match chosen { // the saved device if it's still plugged in, else the system default
-            Some(d) => rodio::microphone::MicrophoneBuilder::new().device(d)?.default_config()?.open_stream()?,
-            None => rodio::microphone::MicrophoneBuilder::new().default_device()?.default_config()?.open_stream()?,
-        };
-        Ok(rodio::source::UniformSourceIterator::new(mic, NonZero::new(1).unwrap(), NonZero::new(RATE).unwrap()))
+        Ok(rodio::source::UniformSourceIterator::new(Mic::open(&sh.devices.0, report.clone())?, NonZero::new(1).unwrap(), NonZero::new(RATE).unwrap()))
     };
     let mut mic = open()?;
+    let (mut opened, mut quick_ends) = (Instant::now(), 0u32); // when this stream started; how many in a row ended soon after
     let mut failing = 0u32; // reopens since the last sample
+    let mut next_report = Instant::now(); // driver complaints the stream lives through: logged at most every 10 s
+    let mut echo: Option<Echo> = None; // made when echo cancellation is on, dropped when it's turned off
     let mut enc = OpusEncoder::new(RATE as i32, 1, Application::Voip)?;
     let (mut frame, mut packet) = ([0f32; FRAME], vec![0u8; MAX_PACKET_BYTES]);
     let (mut seq, mut ts, mut counter, mut hang, mut tail) = (0u16, 0u32, 0u32, 0u32, 0u32);
@@ -331,18 +439,34 @@ fn send_loop(sock: UdpSocket, tr: &Transport, ssrc: u32, sh: &Shared, me: &str, 
         for s in frame.iter_mut() { // blocks for ~20 ms of audio
             *s = loop {
                 if let Some(x) = mic.next() { failing = 0; break x; }
-                // rodio ends the stream for good on any driver report, even a harmless glitch (an xrun): open it again,
-                // quickly the first time, then once a second while the device stays gone (unplugged)
+                // the stream really ended (unplugged, or Windows reset the device): open it again. Quickly the first
+                // time; if fresh streams keep dying straight away, back off instead of chopping the voice up
                 if sh.stop.load(Ordering::Relaxed) { return Ok(()); }
-                std::thread::sleep(Duration::from_millis(if failing > 0 { 1000 } else { 20 }));
+                quick_ends = if opened.elapsed() < Duration::from_secs(5) { quick_ends + 1 } else { 0 };
+                let wait = if failing > 0 { 1000 } else { [20, 200, 500].get(quick_ends as usize).copied().unwrap_or(1000) };
+                std::thread::sleep(Duration::from_millis(wait));
                 failing += 1;
+                let last = report.lock().unwrap().take().unwrap_or_else(|| "none".into()); // the latest, not necessarily the cause; taking it leaves the slot to the new stream
                 match open() {
-                    Ok(m) => { mic = m; diag(sh, "microphone stream ended; reopened it"); }
+                    Ok(m) => {
+                        mic = m;
+                        opened = Instant::now();
+                        diag(sh, &format!("microphone stream ended (last driver report: {last}); reopened it"));
+                    }
                     Err(e) if failing == 1 => problem(sh, ctx, "Microphone", &*e),
                     Err(_) => {}
                 }
             };
         }
+        if Instant::now() >= next_report && let Some(r) = report.lock().unwrap().take() {
+            diag(sh, &format!("microphone driver reported (stream carries on): {r}"));
+            next_report = Instant::now() + Duration::from_secs(10);
+        }
+        // echo first, on the mic as it is: the gain and the talk gate come after, so others' voices from our
+        // speakers no longer count as us talking
+        if sh.echo.load(Ordering::Relaxed) { echo.get_or_insert_with(|| Echo::new(sh.reference.clone())).process(&mut frame); } else { echo = None; }
+        let input = f32::from_bits(sh.gains.0.load(Ordering::Relaxed));
+        if input != 1.0 { for s in frame.iter_mut() { *s = (*s * input).clamp(-1.0, 1.0); } }
         ts = ts.wrapping_add(FRAME as u32);
         let rms = (frame.iter().map(|s| s * s).sum::<f32>() / FRAME as f32).sqrt();
         let quiet = sh.muted.load(Ordering::Relaxed) || sh.deafened.load(Ordering::Relaxed);
@@ -364,6 +488,18 @@ fn send_loop(sock: UdpSocket, tr: &Transport, ssrc: u32, sh: &Shared, me: &str, 
     Ok(())
 }
 
+/// How many packets went missing between the last one decoded from a sender and `seq` (up to 5, 100 ms, are worth
+/// filling in; bigger jumps are a new stream). None: `seq` is a little behind, late or repeated, and decoding it
+/// now would garble the voice.
+fn lost_before(last: Option<u16>, seq: u16) -> Option<usize> {
+    let Some(l) = last else { return Some(0) };
+    match seq.wrapping_sub(l) as i16 {
+        -49..=0 => None,
+        g @ 2..=6 => Some(g as usize - 1),
+        _ => Some(0), // the next one, or far off
+    }
+}
+
 /// UDP -> transport decryption -> DAVE -> Opus -> per-person queue, mixed into the speakers.
 fn recv_loop(sock: UdpSocket, tr: &Transport, sh: &Shared, ctx: &Context) -> Result<(), Box<dyn Error>> {
     let queues: Arc<Mutex<HashMap<u32, VecDeque<f32>>>> = Arc::default();
@@ -373,9 +509,10 @@ fn recv_loop(sock: UdpSocket, tr: &Transport, sh: &Shared, ctx: &Context) -> Res
         None => rodio::DeviceSinkBuilder::open_default_sink()?,
     };
     sink.log_on_drop(false);
-    sink.mixer().add(Mix(queues.clone()));
+    sink.mixer().add(Mix::new(queues.clone(), sh.reference.clone()));
     sock.set_read_timeout(Some(Duration::from_millis(300)))?;
     let mut decoders: HashMap<u32, OpusDecoder> = HashMap::new();
+    let mut last_seq: HashMap<u32, u16> = HashMap::new(); // per sender: the last packet decoded
     let (mut buf, mut pcm) = ([0u8; 2048], vec![0f32; MAX_PACKET_SAMPLES * 2]);
     while !sh.stop.load(Ordering::Relaxed) {
         let Ok(n) = sock.recv(&mut buf) else { continue };
@@ -388,22 +525,53 @@ fn recv_loop(sock: UdpSocket, tr: &Transport, sh: &Shared, ctx: &Context) -> Res
         let header_len = 12 + 4 * cc + if ext { 4 } else { 0 }; // rtpsize: the extension preamble is authenticated, not encrypted
         let Some(plain) = tr.open(pkt, header_len) else { bump(&sh.stats.rx_transport); continue };
         let skip = if ext { 4 * u16::from_be_bytes([pkt[header_len - 2], pkt[header_len - 1]]) as usize } else { 0 }; // extension body
-        let Some(frame) = plain.get(skip..) else { continue };
+        // RTP padding (the P bit): the payload's last byte says how many bytes at its end aren't part of it
+        let pad = if pkt[0] & 0x20 != 0 { plain.last().copied().unwrap_or(0) as usize } else { 0 };
+        let Some(frame) = plain.get(skip..plain.len().saturating_sub(pad)).filter(|f| !f.is_empty()) else { continue };
         let user = sh.users.lock().unwrap().get(&ssrc).copied();
         if user.is_none() { bump(&sh.stats.rx_unknown); }
-        // unknown sender: user 0 has no key, so only plain frames with DAVE off get through
-        let Some(opus) = sh.dave.lock().unwrap().decrypt(user.unwrap_or(0), frame) else { bump(&sh.stats.rx_dave); continue };
+        let seq = u16::from_be_bytes([pkt[2], pkt[3]]);
+        // unknown sender: user 0 has no key, so only plain frames with DAVE off get through; then try everyone's key,
+        // and remember whose it was (some clients never send the Speaking message that says)
+        let first = sh.dave.lock().unwrap().decrypt(user.unwrap_or(0), frame);
+        let found = match first {
+            Some(o) => Some((user, o)),
+            None if user.is_none() => {
+                let r = sh.dave.lock().unwrap().decrypt_unknown(frame); // own statement: the lock is let go before the next
+                r.map(|(u, o)| { sh.users.lock().unwrap().insert(ssrc, u); (Some(u), o) })
+            }
+            None => None,
+        };
+        let Some((user, opus)) = found else {
+            let n = sh.stats.rx_dave.fetch_add(1, Ordering::Relaxed);
+            if n < 5 { // the first few, in detail, for the call log
+                diag(sh, &format!("undecryptable frame: user {user:?} ssrc {ssrc} seq {seq} len {} marker {} padded {} tail {:02x?} | {}",
+                    frame.len(), frame.ends_with(&[0xFA, 0xFA]), pad, &frame[frame.len().saturating_sub(4)..], sh.dave.lock().unwrap().summary()));
+            }
+            continue;
+        };
         if sh.deafened.load(Ordering::Relaxed) { continue; }
+        // lost (or undecryptable) packets on the way are filled in below
+        let Some(lost) = lost_before(last_seq.get(&ssrc).copied(), seq) else { continue }; // late or repeated
+        last_seq.insert(ssrc, seq);
         let dec = match decoders.entry(ssrc) {
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::hash_map::Entry::Vacant(e) => e.insert(OpusDecoder::new(RATE as i32, 2)?),
         };
+        let mut out: Vec<f32> = Vec::with_capacity((lost + 1) * FRAME * 2);
+        for k in 0..lost {
+            // the frame just before this packet may be in it as a redundant copy (Opus in-band FEC); older ones are
+            // concealed, as Discord's own player does, rather than left as silence
+            let r = if k + 1 == lost { dec.decode_fec(&opus, FRAME, &mut pcm) } else { dec.decode(&[], FRAME, &mut pcm) };
+            if let Ok(n) = r { out.extend(&pcm[..n * 2]); }
+        }
         let Ok(samples) = dec.decode(&opus, MAX_PACKET_SAMPLES, &mut pcm) else { bump(&sh.stats.rx_decode); continue };
+        out.extend(&pcm[..samples * 2]);
         bump(&sh.stats.played);
         let mut q = queues.lock().unwrap();
         let queue = q.entry(ssrc).or_default();
-        let gain = user.and_then(|u| sh.volumes.lock().unwrap().get(&u).copied()).unwrap_or(1.0);
-        queue.extend(pcm[..samples * 2].iter().map(|s| s * gain));
+        let gain = user.and_then(|u| sh.volumes.lock().unwrap().get(&u).copied()).unwrap_or(1.0) * f32::from_bits(sh.gains.1.load(Ordering::Relaxed));
+        queue.extend(out.iter().map(|s| s * gain));
         let max = RATE as usize; // ~0.5 s of stereo: drop the oldest instead of drifting behind
         if queue.len() > max { let extra = (queue.len() - max) & !1; queue.drain(..extra); }
         if opus != SILENCE {
@@ -457,7 +625,7 @@ fn depacketize(payload: &[u8], frame: &mut Vec<u8>) {
 }
 
 /// Screen -> 1280×720 -> H.264 -> DAVE -> RTP (with Discord's playout-delay extension) -> UDP, ~30 fps.
-fn video_send_loop(sock: UdpSocket, tr: &Transport, ssrc: u32, sh: &Shared, ctx: &Context) -> Result<(), Box<dyn Error>> {
+fn video_send_loop(sock: UdpSocket, tr: &Transport, ssrc: u32, sh: &Shared, ctx: &Context, wants_key: &AtomicBool) -> Result<(), Box<dyn Error>> {
     use openh264::encoder::{BitRate, Encoder, EncoderConfig, FrameRate, UsageType};
     use openh264::formats::{RgbaSliceU8, YUVBuffer};
     // shortcut: always the primary monitor; add a picker if people have several screens
@@ -467,18 +635,31 @@ fn video_send_loop(sock: UdpSocket, tr: &Transport, ssrc: u32, sh: &Shared, ctx:
     let mut enc = Encoder::with_api_config(openh264::OpenH264API::from_source(), config)?;
     let (start, mut seq, mut counter, mut n) = (Instant::now(), 0u16, 0u32, 0u64);
     let mut scaled = Vec::new();
+    let (mut sent, mut frames, mut dropped, mut next_log) = (0u64, 0u64, 0u64, Instant::now() + Duration::from_secs(5)); // for the call log
+    let mut last_key = Instant::now() - Duration::from_secs(1);
     while !sh.stop.load(Ordering::Relaxed) {
+        if Instant::now() >= next_log {
+            next_log = Instant::now() + Duration::from_secs(5);
+            diag(sh, &format!("stream tx: frames={frames} dropped={dropped} packets={sent} | {}", sh.dave.lock().unwrap().summary()));
+        }
         let due = start + Duration::from_millis(n * 1000 / FPS);
         if let Some(wait) = due.checked_duration_since(Instant::now()) { std::thread::sleep(wait); }
         n += 1;
         let shot = monitor.capture_image()?;
         let (w, h) = fit_even(shot.width() as usize, shot.height() as usize);
         scale_nearest(shot.as_raw(), shot.width() as usize, shot.height() as usize, w, h, &mut scaled);
-        if n % (FPS * 2) == 1 { enc.force_intra_frame(); } // a keyframe every 2 s, so viewers can join (we don't read their requests)
+        // a keyframe every 2 s, so viewers can join, and when one asks (lost packets, or just joined): at most 2 a second
+        if n % (FPS * 2) == 1 || (last_key.elapsed() > Duration::from_millis(500) && wants_key.swap(false, Ordering::Relaxed)) { // a request waits out the 500 ms
+            enc.force_intra_frame();
+            last_key = Instant::now();
+        }
         let yuv = YUVBuffer::from_rgb_source(RgbaSliceU8::new(&scaled, (w, h)));
+        // openh264's SPS already carries a VUI saying no reordering and one frame of buffering (checked 2026-12-01),
+        // which viewers need to show frames at once: nothing to rewrite
         let annexb = enc.encode(&yuv)?.to_vec();
         if annexb.is_empty() { continue; } // the encoder skipped this frame
-        let Some(frame) = sh.dave.lock().unwrap().encrypt_h264(&annexb) else { continue };
+        let Some(frame) = sh.dave.lock().unwrap().encrypt_h264(&annexb) else { dropped += 1; continue };
+        frames += 1;
         let ts = (start.elapsed().as_micros() * 90 / 1000) as u32; // 90 kHz video clock
         let packets = packetize(&frame);
         for (i, p) in packets.iter().enumerate() {
@@ -490,12 +671,41 @@ fn video_send_loop(sock: UdpSocket, tr: &Transport, ssrc: u32, sh: &Shared, ctx:
             header.extend([0xBE, 0xDE, 0, 1]); // one-byte extensions, one word long
             let mut body = vec![0x52, 0, 0, 0]; // id 5 (playout-delay), 3 bytes: zero delay
             body.extend(p);
-            if let Some(pkt) = tr.seal(&header, &body, counter) { let _ = sock.send(&pkt); }
+            if let Some(pkt) = tr.seal(&header, &body, counter) { let _ = sock.send(&pkt); sent += 1; }
             (seq, counter) = (seq.wrapping_add(1), counter.wrapping_add(1));
         }
         ctx.request_repaint();
     }
     Ok(())
+}
+
+/// While we stream: watches for viewers asking for a keyframe (RTCP PLI or FIR, packet type 206, formats 1 and 4),
+/// alone or inside a compound RTCP packet, whose parts after the first 8 bytes are encrypted.
+fn keyframe_requests(sock: UdpSocket, tr: &Transport, sh: &Shared, wants: &AtomicBool) {
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(300)));
+    let (mut buf, mut asked, mut logged, mut next_log) = ([0u8; 1500], 0u64, 0u64, Instant::now() + Duration::from_secs(5));
+    while !sh.stop.load(Ordering::Relaxed) {
+        if Instant::now() >= next_log && asked != logged {
+            diag(sh, &format!("stream tx: viewers asked for {} keyframes", asked - logged));
+            (logged, next_log) = (asked, Instant::now() + Duration::from_secs(5));
+        }
+        let Ok(n) = sock.recv(&mut buf) else { continue };
+        if n < 8 || !(200..=206).contains(&buf[1]) { continue; } // RTP, not RTCP
+        let mut rtcp = buf[..8].to_vec();
+        if let Some(rest) = tr.open(&buf[..n], 8) { rtcp.extend(rest); }
+        if rtcp_asks_for_keyframe(&rtcp) { wants.store(true, Ordering::Relaxed); asked += 1; }
+    }
+}
+
+/// True if any packet in this (decrypted) compound RTCP packet is a PLI or FIR.
+fn rtcp_asks_for_keyframe(mut rtcp: &[u8]) -> bool {
+    while rtcp.len() >= 4 {
+        if rtcp[1] == 206 && matches!(rtcp[0] & 0x1f, 1 | 4) { return true; }
+        let len = 4 * (u16::from_be_bytes([rtcp[2], rtcp[3]]) as usize + 1);
+        let Some(rest) = rtcp.get(len..) else { break };
+        rtcp = rest;
+    }
+    false
 }
 
 /// Largest even size within 1280×720 keeping the screen's shape (H.264 needs even dimensions).
@@ -525,17 +735,29 @@ fn video_recv_loop(sock: UdpSocket, tr: &Transport, mine: u32, sh: &Shared, slot
     let (mut buf, mut frame, mut rgba) = ([0u8; 2048], Vec::new(), Vec::new());
     let (mut last_seq, mut broken, mut got_picture, mut last_pli, mut counter) = (None::<u16>, false, false, Instant::now() - Duration::from_secs(9), 0u32);
     let mut streamer = 0u32;
+    // for the call log: (udp packets, video packets, whole frames, dropped for loss, bad DAVE, decoder errors, no picture yet, shown, PLIs)
+    let mut c = [0u64; 9];
+    let mut next_log = Instant::now() + Duration::from_secs(5);
+    let mut other_types = std::collections::BTreeSet::new(); // payload types we skip, to spot a codec we don't speak
     while !sh.stop.load(Ordering::Relaxed) {
+        if Instant::now() >= next_log {
+            next_log = Instant::now() + Duration::from_secs(5);
+            diag(sh, &format!("stream rx: udp={} video={} frames={} lost={} bad_dave={} bad_decode={} no_picture={} shown={} pli={} other_pt={other_types:?} | {}",
+                c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], sh.dave.lock().unwrap().summary()));
+        }
         if streamer != 0 && (!got_picture || broken) && last_pli.elapsed() > Duration::from_secs(1) {
             // RTCP PLI (payload-specific feedback, FMT 1): the 8-byte header is authenticated, the media ssrc encrypted
             let mut header = vec![0x81, 206, 0, 2];
             header.extend(mine.to_be_bytes());
-            if let Some(p) = tr.seal(&header, &streamer.to_be_bytes(), counter) { let _ = sock.send(&p); }
+            if let Some(p) = tr.seal(&header, &streamer.to_be_bytes(), counter) { let _ = sock.send(&p); c[8] += 1; }
             (counter, last_pli) = (counter.wrapping_add(1), Instant::now());
         }
         let Ok(n) = sock.recv(&mut buf) else { continue };
         let pkt = &buf[..n];
+        c[0] += 1;
+        if n >= 12 && pkt[1] & 0x7f != H264 && !(200..=206).contains(&pkt[1]) { other_types.insert(pkt[1] & 0x7f); }
         if n < 12 || pkt[1] & 0x7f != H264 { continue; } // audio, retransmissions, RTCP
+        c[1] += 1;
         let ssrc = u32::from_be_bytes(pkt[8..12].try_into()?);
         streamer = ssrc;
         let seq = u16::from_be_bytes([pkt[2], pkt[3]]);
@@ -550,28 +772,82 @@ fn video_recv_loop(sock: UdpSocket, tr: &Transport, mine: u32, sh: &Shared, slot
         depacketize(payload, &mut frame);
         if pkt[1] & 0x80 == 0 { continue; } // more of this frame to come
         let whole = std::mem::take(&mut frame);
-        if broken { broken = false; got_picture = false; continue; } // wait for the next keyframe
+        c[2] += 1;
+        if broken { broken = false; got_picture = false; c[3] += 1; continue; } // wait for the next keyframe
         let user = sh.users.lock().unwrap().get(&ssrc).copied().unwrap_or(0);
-        let Some(annexb) = sh.dave.lock().unwrap().decrypt(user, &whole) else { continue };
-        let Ok(Some(yuv)) = dec.decode(&annexb) else { continue };
+        // A frame we can't use (keys changing as people join or leave, or a decoder error) breaks every frame after it
+        // until the next keyframe: ask for one (PLIs go out while there's no picture), don't sit on a frozen image.
+        let Some(annexb) = sh.dave.lock().unwrap().decrypt(user, &whole) else { c[4] += 1; got_picture = false; continue };
+        let yuv = match dec.decode(&annexb) {
+            Ok(Some(yuv)) => yuv,
+            Ok(None) => { c[6] += 1; continue } // needs more (or a keyframe) first
+            Err(e) => {
+                if c[5] == 0 { diag(sh, &format!("stream decode error: {e}")); }
+                c[5] += 1;
+                got_picture = false;
+                continue;
+            }
+        };
         let (w, h) = openh264::formats::YUVSource::dimensions(&yuv);
         rgba.resize(w * h * 4, 0);
         yuv.write_rgba8(&mut rgba);
         *slot.lock().unwrap() = Some(eframe::egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba));
         got_picture = true;
+        c[7] += 1;
         ctx.request_repaint();
     }
     Ok(())
 }
 
-/// Sums everyone's queued audio, one stereo sample at a time; plays silence when nobody talks.
-struct Mix(Arc<Mutex<HashMap<u32, VecDeque<f32>>>>);
+/// Sums everyone's queued audio, one stereo sample at a time; plays silence when nobody talks. What it plays also
+/// goes, mixed to mono, into `reference`: the echo canceller takes exactly that back out of the microphone.
+/// A jitter buffer: someone starts playing once this much of them is queued (60 ms of stereo), so packets that
+/// arrive a little late don't leave gaps. It starts over each time they run dry (they stopped talking, or lag).
+const PREBUFFER: usize = RATE as usize * 2 * 60 / 1000;
+
+struct Mix {
+    queues: Arc<Mutex<HashMap<u32, VecDeque<f32>>>>,
+    reference: Arc<Mutex<VecDeque<f32>>>,
+    playing: std::collections::HashSet<u32>, // whose buffer has filled and is being played
+    left: Option<f32>, // the left half of the stereo sample being played
+    batch: Vec<f32>,   // mono reference, handed over 10 ms at a time to keep locking rare
+}
+
+impl Mix {
+    fn new(queues: Arc<Mutex<HashMap<u32, VecDeque<f32>>>>, reference: Arc<Mutex<VecDeque<f32>>>) -> Self {
+        Mix { queues, reference, playing: Default::default(), left: None, batch: Vec::with_capacity(TEN_MS) }
+    }
+}
 
 impl Iterator for Mix {
     type Item = f32;
     fn next(&mut self) -> Option<f32> {
-        let mut q = self.0.lock().unwrap();
-        Some(q.values_mut().filter_map(VecDeque::pop_front).sum::<f32>().clamp(-1.0, 1.0))
+        let mut sum = 0.0;
+        for (ssrc, queue) in self.queues.lock().unwrap().iter_mut() {
+            if !self.playing.contains(ssrc) {
+                // start only on a left sample: queues hold whole stereo pairs, so the channels stay the right way round
+                if queue.len() < PREBUFFER || self.left.is_some() { continue; }
+                self.playing.insert(*ssrc);
+            }
+            match queue.pop_front() {
+                Some(x) => sum += x,
+                None => { self.playing.remove(ssrc); } // ran dry: buffer up again
+            }
+        }
+        let s = sum.clamp(-1.0, 1.0);
+        match self.left.take() {
+            None => self.left = Some(s),
+            Some(l) => {
+                self.batch.push((l + s) / 2.0);
+                if self.batch.len() == TEN_MS {
+                    let mut r = self.reference.lock().unwrap();
+                    r.extend(self.batch.drain(..));
+                    let extra = r.len().saturating_sub(RATE as usize); // nobody reading (echo cancellation off): keep 1 s
+                    r.drain(..extra);
+                }
+            }
+        }
+        Some(s)
     }
 }
 
@@ -585,6 +861,117 @@ impl rodio::Source for Mix {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Pseudo-random noise in [-0.5, 0.5), the same every run.
+    fn noise(seed: &mut u32) -> f32 {
+        *seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (*seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5
+    }
+
+    fn energy(s: &[f32]) -> f64 { s.iter().map(|&x| (x as f64) * (x as f64)).sum() }
+
+    /// A simulated room: what the speakers play comes back into the mic 30 ms later, quieter and smeared. Once AEC3
+    /// has settled, most of that echo is gone; and with nobody else talking, our own voice passes almost untouched.
+    #[test]
+    fn echo_is_removed_and_our_voice_kept() {
+        let mut seed = 7;
+        let far: Vec<f32> = (0..RATE as usize * 8).map(|i| noise(&mut seed) * if i / 24_000 % 2 == 0 { 0.6 } else { 0.15 }).collect();
+        let delay = RATE as usize * 30 / 1000;
+        let heard = |i: usize| if i >= delay { far[i - delay] } else { 0.0 };
+        let reference: Arc<Mutex<VecDeque<f32>>> = Arc::default();
+        let mut echo = Echo::new(reference.clone());
+        let (mut before, mut after) = (0.0, 0.0);
+        for (f, played) in far.chunks_exact(FRAME).enumerate() {
+            reference.lock().unwrap().extend(played); // what Mix does as it plays
+            let start = f * FRAME;
+            let mut frame = [0f32; FRAME];
+            for (k, s) in frame.iter_mut().enumerate() { *s = 0.5 * heard(start + k) + 0.2 * heard((start + k).saturating_sub(48)); }
+            let mic = frame;
+            echo.process(&mut frame);
+            if start >= RATE as usize * 5 { before += energy(&mic); after += energy(&frame); } // the last 3 s
+        }
+        let removed = 10.0 * (before / after.max(1e-12)).log10();
+        assert!(removed > 20.0, "only {removed:.1} dB of echo removed");
+
+        let reference: Arc<Mutex<VecDeque<f32>>> = Arc::default();
+        let mut echo = Echo::new(reference.clone());
+        let (mut before, mut after) = (0.0, 0.0);
+        for f in 0..150 { // 3 s of us talking (a 300 Hz tone) while the speakers play silence
+            reference.lock().unwrap().extend([0.0; FRAME]);
+            let mut frame = [0f32; FRAME];
+            for (k, s) in frame.iter_mut().enumerate() { *s = 0.3 * (2.0 * std::f32::consts::PI * 300.0 * (f * FRAME + k) as f32 / RATE as f32).sin(); }
+            let mic = frame;
+            echo.process(&mut frame);
+            if f >= 100 { before += energy(&mic); after += energy(&frame); }
+        }
+        let kept = 10.0 * (after / before).log10();
+        assert!(kept > -3.0, "our own voice lost {:.1} dB", -kept);
+    }
+
+    /// The mixer hands what it plays, mixed to mono, to the echo canceller.
+    #[test]
+    fn mix_feeds_the_echo_reference() {
+        let (queues, reference): (Arc<Mutex<HashMap<u32, VecDeque<f32>>>>, Arc<Mutex<VecDeque<f32>>>) = Default::default();
+        queues.lock().unwrap().insert(1, (0..PREBUFFER).map(|i| if i % 2 == 0 { 0.2 } else { 0.4 }).collect()); // stereo: L 0.2, R 0.4
+        let played: Vec<f32> = Mix::new(queues, reference.clone()).take(PREBUFFER).collect();
+        assert_eq!(played[..2], [0.2, 0.4]);
+        let r = reference.lock().unwrap();
+        assert_eq!(r.len(), PREBUFFER / 2);
+        assert!(r.iter().all(|&m| (m - 0.3).abs() < 1e-6));
+    }
+
+    /// Someone plays once 60 ms of them is queued, starting on the left channel, and buffers up again when dry.
+    #[test]
+    fn jitter_buffer() {
+        let queues: Arc<Mutex<HashMap<u32, VecDeque<f32>>>> = Default::default();
+        let mut mix = Mix::new(queues.clone(), Default::default());
+        let pairs = |n: usize| (0..n).flat_map(|_| [0.1, 0.9]).collect::<VecDeque<f32>>(); // L 0.1, R 0.9
+        queues.lock().unwrap().insert(1, pairs(PREBUFFER / 2 - 1)); // just short of 60 ms
+        assert!(mix.by_ref().take(10).all(|s| s == 0.0)); // waits
+        assert_eq!(mix.next(), Some(0.0)); // an odd sample: the right channel of silence
+        queues.lock().unwrap().get_mut(&1).unwrap().extend([0.1, 0.9]); // now 60 ms
+        assert_eq!(mix.next(), Some(0.0)); // still on a right sample: not yet
+        assert_eq!(mix.by_ref().take(4).collect::<Vec<_>>(), [0.1, 0.9, 0.1, 0.9]); // plays, the right way round
+        assert_eq!(mix.by_ref().take(PREBUFFER - 4).filter(|&s| s != 0.0).count(), PREBUFFER - 4); // all of it
+        assert!(mix.by_ref().take(4).all(|s| s == 0.0)); // dry
+        queues.lock().unwrap().get_mut(&1).unwrap().extend([0.1, 0.9]);
+        assert!(mix.by_ref().take(4).all(|s| s == 0.0)); // a little arriving doesn't restart it: buffering again
+    }
+
+    #[test]
+    fn keyframe_requests_found() {
+        let rr = [0x81, 201, 0, 1, 0, 0, 0, 9]; // a receiver report, 8 bytes
+        let pli = [0x81, 206, 0, 2, 0, 0, 0, 9, 0, 0, 0, 7];
+        let nack = [0x81, 205, 0, 2, 0, 0, 0, 9, 0, 0, 0, 7];
+        assert!(rtcp_asks_for_keyframe(&pli));
+        assert!(rtcp_asks_for_keyframe(&[&rr[..], &pli].concat())); // inside a compound packet
+        assert!(!rtcp_asks_for_keyframe(&[&rr[..], &nack].concat()));
+        assert!(rtcp_asks_for_keyframe(&[0x84, 206, 0, 4, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, 7, 1, 0, 0, 0])); // FIR
+    }
+
+    #[test]
+    fn packet_gaps() {
+        assert_eq!(lost_before(None, 7), Some(0)); // first packet
+        assert_eq!(lost_before(Some(7), 8), Some(0)); // next in line
+        assert_eq!(lost_before(Some(7), 10), Some(2)); // two lost: fill in
+        assert_eq!(lost_before(Some(65_535), 1), Some(1)); // across the wrap
+        assert_eq!(lost_before(Some(7), 7), None); // repeated
+        assert_eq!(lost_before(Some(7), 5), None); // late
+        assert_eq!(lost_before(Some(0), 65_534), None); // late, across the wrap
+        assert_eq!(lost_before(Some(7), 30), Some(0)); // too far to fill: carry on
+        assert_eq!(lost_before(Some(30_000), 7), Some(0)); // a new stream: carry on, don't wait for it to catch up
+    }
+
+    /// Needs a real microphone: cargo test --release mic_ -- --ignored
+    #[test]
+    #[ignore]
+    fn mic_delivers_a_second_of_audio() {
+        let mut mic = rodio::source::UniformSourceIterator::new(Mic::open("", Arc::default()).unwrap(), NonZero::new(1).unwrap(), NonZero::new(RATE).unwrap());
+        let start = Instant::now();
+        let n = mic.by_ref().take(RATE as usize).count();
+        assert_eq!(n, RATE as usize);
+        assert!(start.elapsed() < Duration::from_secs(3), "took {:?}", start.elapsed()); // real time, not stalled
+    }
 
     #[test]
     fn h264_rtp_round_trip() {

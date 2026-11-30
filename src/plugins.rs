@@ -26,13 +26,18 @@ pub struct Settings {
     pub speakers: String,
     pub mic_gate: f32,    // mic level (RMS) that counts as talking
     pub volumes: HashMap<String, f32>, // user id -> how loud we play them in calls (0.5–4.0); missing: 1.0
+    pub muted_users: Vec<String>, // people we don't play at all in calls (Discord's local Mute)
+    pub input_volume: f32,  // 0.0–2.0, mic loudness
+    pub output_volume: f32, // 0.0–2.0, everyone in calls
+    pub echo_cancellation: bool, // take the speakers' echo out of the mic (on by default, as in Discord)
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Settings { message_logger: false, view_icons: false, show_me_your_name: false, fake_nitro: false, clear_urls: false,
             platform_indicators: false, silent_typing: false, zoom: 1.0, compact: false, time_24h: true, flash: true,
-            muted: Vec::new(), mic: String::new(), speakers: String::new(), mic_gate: 0.012, volumes: HashMap::new() }
+            muted: Vec::new(), mic: String::new(), speakers: String::new(), mic_gate: 0.012, volumes: HashMap::new(),
+            muted_users: Vec::new(), input_volume: 1.0, output_volume: 1.0, echo_cancellation: true }
     }
 }
 
@@ -51,7 +56,8 @@ pub const PLUGINS: [(&str, Flag, &str, &str); 7] = [
 
 /// Every on/off setting with its key in settings.json: the plugins plus these.
 fn flags() -> impl Iterator<Item = (&'static str, Flag)> {
-    const OTHER: [(&str, Flag); 3] = [("compact", |s| &mut s.compact), ("time_24h", |s| &mut s.time_24h), ("flash", |s| &mut s.flash)];
+    const OTHER: [(&str, Flag); 4] = [("compact", |s| &mut s.compact), ("time_24h", |s| &mut s.time_24h), ("flash", |s| &mut s.flash),
+        ("echo_cancellation", |s| &mut s.echo_cancellation)];
     PLUGINS.into_iter().map(|(key, field, _, _)| (key, field)).chain(OTHER)
 }
 
@@ -66,6 +72,10 @@ impl Settings {
         s.mic = v["mic"].as_str().unwrap_or_default().to_owned();
         s.speakers = v["speakers"].as_str().unwrap_or_default().to_owned();
         s.muted = v["muted"].as_array().into_iter().flatten().filter_map(|m| m.as_str().map(str::to_owned)).collect();
+        s.muted_users = v["muted_users"].as_array().into_iter().flatten().filter_map(|m| m.as_str().map(str::to_owned)).collect();
+        for (key, field) in [("input_volume", &mut s.input_volume), ("output_volume", &mut s.output_volume)] {
+            if let Some(g) = v[key].as_f64() { *field = (g as f32).clamp(0.0, 2.0); }
+        }
         s.volumes = v["volumes"].as_object().into_iter().flatten().filter_map(|(k, g)| Some((k.clone(), (g.as_f64()? as f32).clamp(0.5, 4.0)))).collect();
         s
     }
@@ -73,7 +83,8 @@ impl Settings {
     pub fn save(&self, path: Option<PathBuf>) {
         let Some(p) = path else { return };
         let mut copy = self.clone();
-        let mut v = json!({"zoom": self.zoom, "mic_gate": self.mic_gate, "mic": self.mic, "speakers": self.speakers, "muted": self.muted, "volumes": self.volumes});
+        let mut v = json!({"zoom": self.zoom, "mic_gate": self.mic_gate, "mic": self.mic, "speakers": self.speakers, "muted": self.muted, "volumes": self.volumes,
+            "muted_users": self.muted_users, "input_volume": self.input_volume, "output_volume": self.output_volume});
         for (key, field) in flags() { v[key] = json!(*field(&mut copy)); }
         let _ = std::fs::create_dir_all(p.parent().unwrap()).and_then(|_| std::fs::write(&p, v.to_string()));
     }
@@ -118,7 +129,8 @@ mod tests {
     fn settings_round_trip() {
         let p = std::env::temp_dir().join(format!("dancord-settings-test-{}.json", std::process::id()));
         let s = Settings { fake_nitro: true, clear_urls: true, zoom: 1.25, time_24h: false, mic: "USB Mic".into(),
-            volumes: HashMap::from([("42".into(), 2.5)]), ..Default::default() };
+            volumes: HashMap::from([("42".into(), 2.5)]), muted_users: vec!["7".into()], output_volume: 1.5,
+            echo_cancellation: false, ..Default::default() };
         s.save(Some(p.clone()));
         assert!(Settings::load(Some(p.clone())) == s);
         let _ = std::fs::remove_file(p);

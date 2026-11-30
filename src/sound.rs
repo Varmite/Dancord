@@ -10,7 +10,7 @@ use std::time::Duration;
 const RATE: u32 = 48_000;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Sfx { Message, Join, Leave, Mute, Unmute, Deafen, Undeafen, Disconnect }
+pub enum Sfx { Message, Join, Leave, Mute, Unmute, Deafen, Undeafen, Disconnect, StreamStart, StreamStop }
 
 /// (frequency Hz, seconds) notes, played one after another.
 fn notes(s: Sfx) -> &'static [(f32, f32)] {
@@ -23,6 +23,9 @@ fn notes(s: Sfx) -> &'static [(f32, f32)] {
         Sfx::Deafen => &[(440.0, 0.06), (330.0, 0.06), (262.0, 0.12)],
         Sfx::Undeafen => &[(262.0, 0.06), (330.0, 0.06), (440.0, 0.12)],
         Sfx::Disconnect => &[(784.0, 0.08), (587.0, 0.08), (392.0, 0.18)],
+        // going live: a bright rising run up to a held top note; stopping: the same falling away
+        Sfx::StreamStart => &[(587.0, 0.05), (784.0, 0.05), (988.0, 0.05), (1175.0, 0.18)],
+        Sfx::StreamStop => &[(1175.0, 0.05), (988.0, 0.05), (784.0, 0.05), (587.0, 0.16)],
     }
 }
 
