@@ -1,18 +1,21 @@
 // Dancord logo, drawn in code so no image files or decoders are needed.
 // Also `include!`d by build.rs to make the .exe icon, so it must stay free of crate imports.
 
-/// Straight-alpha RGBA pixels of a `size`×`size` logo: a teal→blue rounded square
-/// with a white chat bubble holding three "typing" dots.
+/// Straight-alpha RGBA pixels of a `size`×`size` logo: a violet→pink squircle with a white
+/// round chat bubble (softly shadowed) and a bold "D" cut out of it.
 pub fn logo_rgba(size: u32) -> Vec<u8> {
-    fn rounded_rect(x: f32, y: f32, cx: f32, cy: f32, hw: f32, hh: f32, r: f32) -> bool {
-        let dx = ((x - cx).abs() - (hw - r)).max(0.0);
-        let dy = ((y - cy).abs() - (hh - r)).max(0.0);
-        dx * dx + dy * dy <= r * r
-    }
     fn triangle(x: f32, y: f32, p: [(f32, f32); 3]) -> bool {
         let side = |(ax, ay): (f32, f32), (bx, by): (f32, f32)| (bx - ax) * (y - ay) - (by - ay) * (x - ax);
         let (a, b, c) = (side(p[0], p[1]), side(p[1], p[2]), side(p[2], p[0]));
         (a >= 0.0 && b >= 0.0 && c >= 0.0) || (a <= 0.0 && b <= 0.0 && c <= 0.0)
+    }
+    fn bubble(x: f32, y: f32) -> bool {
+        (x - 0.5).powi(2) + (y - 0.47).powi(2) <= 0.31f32.powi(2) || triangle(x, y, [(0.26, 0.60), (0.19, 0.84), (0.47, 0.74)])
+    }
+    // a "D": a straight stem from x0 to c, then a half disc of radius r around (c, 0.47), inset by `t`
+    fn d(x: f32, y: f32, t: f32) -> bool {
+        let (x0, c, cy, r) = (0.385, 0.47, 0.47, 0.145);
+        (x >= x0 + t && x <= c && (y - cy).abs() <= r - t) || (x >= c && (x - c).powi(2) + (y - cy).powi(2) <= (r - t).powi(2))
     }
     const SS: u32 = 4; // 4×4 supersampling for smooth edges
     let mut out = Vec::with_capacity((size * size * 4) as usize);
@@ -23,13 +26,12 @@ pub fn logo_rgba(size: u32) -> Vec<u8> {
                 for sx in 0..SS {
                     let x = (px as f32 + (sx as f32 + 0.5) / SS as f32) / size as f32;
                     let y = (py as f32 + (sy as f32 + 0.5) / SS as f32) / size as f32;
-                    if !rounded_rect(x, y, 0.5, 0.5, 0.5, 0.5, 0.23) { continue; }
-                    let t = (x + y) / 2.0; // diagonal gradient
-                    let bg = (20.0 + 39.0 * t, 184.0 - 54.0 * t, 166.0 + 80.0 * t);
-                    let bubble = rounded_rect(x, y, 0.5, 0.46, 0.30, 0.20, 0.11)
-                        || triangle(x, y, [(0.27, 0.58), (0.22, 0.80), (0.45, 0.64)]);
-                    let dot = [0.37, 0.5, 0.63].iter().any(|cx| (x - cx).powi(2) + (y - 0.46f32).powi(2) <= 0.048f32.powi(2));
-                    let c = if bubble && !dot { (255.0, 255.0, 255.0) } else { bg };
+                    if ((x - 0.5).abs() * 2.0).powi(5) + ((y - 0.5).abs() * 2.0).powi(5) > 1.0 { continue; } // squircle
+                    let t = (x * 0.6 + y * 0.4).clamp(0.0, 1.0); // gradient, mostly left to right
+                    let bg = (118.0 + 118.0 * t, 74.0 - 2.0 * t, 255.0 - 102.0 * t);
+                    let c = if bubble(x, y) && !(d(x, y, 0.0) && !d(x, y, 0.068)) { (255.0, 255.0, 255.0) }
+                        else if bubble(x - 0.012, y - 0.03) { (bg.0 * 0.8, bg.1 * 0.8, bg.2 * 0.8) } // shadow below the bubble
+                        else { bg };
                     r += c.0; g += c.1; b += c.2; a += 1.0;
                 }
             }

@@ -35,6 +35,7 @@ pub struct Target {
     pub mic: String,      // device names from Settings; empty: system default
     pub speakers: String,
     pub video: Option<Video>, // a Go Live connection instead of a voice one
+    pub volumes: HashMap<u64, f32>, // user id -> playback gain; missing: 1.0
 }
 
 /// Screen sharing: send our screen, or watch someone's (the latest decoded frame lands in the slot).
@@ -56,6 +57,7 @@ pub struct Call {
     pub speaking: Arc<Mutex<HashMap<String, Instant>>>, // user id -> last time we heard them (us too)
     pub connected: Arc<AtomicBool>,
     pub gate: Arc<AtomicU32>, // mic sensitivity (f32 bits), changeable mid-call
+    pub volumes: Arc<Mutex<HashMap<u64, f32>>>, // per-person playback gain, changeable mid-call
 }
 
 #[derive(Clone)]
@@ -67,6 +69,7 @@ struct Shared {
     dave: Arc<Mutex<Dave>>,
     users: Arc<Mutex<HashMap<u32, u64>>>, // ssrc -> user id, from Speaking messages
     gate: Arc<AtomicU32>,
+    volumes: Arc<Mutex<HashMap<u64, f32>>>,
     devices: (String, String), // (mic, speakers)
     stats: Arc<Stats>,
     tx: Sender<Ev>,
@@ -101,15 +104,16 @@ fn diag(sh: &Shared, what: &str) {
 
 pub fn start(t: Target, gate: f32, tx: Sender<Ev>, ctx: Context) -> Call {
     let call = Call { stop: Arc::default(), muted: Arc::default(), deafened: Arc::default(),
-        speaking: Arc::default(), connected: Arc::default(), gate: Arc::new(AtomicU32::new(gate.to_bits())) };
+        speaking: Arc::default(), connected: Arc::default(), gate: Arc::new(AtomicU32::new(gate.to_bits())),
+        volumes: Arc::new(Mutex::new(t.volumes.clone())) };
     let (stop, muted, deafened, speaking, connected) =
         (call.stop.clone(), call.muted.clone(), call.deafened.clone(), call.speaking.clone(), call.connected.clone());
-    let gate = call.gate.clone();
+    let (gate, volumes) = (call.gate.clone(), call.volumes.clone());
     std::thread::spawn(move || {
         let r = (|| -> Result<(), Box<dyn Error>> {
             let dave = Dave::new(t.user_id.parse()?, t.channel_id.parse()?).map_err(|e| e.to_string())?;
             let sh = Shared { stop: stop.clone(), muted, deafened, speaking, dave: Arc::new(Mutex::new(dave)), users: Arc::default(),
-                gate, devices: (t.mic.clone(), t.speakers.clone()), tx: tx.clone(), stats: Arc::default() };
+                gate, volumes, devices: (t.mic.clone(), t.speakers.clone()), tx: tx.clone(), stats: Arc::default() };
             run(&t, sh, &connected, &ctx)
         })();
         stop.store(true, Ordering::Relaxed); // also ends the audio threads
@@ -380,7 +384,8 @@ fn recv_loop(sock: UdpSocket, tr: &Transport, sh: &Shared, ctx: &Context) -> Res
         bump(&sh.stats.played);
         let mut q = queues.lock().unwrap();
         let queue = q.entry(ssrc).or_default();
-        queue.extend(&pcm[..samples * 2]);
+        let gain = user.and_then(|u| sh.volumes.lock().unwrap().get(&u).copied()).unwrap_or(1.0);
+        queue.extend(pcm[..samples * 2].iter().map(|s| s * gain));
         let max = RATE as usize; // ~0.5 s of stereo: drop the oldest instead of drifting behind
         if queue.len() > max { let extra = (queue.len() - max) & !1; queue.drain(..extra); }
         if opus != SILENCE {

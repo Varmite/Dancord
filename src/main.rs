@@ -73,6 +73,7 @@ struct App {
     nitro: bool,
     settings: plugins::Settings,
     show_settings: bool,
+    show_members: bool, // the group DM member list on the right
     viewer: Option<(String, String)>, // in-app image viewer: (picture URL, link for "open in browser")
     // calls
     gw: Option<Sender<String>>,                // raw payloads for the main gateway
@@ -141,7 +142,7 @@ impl App {
             .or_else(|| std::fs::read_to_string(token_path()?).ok())
             .map(|t| t.trim().to_owned()).filter(|t| !t.is_empty());
         let mut app = App { ctx: ctx.clone(), tx, rx, token: None, token_input: String::new(), me: String::new(), me_avatar: String::new(), me_id: String::new(), presence: HashMap::new(), nitro: false,
-            settings: plugins::Settings::load(settings_path()), show_settings: false, viewer: None, status: String::new(),
+            settings: plugins::Settings::load(settings_path()), show_settings: false, show_members: true, viewer: None, status: String::new(),
             gw: None, users: HashMap::new(), in_voice: HashMap::new(), joining: None, voice_session: None, voice_server: None,
             ring_on_join: false, call: None, incoming: None, voice_flags: HashMap::new(), sharing: None, watching: None, pending_watch: None,
             stream_frame: Arc::default(), stream_tex: None, reply_to: None, editing: None, typing: HashMap::new(),
@@ -405,7 +406,7 @@ impl App {
             // a stream's DAVE group is keyed one below its media server id (as Discord's clients do)
             let dave_channel = rtc.parse::<u64>().map_or_else(|_| rtc.clone(), |n| (n - 1).to_string());
             let t = call::Target { endpoint: endpoint.clone(), token: token.clone(), session_id: session.clone(), server_id: rtc.clone(),
-                user_id: me.clone(), channel_id: dave_channel, mic: String::new(), speakers: String::new(), video: Some(video) };
+                user_id: me.clone(), channel_id: dave_channel, mic: String::new(), speakers: String::new(), video: Some(video), volumes: HashMap::new() };
             s.conn = Some(call::start(t, 0.0, self.tx.clone(), self.ctx.clone()));
         }
     }
@@ -436,7 +437,8 @@ impl App {
         else { return };
         if self.call.is_some() { return; }
         let t = call::Target { endpoint: endpoint.clone(), token: token.clone(), session_id: session.clone(), server_id: server_id.clone(),
-            user_id: self.me_id.clone(), channel_id: channel.clone(), mic: self.settings.mic.clone(), speakers: self.settings.speakers.clone(), video: None };
+            user_id: self.me_id.clone(), channel_id: channel.clone(), mic: self.settings.mic.clone(), speakers: self.settings.speakers.clone(), video: None,
+            volumes: self.settings.volumes.iter().filter_map(|(id, g)| Some((id.parse().ok()?, *g))).collect() };
         self.call = Some(call::start(t, self.settings.mic_gate, self.tx.clone(), self.ctx.clone()));
         if std::mem::take(&mut self.ring_on_join) { discord::ring(self.token.clone().unwrap(), channel.clone()); }
     }
@@ -483,6 +485,7 @@ impl App {
                         live_badge(ui, r.rect.center_bottom());
                         if r.clicked() && id != self.me_id { clicks.watch = Some(id.clone()); }
                     }
+                    if r.secondary_clicked() { clicks.menu = Some((id.clone(), r.interact_pointer_pos().unwrap_or(r.rect.center()))); }
                 }
             });
             ui.horizontal_wrapped(|ui| {
@@ -513,6 +516,7 @@ impl App {
         if c.share { if self.sharing.is_some() { self.stop_share() } else { self.start_share() } }
         if let (Some(user), Some((guild, channel))) = (c.watch, self.joining.clone()) { self.watch(guild, channel, &user); }
         if c.leave { self.leave_call(); }
+        if let Some((id, pos)) = c.menu { self.ctx_menu = Some(CtxMenu { target: Target::User { id }, pos, confirm: false }); }
     }
 
     /// (name, avatar) for a user id, as far as we know them.
@@ -677,6 +681,7 @@ impl App {
         if let Some(i) = switch { self.switch_guild(i); }
         let current = self.guilds.get(self.guild).and_then(|g| g.channels.iter().find(|c| Some(&c.id) == self.channel.as_ref()));
         let channel_name = current.map(|c| c.name.clone());
+        let group = current.filter(|c| self.guild == 0 && !c.members.is_empty()).map(|c| c.members.clone()); // group DM: who's in it
         let header_icon = current.filter(|_| self.guild == 0).map(|c| (c.icon.clone(), c.user_id.clone())); // DMs sit in slot 0
         let presence = &self.presence;
         let status_of = |user_id: &str| presence.get(user_id).map(|p| p.status.as_str());
@@ -726,7 +731,7 @@ impl App {
                         let busy = !c.user_id.is_empty() && self.in_voice.values().any(|p| p.contains(&c.user_id));
                         let sub = if !dm { None }
                             else if people.is_some() || busy { Some(("📞 In a call".to_owned(), ONLINE)) }
-                            else if c.members > 0 { Some((format!("{} Members", c.members), MUTED)) }
+                            else if !c.members.is_empty() { Some((format!("{} Members", c.members.len() + 1), MUTED)) }
                             else { self.presence.get(&c.user_id).filter(|p| !p.activity.is_empty()).map(|p| (p.activity.clone(), MUTED)) };
                         let r = channel_row(ui, c, dm, st, self.channel.as_ref() == Some(&c.id), call, sub, self.unread.contains(&c.id), self.mentions.get(&c.id).copied().unwrap_or(0));
                         if r.secondary_clicked() {
@@ -814,6 +819,9 @@ impl App {
                     let here = self.joining.as_ref().is_some_and(|(_, c)| c == ch);
                     let others = self.in_voice.get(ch).is_some_and(|p| !p.is_empty());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if group.is_some() && icon_button(ui, "👥", false,if self.show_members { "Hide Member List" } else { "Show Member List" }).clicked() {
+                            self.show_members = !self.show_members;
+                        }
                         if !here && icon_button(ui, "📞", false, if others { "Join Voice Call" } else { "Start Voice Call" }).clicked() {
                             join = Some((None, ch.clone()));
                         }
@@ -839,6 +847,26 @@ impl App {
                 Some(false) => self.incoming = None,
                 None => {}
             }
+        }
+        if let (Some(others), true) = (&group, self.show_members) {
+            Panel::right("members").resizable(false).exact_size(240.0).frame(Frame::new().fill(SIDEBAR).inner_margin(Margin::symmetric(8, 16))).show(ui, |ui| {
+                ui.label(RichText::new(format!("Members — {}", others.len() + 1)).size(12.0).strong().color(MUTED));
+                ui.add_space(4.0);
+                ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                    for id in std::iter::once(&self.me_id).chain(others) {
+                        let (name, pic) = self.person(id);
+                        let r = ui.horizontal(|ui| {
+                            avatar(ui, &name, &pic, 32.0, Some(status_of(id).unwrap_or("offline")), SIDEBAR);
+                            rich_text(ui, &name, 15.0, false, |t| RichText::new(t).size(15.0).color(CHANNEL));
+                        }).response;
+                        let r = ui.interact(r.rect, ui.scope_id().with(("member", id)), Sense::click());
+                        if r.clicked() { profile_click = Some(id.clone()); }
+                        if r.secondary_clicked() {
+                            menu_open = Some(CtxMenu { target: Target::User { id: id.clone() }, pos: r.interact_pointer_pos().unwrap_or(r.rect.center()), confirm: false });
+                        }
+                    }
+                });
+            });
         }
         if settings_click { self.show_settings = !self.show_settings; }
         self.dm_filter = filter;
@@ -1024,10 +1052,19 @@ impl App {
                             });
                         });
                         let rect = row.response.rect;
-                        if ui.rect_contains_pointer(rect.expand2(vec2(0.0, 16.0)).intersect(ui.clip_rect())) { // hovered: highlight + quick actions
+                        // hovered: highlight + quick actions. The toolbar is its own layer above the message, so being on it
+                        // counts too; otherwise reaching for it un-hovers the message and it flickers away under the mouse.
+                        let tools = ui.scope_id().with(("tools", &m.id));
+                        let row_rect = rect.expand2(vec2(0.0, ui.spacing().item_spacing.y / 2.0)).intersect(ui.clip_rect()); // no overlap with neighbours
+                        let hovered = ui.ctx().pointer_hover_pos().is_some_and(|p| match ui.ctx().layer_id_at(p) {
+                            Some(l) if l.id == tools => true,
+                            Some(l) if l == ui.layer_id() => row_rect.contains(p),
+                            _ => false,
+                        });
+                        if hovered {
                             ui.painter().set(hover_bg, egui::Shape::rect_filled(rect.expand2(vec2(16.0, 2.0)), 0.0, MSG_HOVER));
                             let at = egui::pos2(rect.right() - 170.0, rect.top() - 14.0).max(ui.clip_rect().min);
-                            egui::Area::new(ui.scope_id().with(("tools", &m.id))).fixed_pos(at).order(egui::Order::Foreground).show(ui.ctx(), |ui| {
+                            egui::Area::new(tools).fixed_pos(at).order(egui::Order::Foreground).show(ui.ctx(), |ui| {
                                 Frame::new().fill(INPUT).corner_radius(8).inner_margin(4).stroke(Stroke::new(1.0, CARD_EDGE)).show(ui, |ui| ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 2.0;
                                     for e in ["❤️", "👍", "🔥"] {
@@ -1145,6 +1182,13 @@ impl App {
             Target::Guild(i) => self.guilds.get(*i).is_some_and(|g| self.settings.muted.contains(&g.id)),
             Target::User { .. } => false,
         };
+        // someone else in our call: their volume, in percent, for the slider
+        let mut volume = match &target {
+            Target::User { id } if *id != self.me_id && self.joining.as_ref().and_then(|(_, c)| self.in_voice.get(c)).is_some_and(|p| p.contains(id)) =>
+                Some(100.0 * self.settings.volumes.get(id).copied().unwrap_or(1.0)),
+            _ => None,
+        };
+        let before = volume;
         let mut pick = None;
         let card = menu_card(&ctx, "ctx-menu", menu.pos, |ui| {
             let mut item = |ui: &mut egui::Ui, label: &str, key: &'static str, danger: bool| if menu_item(ui, label, danger) { pick = Some(key); };
@@ -1178,11 +1222,23 @@ impl App {
                     item(ui, "Profile", "profile", false);
                     item(ui, "Message", "message", false);
                     item(ui, "Mention", "mention", false);
+                    if let Some(v) = volume.as_mut() {
+                        menu_sep(ui);
+                        ui.label(RichText::new("User Volume").size(13.0).color(MUTED));
+                        ui.spacing_mut().slider_width = 150.0;
+                        ui.add(egui::Slider::new(v, 50.0..=400.0).step_by(1.0).suffix("%"));
+                    }
                     menu_sep(ui);
                     item(ui, "Copy User ID", "copy_user", false);
                 }
             }
         });
+        if let (Target::User { id }, Some(v)) = (&target, volume.filter(|_| volume != before)) {
+            let gain = v / 100.0;
+            if gain == 1.0 { self.settings.volumes.remove(id); } else { self.settings.volumes.insert(id.clone(), gain); }
+            if let (Some(c), Ok(u)) = (&self.call, id.parse::<u64>()) { c.volumes.lock().unwrap().insert(u, gain); }
+            self.settings.save(settings_path());
+        }
         let Some(key) = pick else {
             if ctx.input(|i| i.pointer.any_pressed() || i.key_pressed(Key::Escape)) && !card.response.contains_pointer() { self.ctx_menu = None; }
             return;
@@ -1838,6 +1894,7 @@ struct CallClicks {
     share: bool,
     leave: bool,
     watch: Option<String>, // user whose stream to watch
+    menu: Option<(String, egui::Pos2)>, // right-clicked person: their menu (with User Volume)
 }
 
 /// Red "LIVE" pill, centred on `at`, like Discord's streaming badge.
@@ -1997,25 +2054,34 @@ fn media_ui(ui: &mut egui::Ui, media: &Media, playing: Option<&voice::Playing>, 
                 });
             }));
         }
-        Media::Embed { site, title, url, desc, color, thumb } => { // link preview card with a coloured edge
+        Media::Embed { site, author, title, url, desc, color, thumb, big } => { // link preview card with a coloured edge, laid out like Discord's
             let edge = color.map_or(Color32::from_rgb(0x4c, 0x4c, 0x54), |c| Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8));
-            let card = Frame::new().fill(INPUT).stroke(Stroke::new(1.0, CARD_EDGE)).corner_radius(6).inner_margin(Margin { left: 14, right: 12, top: 10, bottom: 10 }).show(ui, |ui| {
-                ui.set_max_width(430.0);
+            let mut act = None;
+            let card = Frame::new().fill(INPUT).corner_radius(4).inner_margin(Margin { left: 16, right: 16, top: 10, bottom: 14 }).show(ui, |ui| {
+                ui.set_max_width(400.0);
                 ui.horizontal_top(|ui| {
                     ui.vertical(|ui| {
-                        ui.set_max_width(if thumb.is_empty() { 400.0 } else { 320.0 });
-                        if !site.is_empty() { ui.label(RichText::new(site).small().color(MUTED)); }
-                        if !title.is_empty() { ui.hyperlink_to(RichText::new(title).strong().color(LINK), url); }
+                        ui.spacing_mut().item_spacing.y = 6.0;
+                        ui.set_max_width(if thumb.is_empty() { 400.0 } else { 304.0 });
+                        if !site.is_empty() { ui.label(RichText::new(site).size(12.0).color(MUTED)); }
+                        if !author.is_empty() { rich_text(ui, author, 14.0, true, |t| RichText::new(t).strong().size(14.0).color(TEXT)); }
+                        if !title.is_empty() {
+                            let t = RichText::new(title).strong().size(16.0).color(LINK);
+                            if url.is_empty() { ui.label(t); } else { ui.hyperlink_to(t, url).on_hover_text(url); }
+                        }
                         if !desc.is_empty() {
-                            let short: String = desc.chars().take(300).collect();
-                            rich_text(ui, &short, 14.0, true, |t| RichText::new(t).color(TEXT));
+                            let mut short: String = desc.chars().take(300).collect();
+                            if short.len() < desc.len() { short.push('…'); }
+                            rich_text(ui, &short, 14.0, true, |t| RichText::new(t).size(14.0).color(CHANNEL));
                         }
                     });
-                    if !thumb.is_empty() { ui.add(egui::Image::new(thumb.as_str()).fit_to_exact_size(Vec2::splat(72.0)).corner_radius(4)); }
+                    if !thumb.is_empty() { ui.add_space(16.0); ui.add(egui::Image::new(thumb.as_str()).fit_to_exact_size(Vec2::splat(80.0)).corner_radius(4)); }
                 });
+                if let Some(b) = big { ui.add_space(10.0); act = media_ui(ui, b, playing, video); }
             });
             let r = card.response.rect;
-            ui.painter().rect_filled(Rect::from_min_size(r.min, vec2(4.0, r.height())), CornerRadius { nw: 6, sw: 6, ne: 0, se: 0 }, edge);
+            ui.painter().rect_filled(Rect::from_min_size(r.min, vec2(4.0, r.height())), CornerRadius { nw: 4, sw: 4, ne: 0, se: 0 }, edge);
+            if act.is_some() { return act; }
         }
     }
     None

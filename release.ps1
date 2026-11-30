@@ -8,6 +8,9 @@ Set-Location $PSScriptRoot
 function Invoke-Checked([scriptblock]$Cmd) { & $Cmd; if ($LASTEXITCODE -ne 0) { throw "failed: $Cmd" } }
 
 if (-not (Get-Command gh -ErrorAction SilentlyContinue)) { throw "GitHub CLI missing: winget install GitHub.cli, then gh auth login" }
+$iscc = (Get-Command ISCC -ErrorAction SilentlyContinue).Source
+if (-not $iscc) { $iscc = @("$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe", "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1 }
+if (-not $iscc) { throw "Inno Setup missing: winget install JRSoftware.InnoSetup" }
 if (git status --porcelain) { throw "Uncommitted changes: commit them first, so the release matches a commit." }
 
 # Cargo.toml's version is the source of truth: bump it, the tag follows.
@@ -25,13 +28,13 @@ $toml = $toml.Remove($m.Index, $m.Length).Insert($m.Index, "version = `"$version
 try {
     Invoke-Checked { cargo test --release }
     Invoke-Checked { cargo build --release }
+    Invoke-Checked { & $iscc /Q "/DVersion=$version" "/Fdancord-$tag-setup" installer.iss } # the installer people download
 } catch {
     git checkout -- Cargo.toml Cargo.lock # build failed: leave the repo as it was
     throw
 }
 
-$asset = "target\release\dancord-$tag-windows-x64.exe"
-Copy-Item target\release\dancord.exe $asset -Force
+$asset = "target\release\dancord-$tag-setup.exe"
 
 Invoke-Checked { git commit -am "Release $tag" }
 Invoke-Checked { git tag $tag }

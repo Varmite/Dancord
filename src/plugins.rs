@@ -1,6 +1,7 @@
 //! App settings and the Vencord-style extras (plugins, all off by default). Saved as settings.json next to the token.
 
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 #[derive(Clone, PartialEq)]
@@ -24,13 +25,14 @@ pub struct Settings {
     pub mic: String,      // device name; empty: the system default
     pub speakers: String,
     pub mic_gate: f32,    // mic level (RMS) that counts as talking
+    pub volumes: HashMap<String, f32>, // user id -> how loud we play them in calls (0.5–4.0); missing: 1.0
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Settings { message_logger: false, view_icons: false, show_me_your_name: false, fake_nitro: false, clear_urls: false,
             platform_indicators: false, silent_typing: false, zoom: 1.0, compact: false, time_24h: true, flash: true,
-            muted: Vec::new(), mic: String::new(), speakers: String::new(), mic_gate: 0.012 }
+            muted: Vec::new(), mic: String::new(), speakers: String::new(), mic_gate: 0.012, volumes: HashMap::new() }
     }
 }
 
@@ -64,13 +66,14 @@ impl Settings {
         s.mic = v["mic"].as_str().unwrap_or_default().to_owned();
         s.speakers = v["speakers"].as_str().unwrap_or_default().to_owned();
         s.muted = v["muted"].as_array().into_iter().flatten().filter_map(|m| m.as_str().map(str::to_owned)).collect();
+        s.volumes = v["volumes"].as_object().into_iter().flatten().filter_map(|(k, g)| Some((k.clone(), (g.as_f64()? as f32).clamp(0.5, 4.0)))).collect();
         s
     }
 
     pub fn save(&self, path: Option<PathBuf>) {
         let Some(p) = path else { return };
         let mut copy = self.clone();
-        let mut v = json!({"zoom": self.zoom, "mic_gate": self.mic_gate, "mic": self.mic, "speakers": self.speakers, "muted": self.muted});
+        let mut v = json!({"zoom": self.zoom, "mic_gate": self.mic_gate, "mic": self.mic, "speakers": self.speakers, "muted": self.muted, "volumes": self.volumes});
         for (key, field) in flags() { v[key] = json!(*field(&mut copy)); }
         let _ = std::fs::create_dir_all(p.parent().unwrap()).and_then(|_| std::fs::write(&p, v.to_string()));
     }
@@ -114,7 +117,8 @@ mod tests {
     #[test]
     fn settings_round_trip() {
         let p = std::env::temp_dir().join(format!("dancord-settings-test-{}.json", std::process::id()));
-        let s = Settings { fake_nitro: true, clear_urls: true, zoom: 1.25, time_24h: false, mic: "USB Mic".into(), ..Default::default() };
+        let s = Settings { fake_nitro: true, clear_urls: true, zoom: 1.25, time_24h: false, mic: "USB Mic".into(),
+            volumes: HashMap::from([("42".into(), 2.5)]), ..Default::default() };
         s.save(Some(p.clone()));
         assert!(Settings::load(Some(p.clone())) == s);
         let _ = std::fs::remove_file(p);

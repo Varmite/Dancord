@@ -83,12 +83,13 @@ impl Dave {
                 .build(&self.provider, &self.signer, self.credential())?;
             self.group = Some(group);
         }
-        // only DAVE's suite, no extras; the spec's op 26 is an MLSMessage wrapping the KeyPackage
+        // only DAVE's suite, no extras
         let kp = KeyPackage::builder().key_package_lifetime(Lifetime::init(0, u64::MAX)) // the gateway requires this lifetime
             .key_package_extensions(Extensions::empty()).leaf_node_capabilities(capabilities())
             .build(SUITE, &self.provider, &self.signer, self.credential())?;
         let mut msg = vec![26];
-        msg.extend(MlsMessageOut::from(kp.key_package().clone()).tls_serialize_detached()?); // a bare KeyPackage gets silently ignored
+        // the bare KeyPackage, as libdave and davey send it; the spec's "MLSMessage" wrapper never gets us proposed
+        msg.extend(kp.key_package().tls_serialize_detached()?);
         Ok(Out::Binary(msg))
     }
 
@@ -127,11 +128,18 @@ impl Dave {
         let (kind, body) = (p[0], &p[1..]);
         let items = VLBytes::tls_deserialize_exact(body)?; // MLSMessage proposal_messages<V> / ProposalRef refs<V>
         let mut rest = items.as_slice();
+        let mut seen = Vec::new(); // for the call log: who each proposal adds or removes
         if kind == 0 {
             while !rest.is_empty() {
                 let msg = MlsMessageIn::tls_deserialize(&mut rest)?;
                 let processed = group.process_message(&self.provider, msg.try_into_protocol_message()?)?;
                 if let ProcessedMessageContent::ProposalMessage(prop) = processed.into_content() {
+                    seen.push(match prop.proposal() {
+                        Proposal::Add(a) => BasicCredential::try_from(a.key_package().leaf_node().credential().clone()).ok()
+                            .and_then(|c| <[u8; 8]>::try_from(c.identity()).ok()).map_or("add ?".into(), |id| format!("add {}", u64::from_be_bytes(id))),
+                        Proposal::Remove(r) => format!("remove leaf {}", r.removed().u32()),
+                        _ => "other".into(),
+                    });
                     group.store_pending_proposal(self.provider.storage(), *prop)?;
                 }
             }
@@ -141,13 +149,14 @@ impl Dave {
                 let _ = group.remove_pending_proposal(self.provider.storage(), &r);
             }
         }
-        if !group.has_pending_proposals() { return Ok(vec![]); }
+        if !group.has_pending_proposals() { self.note = Some(format!("proposals {seen:?}: nothing left to commit")); return Ok(vec![]); }
         let _ = group.clear_pending_commit(self.provider.storage());
         let (commit, welcome, _) = group.commit_to_pending_proposals(&self.provider, &self.signer)?;
         let commit = commit.tls_serialize_detached()?;
         let mut msg = vec![28];
         msg.extend(&commit);
         if let Some(w) = welcome { msg.extend(&w.tls_serialize_detached()?[4..]); } // the bare Welcome, without the MLSMessage header
+        self.note = Some(format!("proposals {seen:?}: sent commit ({} bytes)", msg.len()));
         self.our_commit = Some(commit);
         Ok(vec![Out::Binary(msg)])
     }
@@ -502,9 +511,7 @@ mod tests {
         a.handle_binary(&op25).unwrap();
         let Out::Binary(kp_b) = b.handle_binary(&op25).unwrap().remove(0) else { panic!() };
         // gateway proposes adding b's key package to a's group
-        let kp_msg = MlsMessageIn::tls_deserialize_exact(&kp_b[1..]).unwrap(); // an MLSMessage, as the spec says
-        assert_eq!(kp_msg.wire_format(), WireFormat::KeyPackage);
-        let MlsMessageBodyIn::KeyPackage(kp) = kp_msg.extract() else { panic!() };
+        let kp = KeyPackageIn::tls_deserialize_exact(&kp_b[1..]).unwrap(); // a bare KeyPackage, as libdave sends it
         let kp = kp.validate(a.provider.crypto(), ProtocolVersion::Mls10).unwrap();
         let proposal = ExternalProposal::new_add::<OpenMlsRustCrypto>(kp, a.group.as_ref().unwrap().group_id().clone(),
             a.group.as_ref().unwrap().epoch(), &gw, SenderExtensionIndex::new(0)).unwrap();

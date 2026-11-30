@@ -27,7 +27,7 @@ pub struct Channel {
     pub icon: String,    // DMs: the person's avatar or the group's icon; empty for server channels
     pub user_id: String, // 1:1 DMs: who it's with, for their online status
     pub voice: bool,     // a server voice channel: clicking joins it
-    pub members: usize,  // group DMs: how many people (us included); 0 otherwise
+    pub members: Vec<String>, // group DMs: the other people's user ids (not us); empty otherwise
 }
 
 pub struct Emoji {
@@ -99,7 +99,8 @@ pub enum Media {
     Video { thumb: String, src: String, w: f32, h: f32, link: String }, // src: the MP4 to play in place; empty: open link (YouTube & co.)
     Voice { url: String, secs: f32, wave: Vec<u8> },
     File { name: String, url: String, size: u64 },
-    Embed { site: String, title: String, url: String, desc: String, color: Option<u32>, thumb: String }, // link previews
+    // link previews: `thumb` is the small picture top-right, `big` the large image or video under the text
+    Embed { site: String, author: String, title: String, url: String, desc: String, color: Option<u32>, thumb: String, big: Option<Box<Media>> },
 }
 
 pub struct Gif {
@@ -270,11 +271,19 @@ fn parse_embed(e: &Value) -> Option<Media> {
             Some(url) => Media::Image { full: url.clone(), url, w, h, link },
             None => Media::Video { thumb: s(&thumb["proxy_url"]), src: s(&e["video"]["url"]), w, h, link },
         }),
-        "video" if thumb.is_object() => Some(Media::Video { thumb: s(&thumb["proxy_url"]), src: String::new(), w, h, link }), // YouTube & co.
-        "rich" | "link" | "article" if e["title"].is_string() || e["description"].is_string() => Some(Media::Embed {
-            site: s(&e["provider"]["name"]), title: s(&e["title"]), url: link, desc: s(&e["description"]),
-            color: e["color"].as_u64().map(|c| c as u32), thumb: s(&thumb["proxy_url"]),
-        }),
+        // YouTube & co.: a card with the channel and title over the playable still, as Discord shows it
+        "video" if thumb.is_object() => Some(Media::Embed { site: s(&e["provider"]["name"]), author: s(&e["author"]["name"]), title: s(&e["title"]),
+            url: link.clone(), desc: String::new(), color: e["color"].as_u64().map(|c| c as u32), thumb: String::new(),
+            big: Some(Box::new(Media::Video { thumb: s(&thumb["proxy_url"]), src: String::new(), w, h, link })) }),
+        "rich" | "link" | "article" if e["title"].is_string() || e["description"].is_string() || e["image"].is_object() => {
+            let img = &e["image"];
+            let big = img.is_object().then(|| {
+                let ((iw, ih), proxy) = (dims(img), s(&img["proxy_url"]));
+                Box::new(Media::Image { url: sized(&proxy, iw, ih), full: proxy, w: iw, h: ih, link: s(&img["url"]) })
+            });
+            Some(Media::Embed { site: s(&e["provider"]["name"]), author: s(&e["author"]["name"]), title: s(&e["title"]), url: link,
+                desc: s(&e["description"]), color: e["color"].as_u64().map(|c| c as u32), thumb: s(&thumb["proxy_url"]), big })
+        }
         _ => None,
     }
 }
@@ -350,7 +359,7 @@ fn parse_guild(v: &Value) -> Option<Guild> {
     chans.sort_by_key(|c| c["position"].as_i64());
     let channels = chans.iter().map(|c| {
         let voice = c["type"].as_u64() == Some(2);
-        Channel { id: s(&c["id"]), name: format!("{} {}", if voice { "🔊" } else { "#" }, s(&c["name"])), icon: String::new(), user_id: String::new(), voice, members: 0 }
+        Channel { id: s(&c["id"]), name: format!("{} {}", if voice { "🔊" } else { "#" }, s(&c["name"])), icon: String::new(), user_id: String::new(), voice, members: Vec::new() }
     }).collect();
     let emojis = v["emojis"].as_array().into_iter().flatten().filter(|e| e["available"].as_bool() != Some(false)).map(|e| {
         let (name, id, animated) = (s(&e["name"]), s(&e["id"]), e["animated"].as_bool() == Some(true));
@@ -378,7 +387,7 @@ fn parse_dms(d: &Value) -> Guild {
             (None, [one]) => (avatar_url(one), s(&one["id"])), // 1:1 DM: their picture and status
             _ => (String::new(), String::new()), // group without an icon: initials
         };
-        let members = if c["type"].as_u64() == Some(3) { people.len() + 1 } else { 0 };
+        let members = if c["type"].as_u64() == Some(3) { people.iter().map(|u| s(&u["id"])).collect() } else { Vec::new() };
         Channel { id: s(&c["id"]), name, icon, user_id, voice: false, members }
     }).collect();
     Guild { id: "@me".into(), name: "Direct Messages".into(), icon: String::new(), channels, emojis: Vec::new() }
@@ -902,10 +911,13 @@ mod tests {
         assert_eq!(activity(&json!([])), "");
         let e = parse_embed(&json!({"type": "link", "url": "https://dafont.com", "title": "911 Porscha Font", "description": "d", "provider": {"name": "dafont"}}));
         assert!(matches!(e, Some(Media::Embed { title, site, .. }) if title == "911 Porscha Font" && site == "dafont"));
+        let yt = parse_embed(&json!({"type": "video", "url": "https://youtu.be/x", "title": "T", "provider": {"name": "YouTube"}, "author": {"name": "Chan"},
+            "thumbnail": {"proxy_url": "t", "width": 1280, "height": 720}}));
+        assert!(matches!(yt, Some(Media::Embed { title, author, big: Some(b), .. }) if title == "T" && author == "Chan" && matches!(*b, Media::Video { ref thumb, .. } if thumb == "t")));
         let m = parse_msg(&json!({"type": 3, "author": {"username": "v"}, "content": ""}));
         assert_eq!(m.kind, 3);
         let dms = parse_dms(&json!({"private_channels": [{"id": "g", "type": 3, "recipients": [{"id": "1"}, {"id": "2"}, {"id": "3"}]}]}));
-        assert_eq!(dms.channels[0].members, 4);
+        assert_eq!(dms.channels[0].members, ["1", "2", "3"]);
         assert_eq!(call_connect_cmd("5"), r#"{"d":{"channel_id":"5"},"op":13}"#);
     }
 
