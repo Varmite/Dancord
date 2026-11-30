@@ -129,6 +129,7 @@ pub enum Ev {
     Status(String),
     Log(String), // diagnostics: written to dancord.log only
     Update(crate::update::Release), // a newer Dancord is on GitHub
+    UpdateNote(String), // how a Check for Updates went, for the settings page
     AuthFailed,
     Token(String),              // a login method produced a token
     Mfa(String),                // email login needs a 2FA code; holds the ticket
@@ -402,6 +403,7 @@ pub struct VoiceFlags {
     pub muted: bool,
     pub deaf: bool,
     pub streaming: bool, // Go Live
+    pub video: bool,     // camera on
 }
 
 /// Who's in a server's voice channels (from READY / GUILD_CREATE), plus their names when the member is included.
@@ -434,7 +436,7 @@ pub fn stream_delete_cmd(key: &str) -> String { json!({"op": 19, "d": {"stream_k
 fn voice_state(d: &Value) -> Ev {
     let on = |k: &str| d[k].as_bool() == Some(true);
     Ev::VoiceState { user_id: s(&d["user_id"]), channel_id: d["channel_id"].as_str().map(str::to_owned), session_id: s(&d["session_id"]),
-        flags: VoiceFlags { muted: on("self_mute") || on("mute"), deaf: on("self_deaf") || on("deaf"), streaming: on("self_stream") } }
+        flags: VoiceFlags { muted: on("self_mute") || on("mute"), deaf: on("self_deaf") || on("deaf"), streaming: on("self_stream"), video: on("self_video") } }
 }
 
 /// Everyone READY tells us about by name: DM recipients and the `users` list.
@@ -874,8 +876,8 @@ pub fn ring(token: String, channel: String) {
 }
 
 /// Gateway op 4: join (`channel` Some) or leave (None) a voice channel or DM call.
-pub fn voice_state_cmd(guild: Option<&str>, channel: Option<&str>, mute: bool, deaf: bool) -> String {
-    json!({"op": 4, "d": {"guild_id": guild, "channel_id": channel, "self_mute": mute, "self_deaf": deaf}}).to_string()
+pub fn voice_state_cmd(guild: Option<&str>, channel: Option<&str>, mute: bool, deaf: bool, video: bool) -> String {
+    json!({"op": 4, "d": {"guild_id": guild, "channel_id": channel, "self_mute": mute, "self_deaf": deaf, "self_video": video}}).to_string()
 }
 
 /// Discord's own GIF search (the picker in the official app uses it too).

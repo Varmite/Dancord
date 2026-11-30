@@ -18,6 +18,7 @@ openmls = "0.9.2"
 openmls_basic_credential = "0.6.0"
 openmls_rust_crypto = "0.6.0"
 openmls_traits = "0.6.0"
+nokhwa = { version = "0.10.11", features = ["input-native"] } # webcams for video calls (Media Foundation on Windows)
 openh264 = "0.9.10" # H.264 for screen sharing (Cisco's C library, compiled in)
 opus-pure = "0.2.5"
 qrcode = { version = "0.15.0", default-features = false }

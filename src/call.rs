@@ -52,6 +52,9 @@ const VIDEO_W: usize = 1280;
 const VIDEO_H: usize = 720;
 const FPS: u64 = 30;
 
+/// user id -> (a new camera picture not yet shown, when the last one came): pictures stop coming when a camera goes off.
+pub type Tiles = Arc<Mutex<HashMap<u64, (Option<eframe::egui::ColorImage>, Instant)>>>;
+
 /// A running call; the UI flips the flags, the threads read them.
 pub struct Call {
     pub stop: Arc<AtomicBool>,
@@ -64,6 +67,8 @@ pub struct Call {
     pub input_gain: Arc<AtomicU32>,  // mic volume (f32 bits), changeable mid-call
     pub output_gain: Arc<AtomicU32>, // everyone's volume (f32 bits), on top of their own
     pub echo: Arc<AtomicBool>, // echo cancellation on, changeable mid-call
+    pub camera: Arc<AtomicBool>, // our camera on (the call turns it back off if it can't open one)
+    pub tiles: Tiles,            // everyone's latest camera picture, ours too
 }
 
 #[derive(Clone)]
@@ -79,6 +84,9 @@ struct Shared {
     gains: (Arc<AtomicU32>, Arc<AtomicU32>), // (input, output)
     echo: Arc<AtomicBool>,
     reference: Arc<Mutex<VecDeque<f32>>>, // what the speakers play, mono 48 kHz, for the echo canceller
+    camera: Arc<AtomicBool>,
+    camera_key: Arc<AtomicBool>, // someone watching our camera asked for a keyframe
+    tiles: Tiles,
     devices: (String, String), // (mic, speakers)
     stats: Arc<Stats>,
     tx: Sender<Ev>,
@@ -115,16 +123,17 @@ pub fn start(t: Target, gate: f32, tx: Sender<Ev>, ctx: Context) -> Call {
     let call = Call { stop: Arc::default(), muted: Arc::default(), deafened: Arc::default(),
         speaking: Arc::default(), connected: Arc::default(), gate: Arc::new(AtomicU32::new(gate.to_bits())),
         volumes: Arc::new(Mutex::new(t.volumes.clone())), input_gain: Arc::new(AtomicU32::new(t.gains.0.to_bits())),
-        output_gain: Arc::new(AtomicU32::new(t.gains.1.to_bits())), echo: Arc::new(AtomicBool::new(t.echo)) };
+        output_gain: Arc::new(AtomicU32::new(t.gains.1.to_bits())), echo: Arc::new(AtomicBool::new(t.echo)),
+        camera: Arc::default(), tiles: Arc::default() };
     let (stop, muted, deafened, speaking, connected) =
         (call.stop.clone(), call.muted.clone(), call.deafened.clone(), call.speaking.clone(), call.connected.clone());
     let (gate, volumes, gains) = (call.gate.clone(), call.volumes.clone(), (call.input_gain.clone(), call.output_gain.clone()));
-    let echo = call.echo.clone();
+    let (echo, camera, tiles) = (call.echo.clone(), call.camera.clone(), call.tiles.clone());
     std::thread::spawn(move || {
         let r = (|| -> Result<(), Box<dyn Error>> {
             let dave = Dave::new(t.user_id.parse()?, t.channel_id.parse()?).map_err(|e| e.to_string())?;
             let sh = Shared { stop: stop.clone(), muted, deafened, speaking, dave: Arc::new(Mutex::new(dave)), users: Arc::default(),
-                gate, volumes, gains, echo, reference: Arc::default(), devices: (t.mic.clone(), t.speakers.clone()), tx: tx.clone(), stats: Arc::default() };
+                gate, volumes, gains, echo, reference: Arc::default(), camera, camera_key: Arc::default(), tiles, devices: (t.mic.clone(), t.speakers.clone()), tx: tx.clone(), stats: Arc::default() };
             run(&t, sh, &connected, &ctx)
         })();
         stop.store(true, Ordering::Relaxed); // also ends the audio threads
@@ -147,21 +156,45 @@ fn run(t: &Target, sh: Shared, connected: &AtomicBool, ctx: &Context) -> Result<
     set_read_timeout(&mut ws)?;
     let mut identify = json!({"server_id": t.server_id, "user_id": t.user_id, "session_id": t.session_id,
         "token": t.token, "max_dave_protocol_version": 1});
-    if t.video.is_some() {
-        identify["video"] = json!(true);
-        identify["streams"] = json!([{"type": "screen", "rid": "100", "quality": 100}]);
-    }
+    // video either way: a Go Live connection's screen, or a call's cameras (ours, and seeing everyone else's)
+    identify["video"] = json!(true);
+    identify["streams"] = json!([{"type": if t.video.is_some() { "screen" } else { "video" }, "rid": "100", "quality": 100}]);
     ws.send(Message::text(json!({"op": 0, "d": identify}).to_string()))?;
 
     let (mut seq_ack, mut next_beat) = (-1i64, Instant::now() + interval);
     let mut udp: Option<(UdpSocket, u32)> = None;
     let mut video_ssrc = (0u32, 0u32); // (video, rtx), ours, from READY
+    let mut media: Option<(UdpSocket, Arc<Transport>)> = None; // a call's socket and key, once media flows: for the camera
+    let mut camera: Option<Arc<AtomicBool>> = None; // our camera sender's stop switch while it runs
+    let me: u64 = t.user_id.parse().unwrap_or(0);
     let mut next_stats = Instant::now() + Duration::from_secs(10);
     diag(&sh, &format!("connecting to {host} (video: {})", t.video.is_some()));
     while !sh.stop.load(Ordering::Relaxed) {
         if Instant::now() >= next_beat {
             ws.send(Message::text(json!({"op": 3, "d": {"t": now_ms(), "seq_ack": seq_ack}}).to_string()))?;
             next_beat = Instant::now() + interval;
+        }
+        // our camera turned on or off: tell the voice server about the video stream, and start or stop sending it
+        if let (Some((sock, tr)), Some((_, audio))) = (&media, &udp) && sh.camera.load(Ordering::Relaxed) != camera.is_some() {
+            let (v, rtx) = video_ssrc;
+            if sh.camera.load(Ordering::Relaxed) {
+                ws.send(Message::text(json!({"op": 12, "d": {"audio_ssrc": audio, "video_ssrc": v, "rtx_ssrc": rtx,
+                    "streams": [{"type": "video", "rid": "100", "ssrc": v, "active": true, "quality": 100, "rtx_ssrc": rtx,
+                        "max_bitrate": 1_500_000, "max_framerate": FPS, "max_resolution": {"type": "fixed", "width": VIDEO_W, "height": VIDEO_H}}]}}).to_string()))?;
+                let stop = Arc::new(AtomicBool::new(false));
+                let (u, tr, s, c, st) = (sock.try_clone()?, tr.clone(), sh.clone(), ctx.clone(), stop.clone());
+                std::thread::spawn(move || {
+                    if let Err(e) = video_send_loop(u, &tr, v, &s, &c, &s.camera_key, Picture::Camera, &st, me) {
+                        s.camera.store(false, Ordering::Relaxed); // no camera after all: the button goes back off
+                        problem(&s, &c, "Camera", &*e);
+                    }
+                });
+                camera = Some(stop);
+            } else {
+                if let Some(stop) = camera.take() { stop.store(true, Ordering::Relaxed); }
+                ws.send(Message::text(json!({"op": 12, "d": {"audio_ssrc": audio, "video_ssrc": 0, "rtx_ssrc": 0, "streams": []}}).to_string()))?;
+                sh.tiles.lock().unwrap().remove(&me);
+            }
         }
         let mut out = Vec::new();
         match ws.read() {
@@ -200,8 +233,13 @@ fn run(t: &Target, sh: Shared, connected: &AtomicBool, ctx: &Context) -> Result<
                         match &t.video {
                             None => {
                                 ws.send(Message::text(json!({"op": 5, "d": {"speaking": 1, "delay": 0, "ssrc": ssrc}}).to_string()))?;
+                                ws.send(Message::text(json!({"op": 15, "d": {"any": 100}}).to_string()))?; // "send me everyone's camera"
+                                media = Some((sock.try_clone()?, t1.clone()));
+                                let (pkts, cam_rx) = std::sync::mpsc::channel(); // camera packets: recv_loop -> camera_recv_loop
+                                let (u3, t3, s3, c3) = (sock.try_clone()?, t1.clone(), sh.clone(), ctx.clone());
+                                std::thread::spawn(move || camera_recv_loop(cam_rx, u3, &t3, ssrc, &s3, &c3));
                                 std::thread::spawn(move || { if let Err(e) = send_loop(u1, &t1, ssrc, &s1, &me, &c1) { problem(&s1, &c1, "Microphone", &*e) } });
-                                std::thread::spawn(move || { if let Err(e) = recv_loop(u2, &t2, &s2, &c2) { problem(&s2, &c2, "Speakers", &*e) } });
+                                std::thread::spawn(move || { if let Err(e) = recv_loop(u2, &t2, &s2, &c2, &pkts) { problem(&s2, &c2, "Speakers", &*e) } });
                             }
                             Some(Video::Send) => {
                                 ws.send(Message::text(json!({"op": 5, "d": {"speaking": 2, "delay": 0, "ssrc": ssrc}}).to_string()))?; // 2: soundshare, as Go Live uses
@@ -212,7 +250,9 @@ fn run(t: &Target, sh: Shared, connected: &AtomicBool, ctx: &Context) -> Result<
                                 let wants_key = Arc::new(AtomicBool::new(false)); // a viewer asked for a keyframe
                                 let (w1, s2) = (wants_key.clone(), s1.clone());
                                 std::thread::spawn(move || keyframe_requests(u2, &t2, &s2, &w1));
-                                std::thread::spawn(move || { if let Err(e) = video_send_loop(u1, &t1, v, &s1, &c1, &wants_key) { problem(&s1, &c1, "Screen share", &*e) } });
+                                std::thread::spawn(move || {
+                                    if let Err(e) = video_send_loop(u1, &t1, v, &s1, &c1, &wants_key, Picture::Screen, &s1.stop, 0) { problem(&s1, &c1, "Screen share", &*e) }
+                                });
                             }
                             Some(Video::Watch(slot)) => {
                                 ws.send(Message::text(json!({"op": 15, "d": {"any": 100}}).to_string()))?; // "send me video"
@@ -289,30 +329,38 @@ fn discover(sock: &UdpSocket, ssrc: u32) -> Result<(String, u16), Box<dyn Error>
 
 /// Transport encryption, `aead_*_rtpsize` modes: the RTP header is authenticated data, the payload is
 /// encrypted, and a 32-bit counter is appended; the nonce is that counter (big endian) padded with zeros.
-enum Transport {
+/// One counter per connection, shared by everything that sends on it (voice, camera, keyframe requests): a nonce
+/// must never repeat under one key.
+struct Transport {
+    cipher: Cipher,
+    next: AtomicU32,
+}
+
+enum Cipher {
     Aes(Box<Aes256Gcm>),
     XChaCha(Box<XChaCha20Poly1305>),
 }
 
 impl Transport {
     fn new(mode: &str, key: &[u8]) -> Result<Self, Box<dyn Error>> {
-        Ok(match mode {
-            "aead_aes256_gcm_rtpsize" => Transport::Aes(Box::new(Aes256Gcm::new_from_slice(key).map_err(|_| "bad key")?)),
-            "aead_xchacha20_poly1305_rtpsize" => Transport::XChaCha(Box::new(XChaCha20Poly1305::new_from_slice(key).map_err(|_| "bad key")?)),
+        let cipher = match mode {
+            "aead_aes256_gcm_rtpsize" => Cipher::Aes(Box::new(Aes256Gcm::new_from_slice(key).map_err(|_| "bad key")?)),
+            "aead_xchacha20_poly1305_rtpsize" => Cipher::XChaCha(Box::new(XChaCha20Poly1305::new_from_slice(key).map_err(|_| "bad key")?)),
             m => return Err(format!("unsupported encryption mode {m}").into()),
-        })
+        };
+        Ok(Transport { cipher, next: AtomicU32::new(0) })
     }
 
     fn nonce(&self, counter: [u8; 4]) -> Vec<u8> {
-        let mut n = vec![0u8; if matches!(self, Transport::Aes(_)) { 12 } else { 24 }];
+        let mut n = vec![0u8; if matches!(self.cipher, Cipher::Aes(_)) { 12 } else { 24 }];
         n[..4].copy_from_slice(&counter);
         n
     }
 
-    fn seal(&self, header: &[u8], payload: &[u8], counter: u32) -> Option<Vec<u8>> {
-        let (c, n) = (counter.to_be_bytes(), self.nonce(counter.to_be_bytes()));
-        let p = Payload { msg: payload, aad: header };
-        let ct = match self { Transport::Aes(k) => k.encrypt(n.as_slice().into(), p), Transport::XChaCha(k) => k.encrypt(n.as_slice().into(), p) }.ok()?;
+    fn seal(&self, header: &[u8], payload: &[u8]) -> Option<Vec<u8>> {
+        let c = self.next.fetch_add(1, Ordering::Relaxed).to_be_bytes();
+        let (n, p) = (self.nonce(c), Payload { msg: payload, aad: header });
+        let ct = match &self.cipher { Cipher::Aes(k) => k.encrypt(n.as_slice().into(), p), Cipher::XChaCha(k) => k.encrypt(n.as_slice().into(), p) }.ok()?;
         Some([header, &ct, &c].concat())
     }
 
@@ -321,7 +369,7 @@ impl Transport {
         let (body, c) = packet.split_at(packet.len() - 4);
         let n = self.nonce(c.try_into().ok()?);
         let p = Payload { msg: &body[header_len..], aad: &packet[..header_len] };
-        match self { Transport::Aes(k) => k.decrypt(n.as_slice().into(), p), Transport::XChaCha(k) => k.decrypt(n.as_slice().into(), p) }.ok()
+        match &self.cipher { Cipher::Aes(k) => k.decrypt(n.as_slice().into(), p), Cipher::XChaCha(k) => k.decrypt(n.as_slice().into(), p) }.ok()
     }
 }
 
@@ -434,7 +482,7 @@ fn send_loop(sock: UdpSocket, tr: &Transport, ssrc: u32, sh: &Shared, me: &str, 
     let mut echo: Option<Echo> = None; // made when echo cancellation is on, dropped when it's turned off
     let mut enc = OpusEncoder::new(RATE as i32, 1, Application::Voip)?;
     let (mut frame, mut packet) = ([0f32; FRAME], vec![0u8; MAX_PACKET_BYTES]);
-    let (mut seq, mut ts, mut counter, mut hang, mut tail) = (0u16, 0u32, 0u32, 0u32, 0u32);
+    let (mut seq, mut ts, mut hang, mut tail) = (0u16, 0u32, 0u32, 0u32);
     while !sh.stop.load(Ordering::Relaxed) {
         for s in frame.iter_mut() { // blocks for ~20 ms of audio
             *s = loop {
@@ -482,8 +530,8 @@ fn send_loop(sock: UdpSocket, tr: &Transport, ssrc: u32, sh: &Shared, me: &str, 
         header.extend(seq.to_be_bytes());
         header.extend(ts.to_be_bytes());
         header.extend(ssrc.to_be_bytes());
-        if let Some(p) = tr.seal(&header, &payload, counter) { let _ = sock.send(&p); bump(&sh.stats.tx); }
-        (seq, counter) = (seq.wrapping_add(1), counter.wrapping_add(1));
+        if let Some(p) = tr.seal(&header, &payload) { let _ = sock.send(&p); bump(&sh.stats.tx); }
+        seq = seq.wrapping_add(1);
     }
     Ok(())
 }
@@ -500,8 +548,9 @@ fn lost_before(last: Option<u16>, seq: u16) -> Option<usize> {
     }
 }
 
-/// UDP -> transport decryption -> DAVE -> Opus -> per-person queue, mixed into the speakers.
-fn recv_loop(sock: UdpSocket, tr: &Transport, sh: &Shared, ctx: &Context) -> Result<(), Box<dyn Error>> {
+/// UDP -> transport decryption -> DAVE -> Opus -> per-person queue, mixed into the speakers. Camera video goes on to
+/// `cameras` (decoded on its own thread), and requests for a keyframe of ours to our camera sender.
+fn recv_loop(sock: UdpSocket, tr: &Transport, sh: &Shared, ctx: &Context, cameras: &std::sync::mpsc::Sender<Vec<u8>>) -> Result<(), Box<dyn Error>> {
     let queues: Arc<Mutex<HashMap<u32, VecDeque<f32>>>> = Arc::default();
     let chosen = rodio::speakers::available_outputs()?.into_iter().find(|d| !sh.devices.1.is_empty() && d.to_string() == sh.devices.1);
     let mut sink = match chosen {
@@ -517,7 +566,14 @@ fn recv_loop(sock: UdpSocket, tr: &Transport, sh: &Shared, ctx: &Context) -> Res
     while !sh.stop.load(Ordering::Relaxed) {
         let Ok(n) = sock.recv(&mut buf) else { continue };
         let pkt = &buf[..n];
-        if n < 12 || pkt[1] & 0x7f != 0x78 { continue; } // RTCP and anything that isn't Opus
+        if n >= 8 && (200..=206).contains(&pkt[1]) { // RTCP: someone watching our camera may want a keyframe
+            let mut rtcp = pkt[..8].to_vec();
+            if let Some(rest) = tr.open(pkt, 8) { rtcp.extend(rest); }
+            if rtcp_asks_for_keyframe(&rtcp) { sh.camera_key.store(true, Ordering::Relaxed); }
+            continue;
+        }
+        if n >= 12 && pkt[1] & 0x7f == H264 { let _ = cameras.send(pkt.to_vec()); continue; }
+        if n < 12 || pkt[1] & 0x7f != 0x78 { continue; } // anything else that isn't Opus
         bump(&sh.stats.rx);
         let ssrc = u32::from_be_bytes(pkt[8..12].try_into()?);
         let cc = (pkt[0] & 0x0f) as usize;
@@ -624,30 +680,92 @@ fn depacketize(payload: &[u8], frame: &mut Vec<u8>) {
     }
 }
 
-/// Screen -> 1280×720 -> H.264 -> DAVE -> RTP (with Discord's playout-delay extension) -> UDP, ~30 fps.
-fn video_send_loop(sock: UdpSocket, tr: &Transport, ssrc: u32, sh: &Shared, ctx: &Context, wants_key: &AtomicBool) -> Result<(), Box<dyn Error>> {
+/// One DAVE-encrypted frame as sealed RTP packets, numbered on from `seq`: Discord's playout-delay extension on each,
+/// the marker bit on the last.
+fn video_rtp(frame: &[u8], seq: &mut u16, ts: u32, ssrc: u32, tr: &Transport) -> Vec<Vec<u8>> {
+    let packets = packetize(frame);
+    let last = packets.len().saturating_sub(1);
+    packets.iter().enumerate().filter_map(|(i, p)| {
+        let mut header = vec![0x90, if i == last { 0x80 } else { 0 } | H264]; // version 2 + header extension
+        header.extend(seq.to_be_bytes());
+        header.extend(ts.to_be_bytes());
+        header.extend(ssrc.to_be_bytes());
+        header.extend([0xBE, 0xDE, 0, 1]); // one-byte extensions, one word long
+        let mut body = vec![0x52, 0, 0, 0]; // id 5 (playout-delay), 3 bytes: zero delay
+        body.extend(p);
+        *seq = seq.wrapping_add(1);
+        tr.seal(&header, &body)
+    }).collect()
+}
+
+/// What a video sender shows: the screen (Go Live) or the camera (video calls).
+#[derive(Clone, Copy, PartialEq)]
+enum Picture { Screen, Camera }
+
+/// The first camera: at 1280×720 if it offers that, else the biggest picture it does at 30 fps, else its fastest.
+fn open_camera() -> Result<nokhwa::Camera, Box<dyn Error>> {
+    use nokhwa::utils::{CameraIndex, RequestedFormat, RequestedFormatType as Want, Resolution};
+    if nokhwa::query(nokhwa::utils::ApiBackend::Auto).is_ok_and(|cams| cams.is_empty()) { return Err("no camera found".into()); }
+    let mut last = String::from("no camera found");
+    for want in [Want::HighestResolution(Resolution::new(VIDEO_W as u32, VIDEO_H as u32)), Want::HighestFrameRate(30), Want::AbsoluteHighestFrameRate] {
+        match nokhwa::Camera::new(CameraIndex::Index(0), RequestedFormat::new::<nokhwa::pixel_format::RgbFormat>(want)) {
+            Ok(mut cam) => { cam.open_stream()?; return Ok(cam); }
+            Err(e) => last = e.to_string(),
+        }
+    }
+    Err(last.into())
+}
+
+/// Screen or camera -> at most 1280×720 -> H.264 -> DAVE -> RTP (with Discord's playout-delay extension) -> UDP, ~30 fps,
+/// until `stop` or the call ends. The camera's picture also goes, small, to `sh.tiles` under `me`: your own preview.
+#[allow(clippy::too_many_arguments)]
+fn video_send_loop(sock: UdpSocket, tr: &Transport, ssrc: u32, sh: &Shared, ctx: &Context, wants_key: &AtomicBool, what: Picture,
+    stop: &AtomicBool, me: u64) -> Result<(), Box<dyn Error>> {
     use openh264::encoder::{BitRate, Encoder, EncoderConfig, FrameRate, UsageType};
     use openh264::formats::{RgbaSliceU8, YUVBuffer};
-    // shortcut: always the primary monitor; add a picker if people have several screens
-    let monitor = xcap::Monitor::all()?.into_iter().find(|m| m.is_primary().unwrap_or(false)).ok_or("no screen found")?;
-    let config = EncoderConfig::new().bitrate(BitRate::from_bps(2_500_000)).max_frame_rate(FrameRate::from_hz(FPS as f32))
-        .usage_type(UsageType::ScreenContentRealTime);
+    type Grab = Box<dyn FnMut() -> Result<(Vec<u8>, usize, usize), Box<dyn Error>>>; // one RGBA picture and its size
+    let (mut grab, usage, bitrate): (Grab, _, _) = match what {
+        Picture::Screen => {
+            // shortcut: always the primary monitor; add a picker if people have several screens
+            let monitor = xcap::Monitor::all()?.into_iter().find(|m| m.is_primary().unwrap_or(false)).ok_or("no screen found")?;
+            (Box::new(move || {
+                let shot = monitor.capture_image()?;
+                let (w, h) = (shot.width() as usize, shot.height() as usize);
+                Ok((shot.into_raw(), w, h))
+            }), UsageType::ScreenContentRealTime, 2_500_000)
+        }
+        Picture::Camera => {
+            let mut cam = open_camera()?; // made on this thread: cameras belong to the thread that opens them
+            (Box::new(move || {
+                let rgb = cam.frame()?.decode_image::<nokhwa::pixel_format::RgbFormat>()?; // waits for the camera's next frame
+                let (w, h) = (rgb.width() as usize, rgb.height() as usize);
+                Ok((rgb.into_raw().chunks_exact(3).flat_map(|p| [p[0], p[1], p[2], 255]).collect(), w, h))
+            }), UsageType::CameraVideoRealTime, 1_500_000)
+        }
+    };
+    let label = if what == Picture::Screen { "stream" } else { "camera" };
+    let config = EncoderConfig::new().bitrate(BitRate::from_bps(bitrate)).max_frame_rate(FrameRate::from_hz(FPS as f32)).usage_type(usage);
     let mut enc = Encoder::with_api_config(openh264::OpenH264API::from_source(), config)?;
-    let (start, mut seq, mut counter, mut n) = (Instant::now(), 0u16, 0u32, 0u64);
-    let mut scaled = Vec::new();
+    let (start, mut seq, mut n) = (Instant::now(), 0u16, 0u64);
+    let (mut scaled, mut small) = (Vec::new(), Vec::new());
     let (mut sent, mut frames, mut dropped, mut next_log) = (0u64, 0u64, 0u64, Instant::now() + Duration::from_secs(5)); // for the call log
     let mut last_key = Instant::now() - Duration::from_secs(1);
-    while !sh.stop.load(Ordering::Relaxed) {
+    while !sh.stop.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed) {
         if Instant::now() >= next_log {
             next_log = Instant::now() + Duration::from_secs(5);
-            diag(sh, &format!("stream tx: frames={frames} dropped={dropped} packets={sent} | {}", sh.dave.lock().unwrap().summary()));
+            diag(sh, &format!("{label} tx: frames={frames} dropped={dropped} packets={sent} | {}", sh.dave.lock().unwrap().summary()));
         }
         let due = start + Duration::from_millis(n * 1000 / FPS);
         if let Some(wait) = due.checked_duration_since(Instant::now()) { std::thread::sleep(wait); }
         n += 1;
-        let shot = monitor.capture_image()?;
-        let (w, h) = fit_even(shot.width() as usize, shot.height() as usize);
-        scale_nearest(shot.as_raw(), shot.width() as usize, shot.height() as usize, w, h, &mut scaled);
+        let (raw, sw, sh_) = grab()?;
+        let (w, h) = fit_even(sw, sh_);
+        scale_nearest(&raw, sw, sh_, w, h, &mut scaled);
+        if what == Picture::Camera && n % 2 == 0 { // your own preview: small, every other frame
+            let (pw, ph) = (320, (h * 320 / w.max(1)) & !1);
+            scale_nearest(&scaled, w, h, pw, ph, &mut small);
+            sh.tiles.lock().unwrap().insert(me, (Some(eframe::egui::ColorImage::from_rgba_unmultiplied([pw, ph], &small)), Instant::now()));
+        }
         // a keyframe every 2 s, so viewers can join, and when one asks (lost packets, or just joined): at most 2 a second
         if n % (FPS * 2) == 1 || (last_key.elapsed() > Duration::from_millis(500) && wants_key.swap(false, Ordering::Relaxed)) { // a request waits out the 500 ms
             enc.force_intra_frame();
@@ -661,19 +779,7 @@ fn video_send_loop(sock: UdpSocket, tr: &Transport, ssrc: u32, sh: &Shared, ctx:
         let Some(frame) = sh.dave.lock().unwrap().encrypt_h264(&annexb) else { dropped += 1; continue };
         frames += 1;
         let ts = (start.elapsed().as_micros() * 90 / 1000) as u32; // 90 kHz video clock
-        let packets = packetize(&frame);
-        for (i, p) in packets.iter().enumerate() {
-            let marker = if i == packets.len() - 1 { 0x80 } else { 0 }; // last packet of the frame
-            let mut header = vec![0x90, marker | H264]; // version 2 + header extension
-            header.extend(seq.to_be_bytes());
-            header.extend(ts.to_be_bytes());
-            header.extend(ssrc.to_be_bytes());
-            header.extend([0xBE, 0xDE, 0, 1]); // one-byte extensions, one word long
-            let mut body = vec![0x52, 0, 0, 0]; // id 5 (playout-delay), 3 bytes: zero delay
-            body.extend(p);
-            if let Some(pkt) = tr.seal(&header, &body, counter) { let _ = sock.send(&pkt); sent += 1; }
-            (seq, counter) = (seq.wrapping_add(1), counter.wrapping_add(1));
-        }
+        for pkt in video_rtp(&frame, &mut seq, ts, ssrc, tr) { let _ = sock.send(&pkt); sent += 1; }
         ctx.request_repaint();
     }
     Ok(())
@@ -726,77 +832,135 @@ fn scale_nearest(src: &[u8], sw: usize, sh: usize, w: usize, h: usize, out: &mut
     }
 }
 
-/// UDP -> transport decryption -> H.264 depacketizing -> DAVE -> decode -> the latest frame for the UI.
-/// Asks for a keyframe (RTCP PLI) until the picture starts and after any lost packet.
+/// One sender's video coming in: RTP packets -> whole H.264 frames -> DAVE -> decoder -> pictures. It needs a
+/// keyframe until the first picture, and after anything that leaves the frames that follow unusable (a lost packet,
+/// keys changing as people join or leave, a decoder error): it asks (RTCP PLI) rather than sit on a frozen image.
+struct VideoIn {
+    dec: openh264::decoder::Decoder,
+    frame: Vec<u8>,
+    rgba: Vec<u8>,
+    last_seq: Option<u16>,
+    broken: bool,
+    got_picture: bool,
+    last_pli: Instant,
+    heard: Instant, // the last packet: a sender gone quiet (camera off) is forgotten
+    c: [u64; 8],    // for the call log: video packets, whole frames, lost, bad DAVE, decoder errors, no picture yet, shown, PLIs
+}
+
+impl VideoIn {
+    fn new() -> Result<Self, Box<dyn Error>> {
+        Ok(VideoIn { dec: openh264::decoder::Decoder::new()?, frame: Vec::new(), rgba: Vec::new(), last_seq: None, broken: false,
+            got_picture: false, last_pli: Instant::now() - Duration::from_secs(9), heard: Instant::now(), c: [0; 8] })
+    }
+
+    fn counts(&self) -> String {
+        let c = self.c;
+        format!("video={} frames={} lost={} bad_dave={} bad_decode={} no_picture={} shown={} pli={}", c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7])
+    }
+
+    /// Asks `ssrc` for a keyframe, from `mine`, if we need one and haven't asked in the last second.
+    fn ask_for_keyframe(&mut self, sock: &UdpSocket, tr: &Transport, mine: u32, ssrc: u32) {
+        if !(!self.got_picture || self.broken) || self.last_pli.elapsed() < Duration::from_secs(1) { return; }
+        // RTCP PLI (payload-specific feedback, FMT 1): the 8-byte header is authenticated, the media ssrc encrypted
+        let mut header = vec![0x81, 206, 0, 2];
+        header.extend(mine.to_be_bytes());
+        if let Some(p) = tr.seal(&header, &ssrc.to_be_bytes()) { let _ = sock.send(&p); self.c[7] += 1; }
+        self.last_pli = Instant::now();
+    }
+
+    /// One H.264 RTP packet (header checked by the caller); a picture when it completes a frame that decodes.
+    fn packet(&mut self, pkt: &[u8], tr: &Transport, sh: &Shared) -> Option<eframe::egui::ColorImage> {
+        self.c[0] += 1;
+        self.heard = Instant::now();
+        let ssrc = u32::from_be_bytes(pkt[8..12].try_into().ok()?);
+        let seq = u16::from_be_bytes([pkt[2], pkt[3]]);
+        if self.last_seq.is_some_and(|l| seq != l.wrapping_add(1)) { self.broken = true; } // lost something: this frame is unusable
+        self.last_seq = Some(seq);
+        let cc = (pkt[0] & 0x0f) as usize;
+        let ext = pkt[0] & 0x10 != 0;
+        let header_len = 12 + 4 * cc + if ext { 4 } else { 0 };
+        let plain = tr.open(pkt, header_len)?;
+        let skip = if ext { 4 * u16::from_be_bytes([pkt[header_len - 2], pkt[header_len - 1]]) as usize } else { 0 };
+        depacketize(plain.get(skip..)?, &mut self.frame);
+        if pkt[1] & 0x80 == 0 { return None; } // more of this frame to come
+        let whole = std::mem::take(&mut self.frame);
+        self.c[1] += 1;
+        if self.broken { self.broken = false; self.got_picture = false; self.c[2] += 1; return None; } // wait for the next keyframe
+        let user = sh.users.lock().unwrap().get(&ssrc).copied().unwrap_or(0);
+        let Some(annexb) = sh.dave.lock().unwrap().decrypt(user, &whole) else { self.c[3] += 1; self.got_picture = false; return None };
+        let yuv = match self.dec.decode(&annexb) {
+            Ok(Some(yuv)) => yuv,
+            Ok(None) => { self.c[5] += 1; return None } // needs more (or a keyframe) first
+            Err(e) => {
+                if self.c[4] == 0 { diag(sh, &format!("video decode error: {e}")); }
+                self.c[4] += 1;
+                self.got_picture = false;
+                return None;
+            }
+        };
+        let (w, h) = openh264::formats::YUVSource::dimensions(&yuv);
+        self.rgba.resize(w * h * 4, 0);
+        yuv.write_rgba8(&mut self.rgba);
+        self.got_picture = true;
+        self.c[6] += 1;
+        Some(eframe::egui::ColorImage::from_rgba_unmultiplied([w, h], &self.rgba))
+    }
+}
+
+/// Watching a Go Live stream: UDP -> VideoIn -> the latest frame for the UI.
 fn video_recv_loop(sock: UdpSocket, tr: &Transport, mine: u32, sh: &Shared, slot: &Mutex<Option<eframe::egui::ColorImage>>, ctx: &Context)
     -> Result<(), Box<dyn Error>> {
-    let mut dec = openh264::decoder::Decoder::new()?;
+    let mut video = VideoIn::new()?;
     sock.set_read_timeout(Some(Duration::from_millis(300)))?;
-    let (mut buf, mut frame, mut rgba) = ([0u8; 2048], Vec::new(), Vec::new());
-    let (mut last_seq, mut broken, mut got_picture, mut last_pli, mut counter) = (None::<u16>, false, false, Instant::now() - Duration::from_secs(9), 0u32);
-    let mut streamer = 0u32;
-    // for the call log: (udp packets, video packets, whole frames, dropped for loss, bad DAVE, decoder errors, no picture yet, shown, PLIs)
-    let mut c = [0u64; 9];
+    let mut buf = [0u8; 2048];
+    let (mut streamer, mut udp) = (0u32, 0u64);
     let mut next_log = Instant::now() + Duration::from_secs(5);
     let mut other_types = std::collections::BTreeSet::new(); // payload types we skip, to spot a codec we don't speak
     while !sh.stop.load(Ordering::Relaxed) {
         if Instant::now() >= next_log {
             next_log = Instant::now() + Duration::from_secs(5);
-            diag(sh, &format!("stream rx: udp={} video={} frames={} lost={} bad_dave={} bad_decode={} no_picture={} shown={} pli={} other_pt={other_types:?} | {}",
-                c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], sh.dave.lock().unwrap().summary()));
+            diag(sh, &format!("stream rx: udp={udp} {} other_pt={other_types:?} | {}", video.counts(), sh.dave.lock().unwrap().summary()));
         }
-        if streamer != 0 && (!got_picture || broken) && last_pli.elapsed() > Duration::from_secs(1) {
-            // RTCP PLI (payload-specific feedback, FMT 1): the 8-byte header is authenticated, the media ssrc encrypted
-            let mut header = vec![0x81, 206, 0, 2];
-            header.extend(mine.to_be_bytes());
-            if let Some(p) = tr.seal(&header, &streamer.to_be_bytes(), counter) { let _ = sock.send(&p); c[8] += 1; }
-            (counter, last_pli) = (counter.wrapping_add(1), Instant::now());
-        }
+        if streamer != 0 { video.ask_for_keyframe(&sock, tr, mine, streamer); }
         let Ok(n) = sock.recv(&mut buf) else { continue };
         let pkt = &buf[..n];
-        c[0] += 1;
+        udp += 1;
         if n >= 12 && pkt[1] & 0x7f != H264 && !(200..=206).contains(&pkt[1]) { other_types.insert(pkt[1] & 0x7f); }
         if n < 12 || pkt[1] & 0x7f != H264 { continue; } // audio, retransmissions, RTCP
-        c[1] += 1;
-        let ssrc = u32::from_be_bytes(pkt[8..12].try_into()?);
-        streamer = ssrc;
-        let seq = u16::from_be_bytes([pkt[2], pkt[3]]);
-        if last_seq.is_some_and(|l| seq != l.wrapping_add(1)) { broken = true; } // lost something: this frame is unusable
-        last_seq = Some(seq);
-        let cc = (pkt[0] & 0x0f) as usize;
-        let ext = pkt[0] & 0x10 != 0;
-        let header_len = 12 + 4 * cc + if ext { 4 } else { 0 };
-        let Some(plain) = tr.open(pkt, header_len) else { continue };
-        let skip = if ext { 4 * u16::from_be_bytes([pkt[header_len - 2], pkt[header_len - 1]]) as usize } else { 0 };
-        let Some(payload) = plain.get(skip..) else { continue };
-        depacketize(payload, &mut frame);
-        if pkt[1] & 0x80 == 0 { continue; } // more of this frame to come
-        let whole = std::mem::take(&mut frame);
-        c[2] += 1;
-        if broken { broken = false; got_picture = false; c[3] += 1; continue; } // wait for the next keyframe
-        let user = sh.users.lock().unwrap().get(&ssrc).copied().unwrap_or(0);
-        // A frame we can't use (keys changing as people join or leave, or a decoder error) breaks every frame after it
-        // until the next keyframe: ask for one (PLIs go out while there's no picture), don't sit on a frozen image.
-        let Some(annexb) = sh.dave.lock().unwrap().decrypt(user, &whole) else { c[4] += 1; got_picture = false; continue };
-        let yuv = match dec.decode(&annexb) {
-            Ok(Some(yuv)) => yuv,
-            Ok(None) => { c[6] += 1; continue } // needs more (or a keyframe) first
-            Err(e) => {
-                if c[5] == 0 { diag(sh, &format!("stream decode error: {e}")); }
-                c[5] += 1;
-                got_picture = false;
-                continue;
-            }
-        };
-        let (w, h) = openh264::formats::YUVSource::dimensions(&yuv);
-        rgba.resize(w * h * 4, 0);
-        yuv.write_rgba8(&mut rgba);
-        *slot.lock().unwrap() = Some(eframe::egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba));
-        got_picture = true;
-        c[7] += 1;
-        ctx.request_repaint();
+        streamer = u32::from_be_bytes(pkt[8..12].try_into()?);
+        if let Some(img) = video.packet(pkt, tr, sh) { *slot.lock().unwrap() = Some(img); ctx.request_repaint(); }
     }
     Ok(())
+}
+
+/// Cameras in a call: the video packets the voice connection gets (handed over by recv_loop, so decoding never holds
+/// up the audio), one VideoIn per sender; pictures land in `sh.tiles` under the sender's user id.
+fn camera_recv_loop(packets: std::sync::mpsc::Receiver<Vec<u8>>, sock: UdpSocket, tr: &Transport, mine: u32, sh: &Shared, ctx: &Context) {
+    let mut senders: HashMap<u32, VideoIn> = HashMap::new();
+    let mut next_log = Instant::now() + Duration::from_secs(10);
+    while !sh.stop.load(Ordering::Relaxed) {
+        senders.retain(|_, v| v.heard.elapsed() < Duration::from_secs(5)); // their camera went off
+        for (&ssrc, v) in &mut senders { v.ask_for_keyframe(&sock, tr, mine, ssrc); }
+        if Instant::now() >= next_log && !senders.is_empty() {
+            next_log = Instant::now() + Duration::from_secs(10);
+            for (ssrc, v) in &senders { diag(sh, &format!("camera rx {ssrc}: {}", v.counts())); }
+        }
+        let pkt = match packets.recv_timeout(Duration::from_millis(300)) {
+            Ok(p) => p,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(_) => return, // the call's receiver stopped
+        };
+        let ssrc = u32::from_be_bytes([pkt[8], pkt[9], pkt[10], pkt[11]]);
+        let video = match senders.entry(ssrc) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => match VideoIn::new() { Ok(v) => e.insert(v), Err(_) => continue },
+        };
+        let Some(img) = video.packet(&pkt, tr, sh) else { continue };
+        if let Some(user) = sh.users.lock().unwrap().get(&ssrc).copied() {
+            sh.tiles.lock().unwrap().insert(user, (Some(img), Instant::now()));
+            ctx.request_repaint();
+        }
+    }
 }
 
 /// Sums everyone's queued audio, one stereo sample at a time; plays silence when nobody talks. What it plays also
@@ -962,6 +1126,19 @@ mod tests {
         assert_eq!(lost_before(Some(30_000), 7), Some(0)); // a new stream: carry on, don't wait for it to catch up
     }
 
+    /// Needs a camera: cargo test --release camera_ -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn camera_gives_pictures() {
+        let mut cam = open_camera().unwrap();
+        let start = Instant::now();
+        for _ in 0..10 {
+            let rgb = cam.frame().unwrap().decode_image::<nokhwa::pixel_format::RgbFormat>().unwrap();
+            assert!(rgb.width() > 0 && rgb.height() > 0);
+        }
+        println!("camera: {} at {:.0} fps", cam.camera_format(), 10.0 / start.elapsed().as_secs_f64());
+    }
+
     /// Needs a real microphone: cargo test --release mic_ -- --ignored
     #[test]
     #[ignore]
@@ -988,6 +1165,46 @@ mod tests {
         let mut out = Vec::new();
         scale_nearest(&[1, 2, 3, 4, 5, 6, 7, 8], 2, 1, 1, 1, &mut out);
         assert_eq!(out, [1, 2, 3, 4]);
+    }
+
+    /// A call's state for tests: user 1, with test keys for themselves, sending from ssrc 77.
+    fn test_shared() -> Shared {
+        let mut dave = crate::dave::Dave::new(1, 2).unwrap();
+        dave.test_keys(1);
+        Shared { stop: Arc::default(), muted: Arc::default(), deafened: Arc::default(), speaking: Arc::default(), dave: Arc::new(Mutex::new(dave)),
+            users: Arc::new(Mutex::new(HashMap::from([(77, 1)]))), gate: Arc::default(), volumes: Arc::default(),
+            gains: Default::default(), echo: Arc::default(), reference: Arc::default(), camera: Arc::default(), camera_key: Arc::default(),
+            tiles: Arc::default(), devices: Default::default(), stats: Arc::default(), tx: std::sync::mpsc::channel().0 }
+    }
+
+    /// A camera (or screen) frame the way video_send_loop sends it, through VideoIn the way a call receives it: a picture,
+    /// and after a lost packet, none until a keyframe (and a keyframe request in the meantime).
+    #[test]
+    fn video_in_rebuilds_pictures() {
+        use openh264::encoder::{Encoder, EncoderConfig, UsageType};
+        use openh264::formats::{RgbaSliceU8, YUVBuffer};
+        let (sh, tr) = (test_shared(), Transport::new("aead_aes256_gcm_rtpsize", &[9; 32]).unwrap());
+        let (w, h) = (320, 240);
+        let rgba: Vec<u8> = (0..w * h).flat_map(|_| [40u8, 40, 200, 255]).collect(); // blue
+        let mut enc = Encoder::with_api_config(openh264::OpenH264API::from_source(), EncoderConfig::new().usage_type(UsageType::CameraVideoRealTime)).unwrap();
+        let mut frame = || {
+            let annexb = enc.encode(&YUVBuffer::from_rgb_source(RgbaSliceU8::new(&rgba, (w, h)))).unwrap().to_vec();
+            sh.dave.lock().unwrap().encrypt_h264(&annexb).unwrap()
+        };
+        let (mut seq, mut video) = (0u16, VideoIn::new().unwrap());
+        let first = video_rtp(&frame(), &mut seq, 0, 77, &tr);
+        let pictures: Vec<_> = first.iter().filter_map(|p| video.packet(p, &tr, &sh)).collect();
+        assert_eq!(pictures.len(), 1);
+        assert_eq!(pictures[0].size, [w, h]);
+        assert!(pictures[0].pixels[0].b() > 150); // still blue
+        let _lost = video_rtp(&frame(), &mut seq, 3000, 77, &tr); // never arrives
+        let after = video_rtp(&frame(), &mut seq, 6000, 77, &tr); // depends on the lost one
+        assert!(after.iter().all(|p| video.packet(p, &tr, &sh).is_none()));
+        assert!(!video.got_picture); // so it asks for a keyframe
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        sock.connect(sock.local_addr().unwrap()).unwrap();
+        video.ask_for_keyframe(&sock, &tr, 5, 77);
+        assert_eq!(video.c[7], 1); // one PLI out
     }
 
     /// The whole screen-share path minus the network: encode, DAVE, RTP and back, then decode.
@@ -1041,10 +1258,12 @@ mod tests {
         for mode in ["aead_aes256_gcm_rtpsize", "aead_xchacha20_poly1305_rtpsize"] {
             let t = Transport::new(mode, &[3; 32]).unwrap();
             let header = [0x80, 0x78, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3];
-            let pkt = t.seal(&header, b"frame", 7).unwrap();
+            let pkt = t.seal(&header, b"frame").unwrap();
             assert_eq!(&pkt[..12], &header);
-            assert_eq!(&pkt[pkt.len() - 4..], &7u32.to_be_bytes());
+            assert_eq!(&pkt[pkt.len() - 4..], &0u32.to_be_bytes());
             assert_eq!(t.open(&pkt, 12).unwrap(), b"frame");
+            let next = t.seal(&header, b"frame").unwrap(); // whoever sends next on the connection: a fresh nonce
+            assert_eq!(&next[next.len() - 4..], &1u32.to_be_bytes());
         }
     }
 }

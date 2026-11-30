@@ -39,16 +39,29 @@ fn newer(latest: &Value, current: &str) -> Option<Release> {
         sha256: asset["digest"].as_str().and_then(|d| d.strip_prefix("sha256:")).map(str::to_lowercase) })
 }
 
-/// Looks once, in the background; a newer release arrives as Ev::Update. Offline or rate-limited: just logged.
-pub fn check(tx: Sender<Ev>, ctx: Context) {
+/// Looks once, in the background; a newer release arrives as Ev::Update. Offline or rate-limited: just logged,
+/// unless `asked` (the Check for Updates button): then every outcome also comes back as Ev::UpdateNote.
+pub fn check(asked: bool, tx: Sender<Ev>, ctx: Context) {
     std::thread::spawn(move || {
         let latest = (|| -> Result<Value, Box<dyn Error>> {
             Ok(ureq::get(LATEST).header("User-Agent", "dancord").header("Accept", "application/vnd.github+json").call()?.body_mut().read_json()?)
         })();
-        match latest {
-            Ok(v) => if let Some(r) = newer(&v, env!("CARGO_PKG_VERSION")) { let _ = tx.send(Ev::Update(r)); ctx.request_repaint(); },
-            Err(e) => { let _ = tx.send(Ev::Log(format!("update check failed: {e}"))); }
-        }
+        let note = match latest {
+            Ok(v) => match newer(&v, env!("CARGO_PKG_VERSION")) {
+                Some(r) => {
+                    let note = format!("Dancord {} is out: use Update now at the top.", r.version);
+                    let _ = tx.send(Ev::Update(r));
+                    note
+                }
+                None => format!("You're up to date ({}).", env!("CARGO_PKG_VERSION")),
+            },
+            Err(e) => {
+                let _ = tx.send(Ev::Log(format!("update check failed: {e}")));
+                format!("Couldn't check for updates: {e}")
+            }
+        };
+        if asked { let _ = tx.send(Ev::UpdateNote(note)); }
+        ctx.request_repaint();
     });
 }
 

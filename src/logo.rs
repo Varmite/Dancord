@@ -1,7 +1,7 @@
 // Dancord logo, drawn in code so no image files or decoders are needed.
 // Also `include!`d by build.rs to make the .exe icon, so it must stay free of crate imports.
 
-/// Straight-alpha RGBA pixels of a `size`×`size` logo: a violet→pink squircle with a white
+/// Straight-alpha RGBA pixels of a `size`×`size` logo: a violet→pink circle with a white
 /// round chat bubble (softly shadowed) and a bold "D" cut out of it.
 pub fn logo_rgba(size: u32) -> Vec<u8> {
     fn triangle(x: f32, y: f32, p: [(f32, f32); 3]) -> bool {
@@ -26,7 +26,7 @@ pub fn logo_rgba(size: u32) -> Vec<u8> {
                 for sx in 0..SS {
                     let x = (px as f32 + (sx as f32 + 0.5) / SS as f32) / size as f32;
                     let y = (py as f32 + (sy as f32 + 0.5) / SS as f32) / size as f32;
-                    if ((x - 0.5).abs() * 2.0).powi(5) + ((y - 0.5).abs() * 2.0).powi(5) > 1.0 { continue; } // squircle
+                    if (x - 0.5).powi(2) + (y - 0.5).powi(2) > 0.25 { continue; } // the circle
                     let t = (x * 0.6 + y * 0.4).clamp(0.0, 1.0); // gradient, mostly left to right
                     let bg = (118.0 + 118.0 * t, 74.0 - 2.0 * t, 255.0 - 102.0 * t);
                     let c = if bubble(x, y) && !(d(x, y, 0.0) && !d(x, y, 0.068)) { (255.0, 255.0, 255.0) }

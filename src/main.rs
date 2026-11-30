@@ -82,6 +82,9 @@ struct App {
     unfriend: Option<String>,           // whose Remove was clicked once: a second click removes
     update: Option<update::Release>, // a newer version to offer
     updating: Option<Arc<std::sync::atomic::AtomicU32>>, // its download progress, 0–100 (update::FAILED: try again)
+    update_note: Option<String>, // what Check for Updates found
+    camera_sent: bool, // Discord has been told our camera is on (self_video)
+    tile_tex: HashMap<u64, egui::TextureHandle>, // camera pictures in the video window, by user
     viewer: Option<(String, String)>, // in-app image viewer: (picture URL, link for "open in browser")
     // calls
     gw: Option<Sender<String>>,                // raw payloads for the main gateway
@@ -150,7 +153,7 @@ impl App {
             .or_else(|| std::fs::read_to_string(token_path()?).ok())
             .map(|t| t.trim().to_owned()).filter(|t| !t.is_empty());
         let mut app = App { ctx: ctx.clone(), tx, rx, token: None, token_input: String::new(), me: String::new(), me_avatar: String::new(), me_id: String::new(), presence: HashMap::new(), nitro: false,
-            settings: plugins::Settings::load(settings_path()), show_settings: false, show_members: true, relationships: HashMap::new(), friends_tab: 0, friend_name: String::new(), friend_result: None, unfriend: None, update: None, updating: None, viewer: None, status: String::new(),
+            settings: plugins::Settings::load(settings_path()), show_settings: false, show_members: true, relationships: HashMap::new(), friends_tab: 0, friend_name: String::new(), friend_result: None, unfriend: None, update: None, updating: None, update_note: None, camera_sent: false, tile_tex: HashMap::new(), viewer: None, status: String::new(),
             gw: None, users: HashMap::new(), in_voice: HashMap::new(), joining: None, voice_session: None, voice_server: None,
             ring_on_join: false, call: None, incoming: None, voice_flags: HashMap::new(), sharing: None, watching: None, pending_watch: None,
             stream_frame: Arc::default(), stream_tex: None, reply_to: None, editing: None, typing: HashMap::new(),
@@ -161,7 +164,7 @@ impl App {
             logo: ctx.load_texture("logo", egui::ColorImage::from_rgba_unmultiplied([128, 128], &logo::logo_rgba(128)), Default::default()) };
         ctx.set_zoom_factor(app.settings.zoom);
         match token { Some(t) => app.login(t), None => app.start_qr() }
-        if cfg!(windows) && !cfg!(debug_assertions) { update::check(app.tx.clone(), ctx.clone()); } // installers are Windows-only; dev builds stay put
+        if cfg!(windows) && !cfg!(debug_assertions) { update::check(false, app.tx.clone(), ctx.clone()); } // installers are Windows-only; dev builds stay put
         app
     }
 
@@ -339,6 +342,7 @@ impl App {
                 }
             }
             Ev::Update(r) => self.update = Some(r),
+            Ev::UpdateNote(n) => self.update_note = Some(n),
             Ev::Status(s) => { log(&s); self.status = s; }
             Ev::Log(s) => log(&s),
             Ev::AuthFailed => {
@@ -363,21 +367,22 @@ impl App {
     fn join_call(&mut self, guild: Option<String>, channel: String) {
         self.leave_call();
         self.ring_on_join = guild.is_none() && self.in_voice.get(&channel).is_none_or(|p| p.is_empty());
-        self.gateway(discord::voice_state_cmd(guild.as_deref(), Some(&channel), false, false));
+        self.gateway(discord::voice_state_cmd(guild.as_deref(), Some(&channel), false, false, false));
         (self.voice_session, self.voice_server, self.incoming) = (None, None, None);
         self.joining = Some((guild, channel));
     }
 
     fn leave_call(&mut self) {
         let Some((guild, _)) = self.joining.clone() else { return };
-        self.gateway(discord::voice_state_cmd(guild.as_deref(), None, false, false));
+        self.gateway(discord::voice_state_cmd(guild.as_deref(), None, false, false, false));
         self.end_call();
     }
 
     fn end_call(&mut self) {
         if self.joining.is_some() { self.sounds.play(Sfx::Disconnect); }
         if let Some(c) = self.call.take() { c.stop.store(true, Ordering::Relaxed); }
-        (self.joining, self.voice_session, self.voice_server) = (None, None, None);
+        (self.joining, self.voice_session, self.voice_server, self.camera_sent) = (None, None, None, false);
+        self.tile_tex.clear();
         self.stop_share();
         self.stop_watch();
     }
@@ -433,6 +438,43 @@ impl App {
         }
     }
 
+    /// Video calls: everyone's camera (yours as a small preview, last), in a window shown while any camera is on.
+    fn video_ui(&mut self) {
+        let Some(c) = &self.call else { return };
+        let mut tiles = c.tiles.lock().unwrap();
+        tiles.retain(|_, (_, at)| at.elapsed() < Duration::from_secs(3)); // pictures stopped coming: that camera's off
+        for (id, (img, _)) in tiles.iter_mut() {
+            let Some(img) = img.take() else { continue };
+            match self.tile_tex.get_mut(id) {
+                Some(t) => t.set(img, Default::default()),
+                None => { self.tile_tex.insert(*id, self.ctx.load_texture(format!("camera-{id}"), img, Default::default())); }
+            }
+        }
+        let live: HashSet<u64> = tiles.keys().copied().collect();
+        drop(tiles);
+        self.tile_tex.retain(|id, _| live.contains(id));
+        if self.tile_tex.is_empty() { return; }
+        let (ctx, me) = (self.ctx.clone(), self.me_id.parse::<u64>().unwrap_or(0));
+        let mut ids: Vec<u64> = self.tile_tex.keys().copied().collect();
+        ids.sort_by_key(|&id| (id == me, id));
+        egui::Window::new("Video").resizable(true).default_size(vec2(660.0, 420.0))
+            .frame(Frame::new().fill(RAIL).corner_radius(10).inner_margin(10)).show(&ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(10.0, 10.0);
+                    let w = ((ui.available_width() - 10.0) / 2.0).max(200.0); // two side by side
+                    for id in ids {
+                        let (name, _) = self.person(&id.to_string());
+                        ui.vertical(|ui| {
+                            ui.add(egui::Image::new(&self.tile_tex[&id]).max_width(w).maintain_aspect_ratio(true).corner_radius(8));
+                            ui.add_space(2.0);
+                            ui.label(RichText::new(if id == me { format!("{name} (you)") } else { name }).size(13.0).color(TEXT));
+                        });
+                    }
+                });
+            });
+        ctx.request_repaint_after(Duration::from_millis(500)); // so a camera that stopped goes away
+    }
+
     /// Someone's stream, in a window. Closing it stops watching.
     fn stream_ui(&mut self) {
         let Some(s) = &self.watching else { return };
@@ -472,7 +514,7 @@ impl App {
         c.muted.store(mute, Ordering::Relaxed);
         c.deafened.store(deaf, Ordering::Relaxed);
         if let Some((guild, channel)) = self.joining.clone() {
-            self.gateway(discord::voice_state_cmd(guild.as_deref(), Some(&channel), mute, deaf));
+            self.gateway(discord::voice_state_cmd(guild.as_deref(), Some(&channel), mute, deaf, self.camera_sent));
         }
     }
 
@@ -496,6 +538,7 @@ impl App {
             ui.label(RichText::new(if connected { "Voice Connected" } else { "Connecting…" }).strong().color(if connected { ONLINE } else { WARN }));
             rich_text(ui, &self.channel_name(&channel), 13.0, false, |t| RichText::new(t).small().color(MUTED));
             ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 8.0); // talking rings (31 px) round 28 px avatars: keep neighbours clear
                 for id in self.in_voice.get(&channel).cloned().unwrap_or_default() {
                     let (name, pic) = self.person(&id);
                     let live = self.voice_flags.get(&id).is_some_and(|f| f.streaming);
@@ -518,6 +561,9 @@ impl App {
                 let sharing = self.sharing.is_some();
                 clicks.share = ui.add_enabled(connected, egui::Button::new(RichText::new(if sharing { "Stop sharing" } else { "Share screen" })
                     .color(if sharing { DELETED } else { TEXT })).fill(INPUT)).on_hover_text("Go Live: stream your main screen to the call").clicked();
+                let cam = self.call.as_ref().is_some_and(|c| c.camera.load(Ordering::Relaxed));
+                clicks.camera = ui.add_enabled(connected, egui::Button::new(RichText::new(if cam { "Stop video" } else { "Video" })
+                    .color(if cam { DELETED } else { TEXT })).fill(INPUT)).on_hover_text("Turn your camera on for the call").clicked();
                 clicks.leave = ui.add(egui::Button::new(RichText::new("Leave").strong().color(Color32::WHITE)).fill(Color32::from_rgb(0xd8, 0x3c, 0x3e))).clicked();
             });
             if let Some(s) = &self.sharing {
@@ -537,6 +583,16 @@ impl App {
             if c.deaf { self.set_voice_flags(!deafened, !deafened); self.sounds.play(if deafened { Sfx::Undeafen } else { Sfx::Deafen }); }
         }
         if c.share { if self.sharing.is_some() { self.stop_share() } else { self.start_share() } }
+        // the camera button, or the call turning the camera back off (none found): tell Discord either way
+        if let Some(call) = &self.call {
+            if c.camera { call.camera.store(!call.camera.load(Ordering::Relaxed), Ordering::Relaxed); }
+            let on = call.camera.load(Ordering::Relaxed);
+            if on != self.camera_sent {
+                self.camera_sent = on;
+                let (muted, deaf) = (call.muted.load(Ordering::Relaxed), call.deafened.load(Ordering::Relaxed));
+                self.set_voice_flags(muted, deaf);
+            }
+        }
         if let (Some(user), Some((guild, channel))) = (c.watch, self.joining.clone()) { self.watch(guild, channel, &user); }
         if c.leave { self.leave_call(); }
         if let Some((id, pos)) = c.menu { self.ctx_menu = Some(CtxMenu { target: Target::User { id }, pos, confirm: false }); }
@@ -785,6 +841,7 @@ impl App {
                                 let (name, pic) = self.person(id);
                                 let flags = self.voice_flags.get(id).copied().unwrap_or_default();
                                 let r = ui.horizontal(|ui| {
+                                    ui.set_min_height(32.0); // room for the green ring (29 px) without touching the next row
                                     ui.add_space(32.0);
                                     let a = avatar(ui, &name, &pic, 24.0, None, SIDEBAR);
                                     if speaking.get(id).is_some_and(|t| t.elapsed() < Duration::from_millis(300)) {
@@ -793,6 +850,7 @@ impl App {
                                     rich_text(ui, &name, 14.0, false, |t| RichText::new(t).size(14.0).color(CHANNEL));
                                     if flags.deaf { ui.label(RichText::new("🔇").small().color(MUTED)); }
                                     else if flags.muted { ui.label(RichText::new("🎙̸").small().color(MUTED)).on_hover_text("Muted"); }
+                                    if flags.video { ui.label(RichText::new("🎥").small().color(MUTED)).on_hover_text("Camera on"); }
                                     if flags.streaming {
                                         let (b, _) = ui.allocate_exact_size(vec2(32.0, 14.0), Sense::hover());
                                         live_badge(ui, b.center());
@@ -924,7 +982,7 @@ impl App {
         if let (Some(ch), Some(name)) = (self.channel.clone(), &channel_name) {
             // files dropped onto the window are sent to the open channel
             let mut files: Vec<PathBuf> = ui.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| p.is_file()).collect());
-            Panel::bottom("input").frame(Frame::new().fill(MAIN).inner_margin(Margin { left: 8, right: 8, top: 0, bottom: 2 })).show(ui, |ui| {
+            Panel::bottom("input").frame(Frame::new().fill(MAIN).inner_margin(Margin { left: 8, right: 8, top: 8, bottom: 2 })).show(ui, |ui| {
                 let bar = match (&self.editing, &self.reply_to) {
                     (Some(_), _) => Some("Editing message — Esc to cancel".to_owned()),
                     (None, Some((_, who))) => Some(format!("Replying to {who}")),
@@ -1164,6 +1222,7 @@ impl App {
         self.viewer_ui(); // after the profile, so a picture opened from it sits on top
         self.settings_ui();
         self.stream_ui();
+        self.video_ui();
     }
 
     /// "Alice is typing…" for the channel, or "" (typing pings last ~10 s).
@@ -1624,6 +1683,11 @@ impl App {
                     ui.add_space(6.0);
                     divider(ui);
                     ui.label(RichText::new(format!("Dancord {} ({})", env!("CARGO_PKG_VERSION"), std::env::consts::OS)).size(12.0).color(MUTED));
+                    if ui.link(RichText::new("Check for Updates").size(13.0)).clicked() {
+                        self.update_note = Some("Checking…".into());
+                        update::check(true, self.tx.clone(), self.ctx.clone());
+                    }
+                    if let Some(n) = &self.update_note { ui.label(RichText::new(n).size(12.0).color(MUTED)); }
                 });
             });
             // close button: a ringed ✕ with ESC under it
@@ -2271,6 +2335,7 @@ struct CallClicks {
     mute: bool,
     deaf: bool,
     share: bool,
+    camera: bool,
     leave: bool,
     watch: Option<String>, // user whose stream to watch
     menu: Option<(String, egui::Pos2)>, // right-clicked person: their menu (with User Volume)
