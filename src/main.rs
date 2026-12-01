@@ -3,6 +3,9 @@
 mod auth;
 mod call;
 mod dave;
+mod encode;
+#[cfg(windows)]
+mod loopback;
 mod discord;
 mod logo;
 mod plugins;
@@ -85,6 +88,8 @@ struct App {
     update_note: Option<String>, // what Check for Updates found
     camera_sent: bool, // Discord has been told our camera is on (self_video)
     tile_tex: HashMap<u64, egui::TextureHandle>, // camera pictures in the video window, by user
+    go_live: Option<GoLive>, // the Go Live picker, while open
+    share: call::Share,     // what we stream, from it
     viewer: Option<(String, String)>, // in-app image viewer: (picture URL, link for "open in browser")
     // calls
     gw: Option<Sender<String>>,                // raw payloads for the main gateway
@@ -153,7 +158,7 @@ impl App {
             .or_else(|| std::fs::read_to_string(token_path()?).ok())
             .map(|t| t.trim().to_owned()).filter(|t| !t.is_empty());
         let mut app = App { ctx: ctx.clone(), tx, rx, token: None, token_input: String::new(), me: String::new(), me_avatar: String::new(), me_id: String::new(), presence: HashMap::new(), nitro: false,
-            settings: plugins::Settings::load(settings_path()), show_settings: false, show_members: true, relationships: HashMap::new(), friends_tab: 0, friend_name: String::new(), friend_result: None, unfriend: None, update: None, updating: None, update_note: None, camera_sent: false, tile_tex: HashMap::new(), viewer: None, status: String::new(),
+            settings: plugins::Settings::load(settings_path()), show_settings: false, show_members: true, relationships: HashMap::new(), friends_tab: 0, friend_name: String::new(), friend_result: None, unfriend: None, update: None, updating: None, update_note: None, camera_sent: false, tile_tex: HashMap::new(), go_live: None, share: Default::default(), viewer: None, status: String::new(),
             gw: None, users: HashMap::new(), in_voice: HashMap::new(), joining: None, voice_session: None, voice_server: None,
             ring_on_join: false, call: None, incoming: None, voice_flags: HashMap::new(), sharing: None, watching: None, pending_watch: None,
             stream_frame: Arc::default(), stream_tex: None, reply_to: None, editing: None, typing: HashMap::new(),
@@ -295,7 +300,10 @@ impl App {
                 }
                 if m.author_id != self.me_id && !looking && !self.is_muted(&m.channel_id) {
                     self.unread.insert(m.channel_id.clone());
-                    if for_me { self.sounds.play(Sfx::Message); *self.mentions.entry(m.channel_id.clone()).or_default() += 1; }
+                    if for_me {
+                        self.sounds.play(if m.dm { Sfx::Message } else { Sfx::Mention }); // a server @mention gets its own sound
+                        *self.mentions.entry(m.channel_id.clone()).or_default() += 1;
+                    }
                 }
                 let trim = !self.scrolled_back.contains(&m.channel_id); // the user asked for that history: keep it
                 if let Some(list) = self.msgs.get_mut(&m.channel_id) {
@@ -343,6 +351,7 @@ impl App {
             }
             Ev::Update(r) => self.update = Some(r),
             Ev::UpdateNote(n) => self.update_note = Some(n),
+            Ev::Sound(s) => self.sounds.play(s),
             Ev::Status(s) => { log(&s); self.status = s; }
             Ev::Log(s) => log(&s),
             Ev::AuthFailed => {
@@ -395,6 +404,67 @@ impl App {
         self.sharing = Some(StreamConn::new(key));
     }
 
+    /// Opens the Go Live picker: the displays and windows there are right now.
+    fn open_picker(&mut self) {
+        let mut displays: Vec<(u32, String)> = xcap::Monitor::all().unwrap_or_default().iter().filter_map(|m| {
+            let (w, h) = (m.width().ok()?, m.height().ok()?);
+            Some((m.id().ok()?, format!("{}{} ({w}×{h})", m.friendly_name().or_else(|_| m.name()).unwrap_or_default(), if m.is_primary().unwrap_or(false) { ", main" } else { "" })))
+        }).collect();
+        if displays.is_empty() { displays.push((0, "Main screen".into())); }
+        let me = std::process::id();
+        let windows = xcap::Window::all().unwrap_or_default().iter().filter_map(|w| {
+            let (title, pid) = (w.title().ok()?, w.pid().ok()?);
+            let real = !title.trim().is_empty() && pid != me && !w.is_minimized().unwrap_or(true) && w.width().unwrap_or(0) > 100 && w.height().unwrap_or(0) > 100;
+            if !real { return None; }
+            Some(call::Source::Window { id: w.id().ok()?, pid, title })
+        }).collect();
+        let share = call::Share { source: call::Source::Display(displays[0].0), hd: self.nitro, audio: true };
+        self.go_live = Some(GoLive { share, displays, windows });
+    }
+
+    /// The Go Live picker: a display or a window, the quality, and whether its sound goes too.
+    fn go_live_ui(&mut self) {
+        let Some(p) = &mut self.go_live else { return };
+        let (ctx, mut go, mut open) = (self.ctx.clone(), false, true);
+        egui::Window::new("Share your screen").open(&mut open).collapsible(false).resizable(false).default_width(420.0)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO).frame(Frame::new().fill(RAIL).corner_radius(10).inner_margin(16)).show(&ctx, |ui| {
+                field_label(ui, "SCREENS");
+                for (id, name) in &p.displays {
+                    let pick = call::Source::Display(*id);
+                    if radio_row(ui, p.share.source == pick, name) { p.share.source = pick; }
+                }
+                ui.add_space(8.0);
+                field_label(ui, "APPLICATIONS");
+                ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                    if p.windows.is_empty() { ui.label(RichText::new("No windows open.").size(14.0).color(MUTED)); }
+                    for w in &p.windows {
+                        let call::Source::Window { title, .. } = w else { continue };
+                        if radio_row(ui, p.share.source == *w, title) { p.share.source = w.clone(); }
+                    }
+                });
+                ui.add_space(8.0);
+                field_label(ui, "STREAM QUALITY");
+                if radio_row(ui, !p.share.hd, "720p, 30 frames a second") { p.share.hd = false; }
+                if radio_row(ui, p.share.hd, "1080p, 60 frames a second (Nitro)") { p.share.hd = true; }
+                if p.share.hd && !self.nitro {
+                    ui.label(RichText::new("Discord only allows 1080p 60 with Nitro: without it, your stream may not show.").size(13.0).color(WARN));
+                }
+                ui.add_space(6.0);
+                switch_row(ui, &mut p.share.audio, "Stream Audio", match p.share.source {
+                    call::Source::Display(_) => "Everything your PC plays, except Dancord (so the call isn't sent back).",
+                    call::Source::Window { .. } => "Just this app's sound.",
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    go = ui.add(egui::Button::new(RichText::new("Go Live").strong().color(Color32::WHITE)).fill(ACCENT).min_size(vec2(110.0, 36.0))).clicked();
+                });
+            });
+        if go {
+            self.share = p.share.clone();
+            self.go_live = None;
+            self.start_share();
+        } else if !open || ctx.input(|i| i.key_pressed(Key::Escape)) { self.go_live = None; }
+    }
+
     fn stop_share(&mut self) {
         if let Some(s) = self.sharing.take() { self.gateway(discord::stream_delete_cmd(&s.key)); s.stop(); }
     }
@@ -427,7 +497,8 @@ impl App {
         let Some(session) = self.voice_session.clone() else { return };
         let me = self.me_id.clone();
         let frame = self.stream_frame.clone();
-        for (slot, video) in [(&mut self.sharing, call::Video::Send), (&mut self.watching, call::Video::Watch(frame))] {
+        let share = self.share.clone();
+        for (slot, video) in [(&mut self.sharing, call::Video::Send(share)), (&mut self.watching, call::Video::Watch(frame))] {
             let Some(s) = slot.as_mut() else { continue };
             let (Some(rtc), Some((endpoint, token)), None) = (&s.rtc, &s.server, &s.conn) else { continue };
             // a stream's DAVE group is keyed one below its media server id (as Discord's clients do)
@@ -571,7 +642,8 @@ impl App {
                 ui.label(RichText::new(if live { "● You're live" } else { "Starting your stream…" }).small().color(if live { DELETED } else { WARN }));
             }
         });
-        if self.call.is_some() { ui.ctx().request_repaint_after(Duration::from_millis(200)); } // speaking rings fade
+        // while a talking ring is lit, keep redrawing so it fades on time; a quiet call costs nothing
+        if speaking.values().any(|t| t.elapsed() < Duration::from_millis(400)) { ui.ctx().request_repaint_after(Duration::from_millis(200)); }
         clicks
     }
 
@@ -582,7 +654,7 @@ impl App {
             if c.mute { self.set_voice_flags(!muted, deafened && !muted); self.sounds.play(if muted { Sfx::Unmute } else { Sfx::Mute }); }
             if c.deaf { self.set_voice_flags(!deafened, !deafened); self.sounds.play(if deafened { Sfx::Undeafen } else { Sfx::Deafen }); }
         }
-        if c.share { if self.sharing.is_some() { self.stop_share() } else { self.start_share() } }
+        if c.share { if self.sharing.is_some() { self.stop_share() } else { self.open_picker() } }
         // the camera button, or the call turning the camera back off (none found): tell Discord either way
         if let Some(call) = &self.call {
             if c.camera { call.camera.store(!call.camera.load(Ordering::Relaxed), Ordering::Relaxed); }
@@ -1223,6 +1295,7 @@ impl App {
         self.settings_ui();
         self.stream_ui();
         self.video_ui();
+        self.go_live_ui();
     }
 
     /// "Alice is typing…" for the channel, or "" (typing pings last ~10 s).
@@ -1993,12 +2066,13 @@ fn apply_theme(ctx: &egui::Context) {
     });
 }
 
-/// Bundled Noto fonts so every script, symbol and emoji renders (egui's built-in font is Latin-only).
-/// The files and their licence live in assets/fonts.
+/// Inter for the interface (open licence, a clean UI face close to Discord's), then bundled Noto fonts so every
+/// script, symbol and emoji still renders (egui's built-in font is Latin-only). Files and licences: assets/fonts.
 fn install_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
-    let bundled: [(&str, &'static [u8]); 5] = [
-        ("NotoSans", include_bytes!("../assets/fonts/NotoSans.ttf")),
+    let bundled: [(&str, &'static [u8]); 6] = [
+        ("Inter", include_bytes!("../assets/fonts/Inter.ttf")),
+        ("NotoSans", include_bytes!("../assets/fonts/NotoSans.ttf")), // everything Inter doesn't cover (Greek, Cyrillic extras, …)
         ("NotoSansSC", include_bytes!("../assets/fonts/NotoSansSC.ttf")), // Chinese + Japanese
         ("NotoSansMath", include_bytes!("../assets/fonts/NotoSansMath.ttf")), // the 𝓯𝓪𝓷𝓬𝔂 letters people put in names
         ("NotoSansSymbols2", include_bytes!("../assets/fonts/NotoSansSymbols2.ttf")),
@@ -2007,8 +2081,8 @@ fn install_fonts(ctx: &egui::Context) {
     for (i, (name, bytes)) in bundled.into_iter().enumerate() {
         fonts.font_data.insert(name.into(), Arc::new(egui::FontData::from_static(bytes)));
         let family = fonts.families.entry(egui::FontFamily::Proportional).or_default();
-        if i == 0 { family.insert(0, name.into()) } else { family.push(name.into()) } // NotoSans first, the rest as fallbacks
-        if i > 0 { fonts.families.entry(egui::FontFamily::Monospace).or_default().push(name.into()); }
+        if i < 2 { family.insert(i, name.into()) } else { family.push(name.into()) } // Inter, then Noto Sans, then the rest
+        if i > 1 { fonts.families.entry(egui::FontFamily::Monospace).or_default().push(name.into()); }
     }
     ctx.set_fonts(fonts);
 }
@@ -2356,6 +2430,13 @@ struct StreamConn {
     conn: Option<call::Call>,
 }
 
+/// The Go Live picker while it's open: what's on offer and what's picked.
+struct GoLive {
+    share: call::Share,
+    displays: Vec<(u32, String)>, // xcap monitor id, name
+    windows: Vec<call::Source>,   // Source::Window, each
+}
+
 impl StreamConn {
     fn new(key: String) -> Self { StreamConn { key, rtc: None, server: None, conn: None } }
     fn stop(self) { if let Some(c) = self.conn { c.stop.store(true, Ordering::Relaxed); } }
@@ -2667,6 +2748,11 @@ impl eframe::App for App {
         self.sounds.ring(if self.incoming.is_some() { Some(true) } else if alone { Some(false) } else { None });
         self.update_bar(ui);
         if self.token.is_some() { self.main_ui(ui) } else { self.login_ui(ui) }
+        // the hand over anything clickable, not just egui's own buttons: rows, avatars, menu items, tabs, chips… (text boxes,
+        // resize edges and the like set their own cursor, which is left alone)
+        let ctx = ui.ctx();
+        let clickable = ctx.viewport(|vp| vp.interact_widgets.hovered.iter().any(|id| vp.prev_pass.widgets.get(*id).is_some_and(|w| w.sense.senses_click())));
+        if clickable && ctx.output(|o| o.cursor_icon == egui::CursorIcon::Default) { ctx.set_cursor_icon(egui::CursorIcon::PointingHand); }
     }
 }
 

@@ -1399,6 +1399,8 @@ dependencies = [
  "twemoji-assets",
  "unicode-segmentation",
  "ureq",
+ "windows",
+ "windows-core",
  "xcap",
 ]
 

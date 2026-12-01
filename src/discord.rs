@@ -130,6 +130,7 @@ pub enum Ev {
     Log(String), // diagnostics: written to dancord.log only
     Update(crate::update::Release), // a newer Dancord is on GitHub
     UpdateNote(String), // how a Check for Updates went, for the settings page
+    Sound(crate::sound::Sfx), // a call thread wants a sound played (someone started watching our stream)
     AuthFailed,
     Token(String),              // a login method produced a token
     Mfa(String),                // email login needs a 2FA code; holds the ticket

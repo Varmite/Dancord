@@ -43,14 +43,16 @@ pub struct Target {
 
 /// Screen sharing: send our screen, or watch someone's (the latest decoded frame lands in the slot).
 pub enum Video {
-    Send,
+    Send(Share),
     Watch(Arc<Mutex<Option<eframe::egui::ColorImage>>>),
 }
 
 const H264: u8 = 101; // RTP payload types Discord uses (101 H.264, 102 its retransmissions, 120 Opus)
 const VIDEO_W: usize = 1280;
 const VIDEO_H: usize = 720;
-const FPS: u64 = 30;
+const FPS: u64 = 30; // cameras
+const SCREEN: (usize, usize) = (1920, 1080); // screen sharing: up to 1080p…
+const SCREEN_FPS: u64 = 60;                  // …at 60 frames a second
 
 /// user id -> (a new camera picture not yet shown, when the last one came): pictures stop coming when a camera goes off.
 pub type Tiles = Arc<Mutex<HashMap<u64, (Option<eframe::egui::ColorImage>, Instant)>>>;
@@ -114,6 +116,13 @@ impl Stats {
 
 fn bump(a: &AtomicU64) { a.fetch_add(1, Ordering::Relaxed); }
 
+/// `user` is talking. The window is redrawn only when they start (their ring lights up), not for every 20 ms of
+/// audio: the call panel keeps itself fresh while a ring is lit, and each redraw lays out the whole window.
+fn lit(sh: &Shared, user: &str, ctx: &Context) {
+    let before = sh.speaking.lock().unwrap().insert(user.to_owned(), Instant::now());
+    if before.is_none_or(|t| t.elapsed() > Duration::from_millis(250)) { ctx.request_repaint(); }
+}
+
 /// A line in dancord.log, for diagnosing calls after the fact.
 fn diag(sh: &Shared, what: &str) {
     let _ = sh.tx.send(Ev::Log(format!("call: {what}")));
@@ -167,6 +176,7 @@ fn run(t: &Target, sh: Shared, connected: &AtomicBool, ctx: &Context) -> Result<
     let mut media: Option<(UdpSocket, Arc<Transport>)> = None; // a call's socket and key, once media flows: for the camera
     let mut camera: Option<Arc<AtomicBool>> = None; // our camera sender's stop switch while it runs
     let me: u64 = t.user_id.parse().unwrap_or(0);
+    let (mut viewers, connected_at) = (std::collections::HashSet::<u64>::new(), Instant::now()); // who watches our stream
     let mut next_stats = Instant::now() + Duration::from_secs(10);
     diag(&sh, &format!("connecting to {host} (video: {})", t.video.is_some()));
     while !sh.stop.load(Ordering::Relaxed) {
@@ -241,17 +251,24 @@ fn run(t: &Target, sh: Shared, connected: &AtomicBool, ctx: &Context) -> Result<
                                 std::thread::spawn(move || { if let Err(e) = send_loop(u1, &t1, ssrc, &s1, &me, &c1) { problem(&s1, &c1, "Microphone", &*e) } });
                                 std::thread::spawn(move || { if let Err(e) = recv_loop(u2, &t2, &s2, &c2, &pkts) { problem(&s2, &c2, "Speakers", &*e) } });
                             }
-                            Some(Video::Send) => {
+                            Some(Video::Send(share)) => {
                                 ws.send(Message::text(json!({"op": 5, "d": {"speaking": 2, "delay": 0, "ssrc": ssrc}}).to_string()))?; // 2: soundshare, as Go Live uses
                                 let (v, rtx) = video_ssrc;
+                                let ((w, h), fps, bitrate) = share.quality();
                                 ws.send(Message::text(json!({"op": 12, "d": {"audio_ssrc": ssrc, "video_ssrc": v, "rtx_ssrc": rtx,
                                     "streams": [{"type": "video", "rid": "100", "ssrc": v, "active": true, "quality": 100, "rtx_ssrc": rtx,
-                                        "max_bitrate": 2_500_000, "max_framerate": FPS, "max_resolution": {"type": "fixed", "width": VIDEO_W, "height": VIDEO_H}}]}}).to_string()))?;
+                                        "max_bitrate": bitrate, "max_framerate": fps, "max_resolution": {"type": "fixed", "width": w, "height": h}}]}}).to_string()))?;
                                 let wants_key = Arc::new(AtomicBool::new(false)); // a viewer asked for a keyframe
                                 let (w1, s2) = (wants_key.clone(), s1.clone());
                                 std::thread::spawn(move || keyframe_requests(u2, &t2, &s2, &w1));
+                                #[cfg(windows)]
+                                if share.audio {
+                                    let (u3, t3, s3, c3, sh3) = (sock.try_clone()?, t1.clone(), s1.clone(), ctx.clone(), share.clone());
+                                    std::thread::spawn(move || { if let Err(e) = stream_audio_loop(u3, &t3, ssrc, &s3, &sh3) { problem(&s3, &c3, "Stream audio", &*e) } });
+                                }
+                                let share = share.clone();
                                 std::thread::spawn(move || {
-                                    if let Err(e) = video_send_loop(u1, &t1, v, &s1, &c1, &wants_key, Picture::Screen, &s1.stop, 0) { problem(&s1, &c1, "Screen share", &*e) }
+                                    if let Err(e) = video_send_loop(u1, &t1, v, &s1, &c1, &wants_key, Picture::Screen(share), &s1.stop, 0) { problem(&s1, &c1, "Screen share", &*e) }
                                 });
                             }
                             Some(Video::Watch(slot)) => {
@@ -262,6 +279,18 @@ fn run(t: &Target, sh: Shared, connected: &AtomicBool, ctx: &Context) -> Result<
                         }
                         connected.store(true, Ordering::Relaxed);
                         ctx.request_repaint();
+                    }
+                    // our stream: someone started (11) or stopped (13) watching; what's listed as we connect isn't news
+                    Some(op @ (11 | 13)) if matches!(t.video, Some(Video::Send(_))) => {
+                        let ids: Vec<u64> = if op == 11 { d["user_ids"].as_array().into_iter().flatten().filter_map(|u| u.as_str()?.parse().ok()).collect() }
+                            else { d["user_id"].as_str().and_then(|u| u.parse().ok()).into_iter().collect() };
+                        for id in ids.into_iter().filter(|&id| id != me) {
+                            let changed = if op == 11 { viewers.insert(id) } else { viewers.remove(&id) };
+                            if changed && connected_at.elapsed() > Duration::from_secs(2) {
+                                let _ = sh.tx.send(Ev::Sound(if op == 11 { crate::sound::Sfx::ViewerJoin } else { crate::sound::Sfx::ViewerLeave }));
+                                ctx.request_repaint();
+                            }
+                        }
                     }
                     Some(5) => if let (Some(ssrc), Some(user)) = (d["ssrc"].as_u64(), d["user_id"].as_str().and_then(|u| u.parse().ok())) {
                         sh.users.lock().unwrap().insert(ssrc as u32, user);
@@ -518,7 +547,7 @@ fn send_loop(sock: UdpSocket, tr: &Transport, ssrc: u32, sh: &Shared, me: &str, 
         ts = ts.wrapping_add(FRAME as u32);
         let rms = (frame.iter().map(|s| s * s).sum::<f32>() / FRAME as f32).sqrt();
         let quiet = sh.muted.load(Ordering::Relaxed) || sh.deafened.load(Ordering::Relaxed);
-        if rms > f32::from_bits(sh.gate.load(Ordering::Relaxed)) && !quiet { hang = 15; sh.speaking.lock().unwrap().insert(me.to_owned(), Instant::now()); ctx.request_repaint(); }
+        if rms > f32::from_bits(sh.gate.load(Ordering::Relaxed)) && !quiet { hang = 15; lit(sh, me, ctx); }
         let opus = if hang > 0 {
             hang -= 1;
             if hang == 0 { tail = 5; } // the docs ask for five silence frames when you stop
@@ -637,7 +666,7 @@ fn recv_loop(sock: UdpSocket, tr: &Transport, sh: &Shared, ctx: &Context, camera
         let max = RATE as usize; // ~0.5 s of stereo: drop the oldest instead of drifting behind
         if queue.len() > max { let extra = (queue.len() - max) & !1; queue.drain(..extra); }
         if opus != SILENCE {
-            if let Some(u) = user { sh.speaking.lock().unwrap().insert(u.to_string(), Instant::now()); ctx.request_repaint(); }
+            if let Some(u) = user { lit(sh, &u.to_string(), ctx); }
         }
     }
     Ok(())
@@ -706,9 +735,87 @@ fn video_rtp(frame: &[u8], seq: &mut u16, ts: u32, ssrc: u32, tr: &Transport) ->
     }).collect()
 }
 
-/// What a video sender shows: the screen (Go Live) or the camera (video calls).
-#[derive(Clone, Copy, PartialEq)]
-enum Picture { Screen, Camera }
+/// What a screen share shows, chosen in the picker.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Source {
+    Display(u32), // xcap's monitor id
+    Window { id: u32, pid: u32, title: String },
+}
+
+/// A screen share: what, how good, and whether its sound goes along.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Share {
+    pub source: Source,
+    pub hd: bool,    // 1080p at 60 fps (Discord allows it with Nitro), else 720p at 30
+    pub audio: bool, // a display: everything but Dancord; a window: that app's sound
+}
+
+impl Default for Share {
+    fn default() -> Self { Share { source: Source::Display(0), hd: false, audio: true } }
+}
+
+impl Share {
+    /// (largest size, frames a second, bitrate)
+    fn quality(&self) -> ((usize, usize), u64, u32) {
+        if self.hd { (SCREEN, SCREEN_FPS, 8_000_000) } else { ((VIDEO_W, VIDEO_H), FPS, 2_500_000) }
+    }
+}
+
+/// What a video sender shows: a screen share or the camera (video calls).
+#[derive(Clone)]
+enum Picture { Screen(Share), Camera }
+
+/// The latest picture as RGBA and its size; None when there's nothing new (a still screen sends nothing new).
+type Grab = Box<dyn FnMut() -> Result<Option<(Vec<u8>, usize, usize)>, Box<dyn Error>>>;
+
+/// A display: the DXGI recorder (Windows' desktop duplication), which hands over frames as the screen changes, far
+/// cheaper than a screenshot each time. A window: a capture of that window each time (it can be behind others).
+fn screen_grabber(share: &Share) -> Result<Grab, Box<dyn Error>> {
+    match &share.source {
+        Source::Display(id) => {
+            let monitors = xcap::Monitor::all()?;
+            let primary = monitors.iter().position(|m| m.is_primary().unwrap_or(false)).unwrap_or(0);
+            let monitor = monitors.iter().find(|m| m.id().ok() == Some(*id)).or(monitors.get(primary)).ok_or("no screen found")?;
+            let fps = share.quality().1 as u32;
+            let (recorder, frames) = monitor.video_recorder_with_options(xcap::VideoRecorderOptions::default().fps(fps))?;
+            recorder.start()?;
+            struct Running(xcap::VideoRecorder); // stops recording when the share ends
+            impl Drop for Running { fn drop(&mut self) { let _ = self.0.stop(); } }
+            let running = Running(recorder);
+            Ok(Box::new(move || {
+                let _keep = &running;
+                let mut latest = None;
+                loop { // only the newest: if we fell behind, skip the ones in between
+                    match frames.try_recv() {
+                        Ok(f) => latest = Some(f),
+                        Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => return Err("the screen recorder stopped".into()),
+                    }
+                }
+                Ok(latest.map(|f| (f.raw, f.width as usize, f.height as usize)))
+            }))
+        }
+        Source::Window { id, .. } => {
+            let window = xcap::Window::all()?.into_iter().find(|w| w.id().ok() == Some(*id)).ok_or("that window has closed")?;
+            Ok(Box::new(move || {
+                if window.is_minimized().unwrap_or(false) { return Ok(None); } // nothing to show until it's back
+                let shot = window.capture_image()?;
+                let (w, h) = (shot.width() as usize, shot.height() as usize);
+                Ok((w >= 2 && h >= 2).then(|| (shot.into_raw(), w, h)))
+            }))
+        }
+    }
+}
+
+/// The camera, as a grabber: each call waits for its next frame.
+fn camera_grabber() -> Result<Grab, Box<dyn Error>> {
+    let mut cam = open_camera()?; // made on this thread: cameras belong to the thread that opens them
+    Ok(Box::new(move || {
+        let rgb = cam.frame()?.decode_image::<nokhwa::pixel_format::RgbFormat>()?;
+        let (w, h) = (rgb.width() as usize, rgb.height() as usize);
+        Ok(Some((rgb.into_raw().chunks_exact(3).flat_map(|p| [p[0], p[1], p[2], 255]).collect(), w, h)))
+    }))
+}
 
 /// The first camera: at 1280×720 if it offers that, else the biggest picture it does at 30 fps, else its fastest.
 fn open_camera() -> Result<nokhwa::Camera, Box<dyn Error>> {
@@ -724,71 +831,99 @@ fn open_camera() -> Result<nokhwa::Camera, Box<dyn Error>> {
     Err(last.into())
 }
 
-/// Screen or camera -> at most 1280×720 -> H.264 -> DAVE -> RTP (with Discord's playout-delay extension) -> UDP, ~30 fps,
-/// until `stop` or the call ends. The camera's picture also goes, small, to `sh.tiles` under `me`: your own preview.
+/// Screen or camera -> scaled to fit -> YUV -> H.264 (graphics card, else openh264) -> DAVE -> RTP (with Discord's
+/// playout-delay extension) -> UDP, until `stop` or the call ends. A screen share goes at its quality (up to 1080p60);
+/// the camera at 720p30, its picture also going small to `sh.tiles` under `me`: your own preview.
 #[allow(clippy::too_many_arguments)]
 fn video_send_loop(sock: UdpSocket, tr: &Transport, ssrc: u32, sh: &Shared, ctx: &Context, wants_key: &AtomicBool, what: Picture,
     stop: &AtomicBool, me: u64) -> Result<(), Box<dyn Error>> {
-    use openh264::encoder::{BitRate, Encoder, EncoderConfig, FrameRate, UsageType};
-    use openh264::formats::{RgbaSliceU8, YUVBuffer};
-    type Grab = Box<dyn FnMut() -> Result<(Vec<u8>, usize, usize), Box<dyn Error>>>; // one RGBA picture and its size
-    let (mut grab, usage, bitrate): (Grab, _, _) = match what {
-        Picture::Screen => {
-            // shortcut: always the primary monitor; add a picker if people have several screens
-            let monitor = xcap::Monitor::all()?.into_iter().find(|m| m.is_primary().unwrap_or(false)).ok_or("no screen found")?;
-            (Box::new(move || {
-                let shot = monitor.capture_image()?;
-                let (w, h) = (shot.width() as usize, shot.height() as usize);
-                Ok((shot.into_raw(), w, h))
-            }), UsageType::ScreenContentRealTime, 2_500_000)
-        }
-        Picture::Camera => {
-            let mut cam = open_camera()?; // made on this thread: cameras belong to the thread that opens them
-            (Box::new(move || {
-                let rgb = cam.frame()?.decode_image::<nokhwa::pixel_format::RgbFormat>()?; // waits for the camera's next frame
-                let (w, h) = (rgb.width() as usize, rgb.height() as usize);
-                Ok((rgb.into_raw().chunks_exact(3).flat_map(|p| [p[0], p[1], p[2], 255]).collect(), w, h))
-            }), UsageType::CameraVideoRealTime, 1_500_000)
-        }
+    let (mut grab, (max, fps, bitrate), label) = match &what {
+        Picture::Screen(share) => (screen_grabber(share)?, share.quality(), "stream"),
+        Picture::Camera => (camera_grabber()?, ((VIDEO_W, VIDEO_H), FPS, 1_500_000), "camera"),
     };
-    let label = if what == Picture::Screen { "stream" } else { "camera" };
-    let config = EncoderConfig::new().bitrate(BitRate::from_bps(bitrate)).max_frame_rate(FrameRate::from_hz(FPS as f32)).usage_type(usage);
-    let mut enc = Encoder::with_api_config(openh264::OpenH264API::from_source(), config)?;
+    let camera = matches!(what, Picture::Camera);
+    let mut enc: Option<crate::encode::H264> = None; // made at the first picture, once its size is known
     let (start, mut seq, mut n) = (Instant::now(), 0u16, 0u64);
-    let (mut scaled, mut small) = (Vec::new(), Vec::new());
+    let (mut scaled, mut small, mut yuv) = (Vec::new(), Vec::new(), crate::encode::Yuv::default());
     let (mut sent, mut frames, mut dropped, mut next_log) = (0u64, 0u64, 0u64, Instant::now() + Duration::from_secs(5)); // for the call log
-    let mut last_key = Instant::now() - Duration::from_secs(1);
+    let (mut last_key, mut last_sent) = (Instant::now() - Duration::from_secs(9), Instant::now() - Duration::from_secs(9));
     while !sh.stop.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed) {
         if Instant::now() >= next_log {
             next_log = Instant::now() + Duration::from_secs(5);
-            diag(sh, &format!("{label} tx: frames={frames} dropped={dropped} packets={sent} | {}", sh.dave.lock().unwrap().summary()));
+            let which = enc.as_ref().map_or("-", |e| e.which());
+            diag(sh, &format!("{label} tx: frames={frames} dropped={dropped} packets={sent} encoder={which} {}x{} | {}", yuv.w, yuv.h, sh.dave.lock().unwrap().summary()));
         }
-        let due = start + Duration::from_millis(n * 1000 / FPS);
+        let due = start + Duration::from_micros(n * 1_000_000 / fps);
         if let Some(wait) = due.checked_duration_since(Instant::now()) { std::thread::sleep(wait); }
         n += 1;
-        let (raw, sw, sh_) = grab()?;
-        let (w, h) = fit_even(sw, sh_);
-        scale_nearest(&raw, sw, sh_, w, h, &mut scaled);
-        if what == Picture::Camera && n % 2 == 0 { // your own preview: small, every other frame
-            let (pw, ph) = (320, (h * 320 / w.max(1)) & !1);
-            scale_nearest(&scaled, w, h, pw, ph, &mut small);
-            sh.tiles.lock().unwrap().insert(me, (Some(eframe::egui::ColorImage::from_rgba_unmultiplied([pw, ph], &small)), Instant::now()));
-        }
         // a keyframe every 2 s, so viewers can join, and when one asks (lost packets, or just joined): at most 2 a second
-        if n % (FPS * 2) == 1 || (last_key.elapsed() > Duration::from_millis(500) && wants_key.swap(false, Ordering::Relaxed)) { // a request waits out the 500 ms
-            enc.force_intra_frame();
-            last_key = Instant::now();
+        let key = last_key.elapsed() > Duration::from_secs(2) || (last_key.elapsed() > Duration::from_millis(500) && wants_key.swap(false, Ordering::Relaxed));
+        match grab()? {
+            Some((raw, sw, sh_)) => {
+                let (w, h) = fit_even(sw, sh_, max);
+                if w < 2 || h < 2 { continue; }
+                scale_nearest(&raw, sw, sh_, w, h, &mut scaled);
+                yuv.from_rgba(&scaled, w, h);
+                if camera && n % 2 == 0 { // your own preview: small, every other frame
+                    let (pw, ph) = (320, (h * 320 / w) & !1);
+                    scale_nearest(&scaled, w, h, pw, ph, &mut small);
+                    sh.tiles.lock().unwrap().insert(me, (Some(eframe::egui::ColorImage::from_rgba_unmultiplied([pw, ph], &small)), Instant::now()));
+                    ctx.request_repaint(); // only the preview needs the window redrawn; a screen share doesn't
+                }
+            }
+            // nothing new on screen: send the last picture again only for a keyframe, or once a second to keep viewers alive
+            None if yuv.w > 0 && (key || last_sent.elapsed() > Duration::from_secs(1)) => {}
+            None => continue,
         }
-        let yuv = YUVBuffer::from_rgb_source(RgbaSliceU8::new(&scaled, (w, h)));
-        // openh264's SPS already carries a VUI saying no reordering and one frame of buffering (checked 2026-12-01),
-        // which viewers need to show frames at once: nothing to rewrite
-        let annexb = enc.encode(&yuv)?.to_vec();
-        if annexb.is_empty() { continue; } // the encoder skipped this frame
+        let e = match &mut enc {
+            Some(e) => e,
+            None => {
+                let e = enc.insert(crate::encode::H264::new(yuv.w, yuv.h, fps as u32, bitrate, !camera)?);
+                diag(sh, &format!("{label}: encoding {}x{} at up to {fps} fps on the {}", yuv.w, yuv.h, e.which()));
+                e
+            }
+        };
+        let annexb = e.encode(&yuv, key)?;
+        last_sent = Instant::now();
+        if key { last_key = Instant::now(); }
+        if annexb.is_empty() { continue; } // still being encoded (it comes out with the next one), or skipped
         let Some(frame) = sh.dave.lock().unwrap().encrypt_h264(&annexb) else { dropped += 1; continue };
         frames += 1;
         let ts = (start.elapsed().as_micros() * 90 / 1000) as u32; // 90 kHz video clock
         for pkt in video_rtp(&frame, &mut seq, ts, ssrc, tr) { let _ = sock.send(&pkt); sent += 1; }
-        ctx.request_repaint();
+    }
+    Ok(())
+}
+
+/// A screen share's sound: Windows' capture of what's playing (see loopback.rs) -> 20 ms stereo Opus -> DAVE -> RTP on
+/// the stream connection's audio ssrc. While nothing plays, nothing is sent (after Opus's five silence frames).
+#[cfg(windows)]
+fn stream_audio_loop(sock: UdpSocket, tr: &Transport, ssrc: u32, sh: &Shared, share: &Share) -> Result<(), Box<dyn Error>> {
+    let (pid, include) = match &share.source {
+        Source::Window { pid, .. } => (*pid, true),
+        Source::Display(_) => (std::process::id(), false), // everything except Dancord: not the call's voices
+    };
+    let mut capture = crate::loopback::Loopback::new(pid, include)?;
+    let mut enc = OpusEncoder::new(RATE as i32, 2, Application::Audio)?;
+    let (mut pcm, mut packet) = (vec![0f32; FRAME * 2], vec![0u8; MAX_PACKET_BYTES]);
+    let (mut seq, mut ts, mut quiet) = (0u16, 0u32, 0u32);
+    diag(sh, &format!("stream audio: capturing {}", if include { "the window's app" } else { "everything but Dancord" }));
+    while !sh.stop.load(Ordering::Relaxed) {
+        capture.read(&mut pcm)?;
+        ts = ts.wrapping_add(FRAME as u32);
+        quiet = if pcm.iter().all(|s| s.abs() < 1e-4) { quiet + 1 } else { 0 };
+        if quiet > 5 { continue; } // silence: say so five times, then send nothing until sound comes back
+        let opus = if quiet > 0 { SILENCE.to_vec() } else {
+            let n = enc.encode(&pcm, FRAME, &mut packet)?;
+            packet[..n].to_vec()
+        };
+        let payload = sh.dave.lock().unwrap().encrypt(&opus);
+        let mut header = vec![0x80, 0x78];
+        header.extend(seq.to_be_bytes());
+        header.extend(ts.to_be_bytes());
+        header.extend(ssrc.to_be_bytes());
+        if let Some(p) = tr.seal(&header, &payload) { let _ = sock.send(&p); }
+        seq = seq.wrapping_add(1);
     }
     Ok(())
 }
@@ -862,9 +997,9 @@ fn rtcp_asks_for_keyframe(mut rtcp: &[u8]) -> bool {
     false
 }
 
-/// Largest even size within 1280×720 keeping the screen's shape (H.264 needs even dimensions).
-fn fit_even(w: usize, h: usize) -> (usize, usize) {
-    let k = (VIDEO_W as f64 / w as f64).min(VIDEO_H as f64 / h as f64).min(1.0);
+/// Largest even size within `max` (width, height) keeping the picture's shape (H.264 needs even dimensions).
+fn fit_even(w: usize, h: usize, max: (usize, usize)) -> (usize, usize) {
+    let k = (max.0 as f64 / w as f64).min(max.1 as f64 / h as f64).min(1.0);
     (((w as f64 * k) as usize) & !1, ((h as f64 * k) as usize) & !1)
 }
 
@@ -1212,8 +1347,9 @@ mod tests {
         let mut back = Vec::new();
         for p in &packets { depacketize(p, &mut back); }
         assert_eq!(back, frame);
-        assert_eq!(fit_even(1920, 1080), (1280, 720));
-        assert_eq!(fit_even(2560, 1080), (1280, 540));
+        assert_eq!(fit_even(1920, 1080, (1280, 720)), (1280, 720));
+        assert_eq!(fit_even(3840, 2160, (1920, 1080)), (1920, 1080)); // a 4K screen, sent at 1080p
+        assert_eq!(fit_even(2560, 1080, (1280, 720)), (1280, 540));
         let mut out = Vec::new();
         scale_nearest(&[1, 2, 3, 4, 5, 6, 7, 8], 2, 1, 1, 1, &mut out);
         assert_eq!(out, [1, 2, 3, 4]);
@@ -1284,25 +1420,48 @@ mod tests {
         assert!(out[0] > 150 && out[1] < 100); // still red
     }
 
-    /// `cargo test --release -- --ignored capture_speed --nocapture`: can this PC capture + encode at 30 fps?
+    /// `cargo test --release window_capture -- --ignored --nocapture`: how fast one window can be grabbed.
+    #[test]
+    #[ignore]
+    fn window_capture_speed() {
+        let me = std::process::id();
+        let w = xcap::Window::all().unwrap().into_iter()
+            .find(|w| w.pid().ok() != Some(me) && !w.is_minimized().unwrap_or(true) && w.width().unwrap_or(0) > 300 && !w.title().unwrap_or_default().is_empty()).unwrap();
+        let title = w.title().unwrap();
+        let mut grab = screen_grabber(&Share { source: Source::Window { id: w.id().unwrap(), pid: w.pid().unwrap(), title: title.clone() }, ..Default::default() }).unwrap();
+        let t = Instant::now();
+        let mut size = None;
+        for _ in 0..20 { if let Some((_, sw, sh_)) = grab().unwrap() { size = Some((sw, sh_)); } }
+        println!("window {title:?} {size:?}: {:?} per grab", t.elapsed() / 20);
+    }
+
+    /// `cargo test --release capture_speed -- --ignored --nocapture`: the screen-share pipeline on the primary screen
+    /// (recorder, scale to 1080p, YUV, encode) as fast as it goes, timed per step.
     #[test]
     #[ignore]
     fn capture_speed() {
-        use openh264::encoder::{Encoder, EncoderConfig, UsageType};
-        use openh264::formats::{RgbaSliceU8, YUVBuffer};
         let monitor = xcap::Monitor::all().unwrap().into_iter().find(|m| m.is_primary().unwrap_or(false)).unwrap();
-        let mut enc = Encoder::with_api_config(openh264::OpenH264API::from_source(),
-            EncoderConfig::new().usage_type(UsageType::ScreenContentRealTime)).unwrap();
-        let (t, mut scaled) = (Instant::now(), Vec::new());
-        for _ in 0..30 {
-            let shot = monitor.capture_image().unwrap();
-            let (w, h) = fit_even(shot.width() as usize, shot.height() as usize);
-            scale_nearest(shot.as_raw(), shot.width() as usize, shot.height() as usize, w, h, &mut scaled);
-            enc.encode(&YUVBuffer::from_rgb_source(RgbaSliceU8::new(&scaled, (w, h)))).unwrap();
+        let mut grab = screen_grabber(&Share { source: Source::Display(monitor.id().unwrap()), ..Default::default() }).unwrap();
+        let (mut scaled, mut yuv, mut enc) = (Vec::new(), crate::encode::Yuv::default(), None);
+        let (t, mut n) = (Instant::now(), 0u32);
+        let (mut capture, mut prep, mut encode) = (Duration::ZERO, Duration::ZERO, Duration::ZERO);
+        while n < 120 && t.elapsed() < Duration::from_secs(10) {
+            let s = Instant::now();
+            let Some((raw, sw, sh_)) = grab().unwrap() else { continue };
+            capture += s.elapsed();
+            let s = Instant::now();
+            let (w, h) = fit_even(sw, sh_, SCREEN);
+            scale_nearest(&raw, sw, sh_, w, h, &mut scaled);
+            yuv.from_rgba(&scaled, w, h);
+            prep += s.elapsed();
+            let s = Instant::now();
+            enc.get_or_insert_with(|| crate::encode::H264::new(w, h, 60, 8_000_000, true).unwrap()).encode(&yuv, n == 0).unwrap();
+            encode += s.elapsed();
+            n += 1;
         }
-        let fps = 30.0 / t.elapsed().as_secs_f64();
-        println!("capture + encode: {fps:.1} fps");
-        assert!(fps > 10.0);
+        let n = n.max(1);
+        println!("{} frames ({}): capture {:?}, scale + YUV {:?}, encode {:?} per frame", n, enc.map_or("-", |e| e.which()),
+            capture / n, prep / n, encode / n);
     }
 
     #[test]

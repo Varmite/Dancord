@@ -10,12 +10,13 @@ use std::time::Duration;
 const RATE: u32 = 48_000;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Sfx { Message, Join, Leave, Mute, Unmute, Deafen, Undeafen, Disconnect, StreamStart, StreamStop }
+pub enum Sfx { Message, Mention, Join, Leave, Mute, Unmute, Deafen, Undeafen, Disconnect, StreamStart, StreamStop, ViewerJoin, ViewerLeave }
 
 /// (frequency Hz, seconds) notes, played one after another.
 fn notes(s: Sfx) -> &'static [(f32, f32)] {
     match s {
         Sfx::Message => &[(988.0, 0.07), (1319.0, 0.16)],
+        Sfx::Mention => &[(1319.0, 0.06), (988.0, 0.06), (1319.0, 0.16)], // brighter and busier: someone wants you
         Sfx::Join => &[(659.0, 0.08), (880.0, 0.14)],
         Sfx::Leave => &[(880.0, 0.08), (659.0, 0.14)],
         Sfx::Mute => &[(523.0, 0.06), (392.0, 0.10)],
@@ -26,6 +27,9 @@ fn notes(s: Sfx) -> &'static [(f32, f32)] {
         // going live: a bright rising run up to a held top note; stopping: the same falling away
         Sfx::StreamStart => &[(587.0, 0.05), (784.0, 0.05), (988.0, 0.05), (1175.0, 0.18)],
         Sfx::StreamStop => &[(1175.0, 0.05), (988.0, 0.05), (784.0, 0.05), (587.0, 0.16)],
+        // someone started or stopped watching your stream: short, high and quiet beside the go-live run
+        Sfx::ViewerJoin => &[(1568.0, 0.05), (2093.0, 0.10)],
+        Sfx::ViewerLeave => &[(2093.0, 0.05), (1568.0, 0.10)],
     }
 }
 
