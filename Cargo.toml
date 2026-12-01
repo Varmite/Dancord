@@ -9,6 +9,7 @@ base64 = "0.23.1"
 chacha20poly1305 = "0.10.1"
 cpal = "0.18.2" # the microphone directly: rodio's wrapper quits on harmless driver hiccups
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
+emojis = "0.9.1" # :smile: -> 😄: the emoji shortcodes Discord uses (GitHub's gemoji names)
 flate2 = "1.1.11" # gateway zlib-stream: READY shrinks ~5x
 eframe = { version = "0.37.0", default-features = false, features = ["glow", "default_fonts", "accesskit", "wayland", "x11", "links", "clipboard"] }
 egui_extras = { version = "0.37.0", features = ["http", "image", "gif", "webp"] }
@@ -52,3 +53,4 @@ embed-resource = "3.0.12"
 windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_Media_MediaFoundation", "Win32_System_Com", "Win32_System_Ole",
     "Win32_System_Variant", "Win32_Media_Audio", "Win32_System_Com_StructuredStorage", "Win32_System_Threading", "Win32_Security"] }
 windows-core = "0.62.2"
+tray-icon = { version = "0.27.0", default-features = false } # the tray icon: Dancord keeps running (and calling) when closed

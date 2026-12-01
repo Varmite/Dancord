@@ -6,9 +6,12 @@ mod dave;
 mod encode;
 #[cfg(windows)]
 mod loopback;
+#[cfg(windows)]
+mod tray;
 mod discord;
 mod logo;
 mod plugins;
+mod shortcodes;
 mod sound;
 mod update;
 mod video;
@@ -129,6 +132,9 @@ struct App {
     msgs: HashMap<String, Vec<Msg>>,
     input: String,
     picker: Option<Picker>,
+    tray: Option<Box<dyn std::any::Any>>, // the tray icon (Windows), kept alive while the app runs
+    rang: bool, // an incoming call was ringing last pass: one appearing brings a hidden window back
+    emoji_pick: usize, // which :name: suggestion is highlighted (up and down change it)
     gif_query: String,
     gifs: Vec<discord::Gif>,
     playing: Option<voice::Playing>,
@@ -164,12 +170,14 @@ impl App {
             ring_on_join: false, call: None, incoming: None, voice_flags: HashMap::new(), sharing: None, watching: None, pending_watch: None,
             stream_frame: Arc::default(), stream_tex: None, reply_to: None, editing: None, typing: HashMap::new(),
             typing_sent: std::time::Instant::now() - Duration::from_secs(60), history_done: Default::default(), scrolled_back: HashSet::new(), loading_older: None, menu: None, profile: None, settings_tab: 0, devices: None, zoom_draft: None, dm_filter: String::new(),
-            guilds: Vec::new(), guild: 0, channel: None, msgs: HashMap::new(), input: String::new(), picker: None, gif_query: String::new(), gifs: Vec::new(), playing: None, video: None, sounds: Default::default(), last_channel: HashMap::new(), unread: HashSet::new(), mentions: HashMap::new(), ctx_menu: None,
+            guilds: Vec::new(), guild: 0, channel: None, msgs: HashMap::new(), input: String::new(), picker: None, tray: None, rang: false, emoji_pick: 0, gif_query: String::new(), gifs: Vec::new(), playing: None, video: None, sounds: Default::default(), last_channel: HashMap::new(), unread: HashSet::new(), mentions: HashMap::new(), ctx_menu: None,
             email: String::new(), password: String::new(), mfa_ticket: None, mfa_code: String::new(),
             qr: None, qr_user: String::new(), qr_stop: Arc::default(),
             logo: ctx.load_texture("logo", egui::ColorImage::from_rgba_unmultiplied([128, 128], &logo::logo_rgba(128)), Default::default()) };
         ctx.set_zoom_factor(app.settings.zoom);
         match token { Some(t) => app.login(t), None => app.start_qr() }
+        #[cfg(windows)]
+        { app.tray = tray::install(&ctx).map(|t| Box::new(t) as Box<dyn std::any::Any>); }
         if cfg!(windows) && !cfg!(debug_assertions) { update::check(false, app.tx.clone(), ctx.clone()); } // installers are Windows-only; dev builds stay put
         app
     }
@@ -540,7 +548,10 @@ impl App {
                         ui.vertical(|ui| {
                             ui.add(egui::Image::new(&self.tile_tex[&id]).max_width(w).maintain_aspect_ratio(true).corner_radius(8));
                             ui.add_space(2.0);
-                            ui.label(RichText::new(if id == me { format!("{name} (you)") } else { name }).size(13.0).color(TEXT));
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(if id == me { format!("{name} (you)") } else { name }).size(13.0).color(TEXT));
+                                if let Some(f) = self.call_flags(&id.to_string()) { voice_icons(ui, f); }
+                            });
                         });
                     }
                 });
@@ -617,6 +628,7 @@ impl App {
                     let live = self.voice_flags.get(&id).is_some_and(|f| f.streaming);
                     let tip = if live && id != self.me_id { format!("{name} — click to watch their stream") } else { name.clone() };
                     let r = avatar(ui, &name, &pic, 28.0, None, SIDEBAR).on_hover_text(tip);
+                    if let Some(f) = self.voice_flags.get(&id).copied() { voice_badge(ui, r.rect, f, SIDEBAR); }
                     if speaking.get(&id).is_some_and(|t| t.elapsed() < Duration::from_millis(300)) {
                         ui.painter().circle_stroke(r.rect.center(), 15.5, Stroke::new(2.0, ONLINE)); // talking
                     }
@@ -670,6 +682,11 @@ impl App {
         if let (Some(user), Some((guild, channel))) = (c.watch, self.joining.clone()) { self.watch(guild, channel, &user); }
         if c.leave { self.leave_call(); }
         if let Some((id, pos)) = c.menu { self.ctx_menu = Some(CtxMenu { target: Target::User { id }, pos, confirm: false }); }
+    }
+
+    /// Someone's muted / deafened state while they're in a voice channel or call we know of (otherwise nothing to show).
+    fn call_flags(&self, id: &str) -> Option<discord::VoiceFlags> {
+        self.in_voice.values().any(|p| p.iter().any(|u| u == id)).then(|| self.voice_flags.get(id).copied()).flatten()
     }
 
     /// How loud we play someone in calls: their User Volume, or nothing if we muted them.
@@ -848,7 +865,7 @@ impl App {
         if let Some(i) = switch { self.switch_guild(i); }
         let current = self.guilds.get(self.guild).and_then(|g| g.channels.iter().find(|c| Some(&c.id) == self.channel.as_ref()));
         let channel_name = current.map(|c| c.name.clone());
-        let group = current.filter(|c| self.guild == 0 && !c.members.is_empty()).map(|c| c.members.clone()); // group DM: who's in it
+        let group = current.filter(|c| self.guild == 0 && !c.members.is_empty()).map(|c| (c.members.clone(), c.owner.clone())); // group DM: who's in it, and whose it is
         let header_icon = current.filter(|_| self.guild == 0).map(|c| (c.icon.clone(), c.user_id.clone())); // DMs sit in slot 0
         let speaking = self.call.as_ref().map(|c| c.speaking.lock().unwrap().clone()).unwrap_or_default(); // for the green rings
         let presence = &self.presence;
@@ -926,8 +943,7 @@ impl App {
                                         ui.painter().circle_stroke(a.rect.center(), 13.5, Stroke::new(2.0, ONLINE)); // talking
                                     }
                                     rich_text(ui, &name, 14.0, false, |t| RichText::new(t).size(14.0).color(CHANNEL));
-                                    if flags.deaf { ui.label(RichText::new("🔇").small().color(MUTED)); }
-                                    else if flags.muted { ui.label(RichText::new("🎙̸").small().color(MUTED)).on_hover_text("Muted"); }
+                                    voice_icons(ui, flags);
                                     if flags.video { ui.label(RichText::new("🎥").small().color(MUTED)).on_hover_text("Camera on"); }
                                     if flags.streaming {
                                         let (b, _) = ui.allocate_exact_size(vec2(32.0, 14.0), Sense::hover());
@@ -1063,6 +1079,8 @@ impl App {
                                     avatar(ui, name, pic, 32.0, Some(status), SIDEBAR);
                                     let c = if status == "offline" { MUTED } else { color.unwrap_or(CHANNEL) };
                                     rich_text(ui, name, 15.0, false, |t| RichText::new(t).size(15.0).color(c));
+                                    if *id == g.owner { crown(ui, "Server Owner"); }
+                                    if let Some(f) = self.call_flags(id) { voice_icons(ui, f); }
                                 }).response;
                                 let r = ui.interact(r.rect, ui.scope_id().with(("server-member", id)), Sense::click());
                                 if r.clicked() { profile_click = Some(id.clone()); }
@@ -1075,7 +1093,7 @@ impl App {
                 });
             });
         }
-        if let (Some(others), true) = (&group, self.show_members) {
+        if let (Some((others, owner)), true) = (&group, self.show_members) {
             Panel::right("members").resizable(false).exact_size(240.0).frame(Frame::new().fill(SIDEBAR).inner_margin(Margin::symmetric(8, 16))).show(ui, |ui| {
                 ui.label(RichText::new(format!("Members — {}", others.len() + 1)).size(12.0).strong().color(MUTED));
                 ui.add_space(4.0);
@@ -1085,6 +1103,8 @@ impl App {
                         let r = ui.horizontal(|ui| {
                             avatar(ui, &name, &pic, 32.0, Some(status_of(id).unwrap_or("offline")), SIDEBAR);
                             rich_text(ui, &name, 15.0, false, |t| RichText::new(t).size(15.0).color(CHANNEL));
+                            if id == owner { crown(ui, "Group Owner"); }
+                            if let Some(f) = self.call_flags(id) { voice_icons(ui, f); }
                         }).response;
                         let r = ui.interact(r.rect, ui.scope_id().with(("member", id)), Sense::click());
                         if r.clicked() { profile_click = Some(id.clone()); }
@@ -1122,11 +1142,24 @@ impl App {
                         }
                     });
                 }
-                Frame::new().fill(INPUT).stroke(Stroke::new(1.0, CARD_EDGE)).corner_radius(8).inner_margin(Margin::symmetric(14, 15)).show(ui, |ui| ui.horizontal(|ui| {
+                // typing `:smi`: the emoji whose names start that way, above the box (Tab or Enter picks, up and down move)
+                let id = composer_id();
+                let customs: Vec<(&str, &str)> = self.guilds.get(self.guild).filter(|_| self.guild != 0).map_or_else(Vec::new,
+                    |g| g.emojis.iter().map(|e| (e.name.as_str(), e.code.as_str())).collect());
+                let suggest = shortcodes::suggest(&self.input, &customs, 8);
+                let mut chosen = None;
+                if let Some((_, list)) = &suggest {
+                    let focused = ui.memory(|m| m.has_focus(id));
+                    if focused && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown)) { self.emoji_pick = (self.emoji_pick + 1) % list.len(); }
+                    if focused && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp)) { self.emoji_pick = (self.emoji_pick + list.len() - 1) % list.len(); }
+                    self.emoji_pick = self.emoji_pick.min(list.len() - 1);
+                    if focused && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Tab) || i.consume_key(Modifiers::NONE, Key::Enter)) { chosen = Some(self.emoji_pick); }
+                } else { self.emoji_pick = 0; }
+                if let (Some(i), Some((at, list))) = (chosen, &suggest) { complete_emoji(&mut self.input, &mut self.emoji_pick, ui.ctx(), *at, &list[i].insert); } // before the box draws
+                let composer = Frame::new().fill(INPUT).stroke(Stroke::new(1.0, CARD_EDGE)).corner_radius(8).inner_margin(Margin::symmetric(14, 15)).show(ui, |ui| ui.horizontal(|ui| {
                     if ui.add(egui::Button::new(RichText::new("+").size(24.0).color(CHANNEL)).frame(false)).on_hover_text("Upload a File").clicked() {
                         if let Some(picked) = rfd::FileDialog::new().pick_files() { files = picked; }
                     }
-                    let id = composer_id();
                     let send = ui.memory(|m| m.has_focus(id)) && ui.input(|i| i.key_pressed(Key::Enter) && !i.modifiers.shift);
                     if send { ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)); } // Shift+Enter still makes a new line
                     let text_w = ui.available_width() - 90.0;
@@ -1148,7 +1181,7 @@ impl App {
                         }
                     }
                     if send {
-                        let mut text = std::mem::take(&mut self.input).trim_end().to_owned();
+                        let mut text = shortcodes::expand(std::mem::take(&mut self.input).trim_end(), &customs); // :smile: -> 😄
                         if self.settings.clear_urls { text = plugins::clear_urls(&text); }
                         let (token, tx, ctx) = (self.token.clone().unwrap(), self.tx.clone(), self.ctx.clone());
                         if let Some(msg) = self.editing.take() {
@@ -1157,13 +1190,39 @@ impl App {
                             discord::send_message(token, ch.clone(), text, self.reply_to.take().map(|r| r.0), tx, ctx);
                         }
                     }
-                }));
+                })).response.rect;
+                // the suggestions float just above the box, over the messages (as Discord's do): nothing shifts or jumps
+                if let Some((at, list)) = &suggest {
+                    let mut clicked = None;
+                    egui::Area::new(egui::Id::unique("emoji-suggest")).order(egui::Order::Foreground)
+                        .fixed_pos(composer.left_top() - vec2(0.0, 6.0)).pivot(Align2::LEFT_BOTTOM).show(ui.ctx(), |ui| {
+                            Frame::new().fill(MENU).stroke(Stroke::new(1.0, BORDER)).corner_radius(8).inner_margin(6).show(ui, |ui| {
+                                ui.set_width(composer.width() - 12.0);
+                                field_label(ui, &format!("EMOJI MATCHING :{}", &self.input[*at + 1..]));
+                                for (i, s) in list.iter().enumerate() {
+                                    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::click());
+                                    if i == self.emoji_pick || resp.hovered() { ui.painter().rect_filled(rect, 4.0, SELECTED); }
+                                    let pic = Rect::from_center_size(rect.left_center() + vec2(18.0, 0.0), Vec2::splat(22.0));
+                                    let image = match &s.glyph {
+                                        Some(g) => discord::twemoji(g).map(|png| twemoji_image(g, png)),
+                                        None => self.guilds[self.guild].emojis.iter().find(|e| e.name == s.name).map(|e| egui::Image::new(e.url.clone())),
+                                    };
+                                    if let Some(image) = image { image.paint_at(ui, pic); }
+                                    ui.painter().text(rect.left_center() + vec2(40.0, 0.0), Align2::LEFT_CENTER, format!(":{}:", s.name), FontId::proportional(15.0), TEXT);
+                                    if resp.clicked() { clicked = Some(i); }
+                                }
+                            });
+                        });
+                    if let Some(i) = clicked { complete_emoji(&mut self.input, &mut self.emoji_pick, ui.ctx(), *at, &list[i].insert); }
+                }
                 let typers = self.typers(&ch);
                 ui.add_space(2.0);
                 ui.label(RichText::new(typers).small().color(MUTED)); // always takes a line, so the box doesn't jump
             });
             if !files.is_empty() {
-                let mut text = std::mem::take(&mut self.input);
+                let customs: Vec<(&str, &str)> = self.guilds.get(self.guild).filter(|_| self.guild != 0).map_or_else(Vec::new,
+                    |g| g.emojis.iter().map(|e| (e.name.as_str(), e.code.as_str())).collect());
+                let mut text = shortcodes::expand(&std::mem::take(&mut self.input), &customs);
                 if self.settings.clear_urls { text = plugins::clear_urls(&text); }
                 discord::upload(self.token.clone().unwrap(), ch.clone(), text, files, self.tx.clone(), self.ctx.clone());
             }
@@ -1601,7 +1660,10 @@ impl App {
             Frame::new().inner_margin(Margin { left: 16, right: 16, top: 48, bottom: 16 }).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
-                        rich_text(ui, &p.name, 20.0, false, |t| RichText::new(t).size(20.0).strong().color(TEXT));
+                        ui.horizontal(|ui| {
+                            rich_text(ui, &p.name, 20.0, false, |t| RichText::new(t).size(20.0).strong().color(TEXT));
+                            if let Some(f) = self.call_flags(&p.id) { voice_icons(ui, f); } // in a call, muted or deafened
+                        });
                         let mut handle = format!("@{}", p.username);
                         if !p.pronouns.is_empty() { handle = format!("{handle} · {}", p.pronouns); }
                         ui.label(RichText::new(handle).color(MUTED));
@@ -1781,7 +1843,7 @@ impl App {
         ctx.memory_mut(|m| m.surrender_focus(composer_id())); // typing (and Enter) mustn't reach the chat underneath
         const NAV: [(&str, &[(usize, &str)]); 3] = [
             ("USER SETTINGS", &[(0, "My Account")]),
-            ("APP SETTINGS", &[(1, "Appearance"), (2, "Voice & Video"), (3, "Notifications"), (4, "Privacy & Safety")]),
+            ("APP SETTINGS", &[(1, "Appearance"), (2, "Voice & Video"), (3, "Notifications"), (4, "Privacy & Safety"), (6, "Windows Settings")]),
             ("DANCORD", &[(5, "Plugins")]),
         ];
         let screen = ctx.content_rect();
@@ -1955,6 +2017,8 @@ impl App {
                 }
             }
             3 => switch_row(ui, &mut s.flash, "Flash the Taskbar", "For DMs and messages that @mention you, while Dancord is in the background."),
+            6 => switch_row(ui, &mut s.close_to_tray, "Close to the Tray",
+                "Closing the window keeps Dancord running by the clock, so calls carry on and it still rings. Quit from the tray icon."),
             4 => {
                 switch_row(ui, &mut s.silent_typing, "Hide That I'm Typing", "Others won't see \"… is typing\" for you (Vencord's SilentTyping).");
                 switch_row(ui, &mut s.clear_urls, "Strip Tracking From Links", "ClearURLs: removes utm_*, fbclid, si and similar from links you send.");
@@ -2250,6 +2314,20 @@ fn initials(name: &str) -> String {
         [one] => one.chars().take(2).collect(),
         [a, b, ..] => a.chars().take(1).chain(b.chars().take(1)).collect(),
     }
+}
+
+/// Swaps the typed `:smi` (from `at`) for the picked emoji, then puts the cursor after it and the focus back in the box.
+/// Free (not a method) so it can run while the server's emoji list is still borrowed.
+fn complete_emoji(input: &mut String, pick: &mut usize, ctx: &egui::Context, at: usize, insert: &str) {
+    input.truncate(at);
+    input.push_str(insert);
+    *pick = 0;
+    let id = composer_id();
+    if let Some(mut state) = TextEdit::load_state(ctx, id) {
+        state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(input.chars().count()))));
+        state.store(ctx, id);
+    }
+    ctx.memory_mut(|m| m.request_focus(id));
 }
 
 fn composer_id() -> egui::Id {
@@ -2684,22 +2762,60 @@ fn icon_button(ui: &mut egui::Ui, glyph: &str, off: bool, tip: &str) -> egui::Re
     let p = ui.painter();
     if resp.hovered() { p.rect_filled(rect, 6.0, SELECTED); }
     let color = if off { DELETED } else if resp.hovered() { TEXT } else { CHANNEL };
-    let (c, s) = (rect.center(), Stroke::new(2.0, color));
-    let arc = |r: f32, from: f32, to: f32, at: egui::Pos2| (0..=12).map(|i| { let a = from + (to - from) * i as f32 / 12.0; at + vec2(a.cos(), a.sin()) * r }).collect::<Vec<_>>();
-    match glyph { // the emoji font's mic and headphones look nothing like Discord's: drawn instead
-        "mic" => {
-            p.rect_filled(Rect::from_center_size(c + vec2(0.0, -3.0), vec2(6.0, 11.0)), 3.0, color);
-            p.line(arc(6.0, 0.0, std::f32::consts::PI, c + vec2(0.0, -1.0)), s); // the cradle
-            p.line_segment([c + vec2(0.0, 5.0), c + vec2(0.0, 8.0)], s);
-        }
-        "headset" => {
-            p.line(arc(7.0, std::f32::consts::PI, std::f32::consts::TAU, c + vec2(0.0, 1.0)), s); // the band
-            for dx in [-6.0, 6.0] { p.rect_filled(Rect::from_center_size(c + vec2(dx, 4.0), vec2(4.0, 7.0)), 1.5, color); }
-        }
-        _ => { p.text(c, Align2::CENTER_CENTER, glyph, FontId::proportional(18.0), color); }
+    match glyph {
+        "mic" | "headset" => voice_glyph(p, rect.center(), 1.0, glyph, color),
+        _ => { p.text(rect.center(), Align2::CENTER_CENTER, glyph, FontId::proportional(18.0), color); }
     }
     if off { p.line_segment([rect.left_top() + vec2(8.0, 8.0), rect.right_bottom() - vec2(8.0, 8.0)], Stroke::new(2.0, DELETED)); }
     resp.on_hover_text(tip)
+}
+
+/// Discord's mic or headset, drawn (the emoji font's look nothing like them), centred on `c`; `k` scales it (1: ~18 px).
+fn voice_glyph(p: &egui::Painter, c: egui::Pos2, k: f32, glyph: &str, color: Color32) {
+    let s = Stroke::new(2.0 * k.max(0.6), color);
+    let arc = |r: f32, from: f32, to: f32, at: egui::Pos2| (0..=12).map(|i| { let a = from + (to - from) * i as f32 / 12.0; at + vec2(a.cos(), a.sin()) * r * k }).collect::<Vec<_>>();
+    if glyph == "mic" {
+        p.rect_filled(Rect::from_center_size(c + vec2(0.0, -3.0) * k, vec2(6.0, 11.0) * k), 3.0 * k, color);
+        p.line(arc(6.0, 0.0, std::f32::consts::PI, c + vec2(0.0, -1.0) * k), s); // the cradle
+        p.line_segment([c + vec2(0.0, 5.0) * k, c + vec2(0.0, 8.0) * k], s);
+    } else {
+        p.line(arc(7.0, std::f32::consts::PI, std::f32::consts::TAU, c + vec2(0.0, 1.0) * k), s); // the band
+        for dx in [-6.0, 6.0] { p.rect_filled(Rect::from_center_size(c + vec2(dx, 4.0) * k, vec2(4.0, 7.0) * k), 1.5 * k, color); }
+    }
+}
+
+/// Deafened (a slashed headset) or muted (a slashed mic), red as in Discord, after a name; nothing otherwise.
+fn voice_icons(ui: &mut egui::Ui, flags: discord::VoiceFlags) {
+    let (glyph, tip) = match (flags.deaf, flags.muted) { (true, _) => ("headset", "Deafened"), (_, true) => ("mic", "Muted"), _ => return };
+    let (r, resp) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+    voice_glyph(ui.painter(), r.center(), 0.55, glyph, DELETED);
+    ui.painter().line_segment([r.left_top() + vec2(2.0, 2.0), r.right_bottom() - vec2(2.0, 2.0)], Stroke::new(1.5, DELETED));
+    resp.on_hover_text(tip);
+}
+
+/// A small gold crown by the owner's name (painted, so it doesn't depend on the font having 👑).
+fn crown(ui: &mut egui::Ui, tip: &str) {
+    let (r, resp) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+    let (l, t, w, h) = (r.left() + 1.0, r.top() + 3.0, 12.0, 8.0);
+    let gold = Color32::from_rgb(0xF0, 0xB2, 0x32);
+    let base = t + h * 0.55;
+    ui.painter().rect_filled(Rect::from_min_max(egui::pos2(l, base), egui::pos2(l + w, t + h)), 1.0, gold); // the band
+    for spike in [[egui::pos2(l, t), egui::pos2(l, base), egui::pos2(l + w * 0.4, base)], // three points (each convex on its own)
+        [egui::pos2(l + w * 0.5, t - 1.0), egui::pos2(l + w * 0.25, base), egui::pos2(l + w * 0.75, base)],
+        [egui::pos2(l + w, t), egui::pos2(l + w * 0.6, base), egui::pos2(l + w, base)]] {
+        ui.painter().add(egui::Shape::convex_polygon(spike.to_vec(), gold, Stroke::NONE));
+    }
+    resp.on_hover_text(tip);
+}
+
+/// The same, as a badge on the bottom-right of an avatar (`rect`), ringed in the background colour.
+fn voice_badge(ui: &egui::Ui, rect: Rect, flags: discord::VoiceFlags, ring: Color32) {
+    let glyph = match (flags.deaf, flags.muted) { (true, _) => "headset", (_, true) => "mic", _ => return };
+    let c = rect.right_bottom() - vec2(4.0, 4.0);
+    ui.painter().circle_filled(c, 8.5, ring);
+    ui.painter().circle_filled(c, 7.0, Color32::from_rgb(0x23, 0x24, 0x28));
+    voice_glyph(ui.painter(), c, 0.4, glyph, DELETED);
+    ui.painter().line_segment([c + vec2(-4.0, -4.0), c + vec2(4.0, 4.0)], Stroke::new(1.3, DELETED));
 }
 
 /// Discord's red mention count, centred on `at`, ringed in the background colour so it stands off the icon.
@@ -2783,8 +2899,26 @@ fn draw_qr(ui: &mut egui::Ui, width: usize, dark: &[bool]) {
 }
 
 impl eframe::App for App {
-    fn logic(&mut self, _ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    /// Runs even while the window is closed to the tray (`ui` doesn't): Discord's events, ringing, the tray's requests.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         while let Ok(ev) = self.rx.try_recv() { self.handle(ev); }
+        // ringing: a call coming in, or ours going out with nobody there yet (DM calls)
+        let alone = self.joining.as_ref().is_some_and(|(g, c)| g.is_none() && self.in_voice.get(c).is_none_or(|p| p.iter().all(|u| *u == self.me_id)));
+        self.sounds.ring(if self.incoming.is_some() { Some(true) } else if alone { Some(false) } else { None });
+        let show = |ctx: &egui::Context| {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        };
+        // a call is ringing while we sit in the tray: come back to answer it (an open window is left alone: no stolen focus)
+        if self.incoming.is_some() && !self.rang && ctx.input(|i| i.viewport().visible()) == Some(false) { show(ctx); }
+        self.rang = self.incoming.is_some();
+        #[cfg(windows)]
+        match tray::take() {
+            tray::SHOW => show(ctx),
+            tray::QUIT => { QUITTING.store(true, Ordering::Relaxed); ctx.send_viewport_cmd(egui::ViewportCommand::Close); }
+            _ => {}
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -2796,9 +2930,11 @@ impl eframe::App for App {
         }
         // the open chat counts as read while you can see it
         if let Some(ch) = self.channel.clone().filter(|_| ui.input(|i| i.focused)) { self.unread.remove(&ch); self.mentions.remove(&ch); }
-        // ringing: a call coming in, or ours going out with nobody there yet (DM calls)
-        let alone = self.joining.as_ref().is_some_and(|(g, c)| g.is_none() && self.in_voice.get(c).is_none_or(|p| p.iter().all(|u| *u == self.me_id)));
-        self.sounds.ring(if self.incoming.is_some() { Some(true) } else if alone { Some(false) } else { None });
+        // the window's X closes to the tray (unless that's turned off, there's no tray, or we're really quitting)
+        if ui.ctx().input(|i| i.viewport().close_requested()) && self.settings.close_to_tray && self.tray.is_some() && !QUITTING.load(Ordering::Relaxed) {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
         self.update_bar(ui);
         if self.token.is_some() { self.main_ui(ui) } else { self.login_ui(ui) }
         // the hand over anything clickable, not just egui's own buttons: rows, avatars, menu items, tabs, chips… (text boxes,
@@ -2838,6 +2974,10 @@ impl App {
         if later { self.update = None; }
     }
 }
+
+/// Set when Dancord should really exit (Quit in the tray, or the updater handing over to its installer): the window's
+/// close then isn't turned into "close to the tray".
+pub static QUITTING: AtomicBool = AtomicBool::new(false);
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {

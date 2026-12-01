@@ -21,6 +21,7 @@ pub struct Guild {
     pub channels: Vec<Channel>,
     pub emojis: Vec<Emoji>,
     pub roles: HashMap<String, (String, Option<u32>)>, // role id -> (name, colour): the member list's group headers and name colours
+    pub owner: String, // the owner's user id: a crown by their name in the member list
 }
 
 pub struct Channel {
@@ -30,6 +31,7 @@ pub struct Channel {
     pub user_id: String, // 1:1 DMs: who it's with, for their online status
     pub voice: bool,     // a server voice channel: clicking joins it
     pub members: Vec<String>, // group DMs: the other people's user ids (not us); empty otherwise
+    pub owner: String,        // group DMs: whose group it is; empty otherwise
 }
 
 pub struct Emoji {
@@ -368,7 +370,7 @@ fn parse_guild(v: &Value) -> Option<Guild> {
     chans.sort_by_key(|c| c["position"].as_i64());
     let channels = chans.iter().map(|c| {
         let voice = c["type"].as_u64() == Some(2);
-        Channel { id: s(&c["id"]), name: format!("{} {}", if voice { "🔊" } else { "#" }, s(&c["name"])), icon: String::new(), user_id: String::new(), voice, members: Vec::new() }
+        Channel { id: s(&c["id"]), name: format!("{} {}", if voice { "🔊" } else { "#" }, s(&c["name"])), icon: String::new(), user_id: String::new(), voice, members: Vec::new(), owner: String::new() }
     }).collect();
     let emojis = v["emojis"].as_array().into_iter().flatten().filter(|e| e["available"].as_bool() != Some(false)).map(|e| {
         let (name, id, animated) = (s(&e["name"]), s(&e["id"]), e["animated"].as_bool() == Some(true));
@@ -379,7 +381,8 @@ fn parse_guild(v: &Value) -> Option<Guild> {
         .map_or(String::new(), |h| format!("https://cdn.discordapp.com/icons/{}/{h}.png?size=96", s(&v["id"])));
     let roles = v["roles"].as_array().into_iter().flatten()
         .map(|r| (s(&r["id"]), (s(&r["name"]), r["color"].as_u64().filter(|&c| c != 0).map(|c| c as u32)))).collect();
-    Some(Guild { id: s(&v["id"]), name: name.to_owned(), icon, channels, emojis, roles })
+    let owner = v["owner_id"].as_str().or(v["properties"]["owner_id"].as_str()).unwrap_or_default().to_owned();
+    Some(Guild { id: s(&v["id"]), name: name.to_owned(), icon, channels, emojis, roles, owner })
 }
 
 fn parse_dms(d: &Value) -> Guild {
@@ -399,9 +402,9 @@ fn parse_dms(d: &Value) -> Guild {
             _ => (String::new(), String::new()), // group without an icon: initials
         };
         let members = if c["type"].as_u64() == Some(3) { people.iter().map(|u| s(&u["id"])).collect() } else { Vec::new() };
-        Channel { id: s(&c["id"]), name, icon, user_id, voice: false, members }
+        Channel { id: s(&c["id"]), name, icon, user_id, voice: false, members, owner: s(&c["owner_id"]) }
     }).collect();
-    Guild { id: "@me".into(), name: "Direct Messages".into(), icon: String::new(), channels, emojis: Vec::new(), roles: HashMap::new() }
+    Guild { id: "@me".into(), name: "Direct Messages".into(), icon: String::new(), channels, emojis: Vec::new(), roles: HashMap::new(), owner: String::new() }
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
@@ -999,6 +1002,7 @@ mod tests {
         assert_eq!(g.channels.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["v", "a", "b"]);
         assert!(g.channels[0].voice && g.channels[0].name == "🔊 voice" && !g.channels[1].voice);
         assert!(parse_guild(&json!({"id": "2", "unavailable": true})).is_none());
+        assert_eq!(parse_guild(&json!({"id": "3", "properties": {"name": "P", "owner_id": "42"}})).unwrap().owner, "42");
 
         let dms = parse_dms(&json!({"private_channels": [
             {"id": "old", "last_message_id": "5", "recipients": [{"username": "x"}]},
@@ -1106,8 +1110,9 @@ mod tests {
         assert!(matches!(yt, Some(Media::Embed { title, author, big: Some(b), .. }) if title == "T" && author == "Chan" && matches!(*b, Media::Video { ref thumb, .. } if thumb == "t")));
         let m = parse_msg(&json!({"type": 3, "author": {"username": "v"}, "content": ""}));
         assert_eq!(m.kind, 3);
-        let dms = parse_dms(&json!({"private_channels": [{"id": "g", "type": 3, "recipients": [{"id": "1"}, {"id": "2"}, {"id": "3"}]}]}));
+        let dms = parse_dms(&json!({"private_channels": [{"id": "g", "type": 3, "owner_id": "2", "recipients": [{"id": "1"}, {"id": "2"}, {"id": "3"}]}]}));
         assert_eq!(dms.channels[0].members, ["1", "2", "3"]);
+        assert_eq!(dms.channels[0].owner, "2");
         assert_eq!(call_connect_cmd("5"), r#"{"d":{"channel_id":"5"},"op":13}"#);
     }
 

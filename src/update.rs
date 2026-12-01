@@ -89,6 +89,7 @@ pub fn install(r: Release, progress: Arc<AtomicU32>, tx: Sender<Ev>, ctx: Contex
                 return Err("the download was damaged, try again".into());
             }
             std::process::Command::new(&path).args(["/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CLOSEAPPLICATIONS"]).spawn()?;
+            crate::QUITTING.store(true, std::sync::atomic::Ordering::Relaxed); // really quit, not to the tray
             ctx.send_viewport_cmd(ViewportCommand::Close); // let go of dancord.exe so it can be replaced
             Ok(())
         })();
