@@ -244,6 +244,12 @@ impl App {
                 Some(x) => *x = g,
                 None => self.guilds.push(g),
             },
+            Ev::GuildGone(id) => if let Some(j) = self.guilds.iter().position(|g| g.id == id && g.id != "@me") {
+                self.guilds.remove(j);
+                self.ctx_menu = None; // it may point at a server by its place in the list
+                if self.guild == j { self.guild = 0; self.channel = None; } // we were in it: back to DMs
+                else if self.guild > j { self.guild -= 1; } // the same server, one place up
+            },
             Ev::Users(list) => for (id, name, avatar) in list { self.users.insert(id, (name, avatar)); },
             Ev::Relationships(list) => self.relationships = list.into_iter().collect(),
             Ev::Relationship { id, kind } => match kind {
@@ -1507,6 +1513,7 @@ impl App {
         let mut settled = false; // the volume slider was let go
         // where we stand with them, for Add / Accept / Cancel / Remove Friend (nothing for ourselves or people we blocked)
         let rel = match &target { Target::User { id } if *id != self.me_id => Some(self.relationships.get(id).copied()), _ => None };
+        let owns = matches!(target, Target::Guild(i) if self.guilds.get(i).is_some_and(|g| g.owner == self.me_id));
         let mut pick = None;
         let card = menu_card(&ctx, "ctx-menu", menu.pos, |ui| {
             let mut item = |ui: &mut egui::Ui, label: &str, key: &'static str, danger: bool| if menu_item(ui, label, danger) { pick = Some(key); };
@@ -1533,6 +1540,11 @@ impl App {
                 Target::Guild(_) => {
                     item(ui, "Mark as Read", "read", false);
                     item(ui, if muted { "Unmute Server" } else { "Mute Server" }, "mute", false);
+                    menu_sep(ui);
+                    if !owns { // Discord doesn't let owners leave their own server
+                        menu_sep(ui);
+                        item(ui, if confirm { "Click again to leave" } else { "Leave Server" }, "leave", true);
+                    }
                     menu_sep(ui);
                     item(ui, "Copy Server ID", "copy_id", false);
                 }
@@ -1571,7 +1583,7 @@ impl App {
             return;
         };
         let unfriending = key == "friend_drop" && rel == Some(Some(discord::FRIEND));
-        if (unfriending || key == "close" && matches!(target, Target::Dm { group: true, .. })) && !confirm { // leaving a group or a friendship asks twice
+        if (unfriending || key == "leave" || key == "close" && matches!(target, Target::Dm { group: true, .. })) && !confirm { // leaving a server, group or friendship asks twice
             if let Some(m) = &mut self.ctx_menu { m.confirm = true; }
             return;
         }
@@ -1594,6 +1606,7 @@ impl App {
             }
             ("copy_user", Target::Dm { user: id, .. } | Target::User { id }) => ctx.copy_text(id),
             ("copy_id", Target::Dm { id, .. } | Target::Channel { id, .. }) => ctx.copy_text(id),
+            ("leave", Target::Guild(i)) => if let Some(g) = self.guilds.get(i) { discord::leave_guild(token, g.id.clone(), tx, ctx) },
             ("copy_id", Target::Guild(i)) => if let Some(g) = self.guilds.get(i) { ctx.copy_text(g.id.clone()) },
             ("copy_link", Target::Channel { id, guild, .. }) => ctx.copy_text(format!("https://discord.com/channels/{guild}/{id}")),
             ("message", Target::User { id }) => discord::open_dm(token, id, tx, ctx),

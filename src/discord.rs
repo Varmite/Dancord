@@ -161,6 +161,7 @@ pub enum Ev {
     Typing { channel_id: String, user_id: String },
     React { channel_id: String, message_id: String, user_id: String, reaction: Reaction, add: bool },
     Pins(String, Result<Vec<Msg>, String>), // a channel's pinned messages, newest first, or why they couldn't load
+    GuildGone(String), // we left a server, or were kicked or banned from it (not: it went down for a while)
 }
 
 pub type Ws = tungstenite::WebSocket<MaybeTlsStream<std::net::TcpStream>>;
@@ -665,6 +666,8 @@ fn session(token: &str, tx: &Sender<Ev>, ctx: &Context, cmds: &std::sync::mpsc::
                         guild_voice(d, &send);
                         if let Some(g) = parse_guild(d) { send(Ev::Guild(g)) }
                     }
+                    // a server only down for a while also sends this, with "unavailable": it comes back with GUILD_CREATE
+                    Some("GUILD_DELETE") => if d["unavailable"].as_bool() != Some(true) { send(Ev::GuildGone(s(&d["id"]))) },
                     Some("PRESENCE_UPDATE") => if let Some((id, st)) = presence(d) { send(Ev::Presence(id, st)) },
                     Some("VOICE_STATE_UPDATE") => send(voice_state(d)),
                     Some("VOICE_SERVER_UPDATE") => send(Ev::VoiceServer {
@@ -747,6 +750,11 @@ pub fn delete_message(token: String, channel: String, id: String, tx: Sender<Ev>
 /// Closes a DM, or leaves a group DM.
 pub fn close_channel(token: String, channel: String, tx: Sender<Ev>, ctx: Context) {
     rest(token, "DELETE", format!("/channels/{channel}"), None, "Couldn't leave", tx, ctx);
+}
+
+/// Leaves a server. Discord answers with GUILD_DELETE, which takes it out of the list.
+pub fn leave_guild(token: String, guild: String, tx: Sender<Ev>, ctx: Context) {
+    rest(token, "DELETE", format!("/users/@me/guilds/{guild}"), None, "Couldn't leave the server", tx, ctx);
 }
 
 /// Pins a message to its channel.

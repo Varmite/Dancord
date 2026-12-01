@@ -1068,7 +1068,10 @@ impl VideoIn {
             diag(sh, &format!("video from {ssrc}: rtp header {:02x?} extension {:02x?} payload starts {:02x?}",
                 &pkt[..header_len], &plain[..skip.min(plain.len())], &plain[skip.min(plain.len())..(skip + 4).min(plain.len())]));
         }
-        depacketize(plain.get(skip..)?, &mut self.frame);
+        // RTP padding (the P bit), as for audio: the official client pads packets, and sends padding-only ones to probe
+        // bandwidth; left in, those bytes end up inside the frame and break its DAVE trailer and the decoder
+        let pad = if pkt[0] & 0x20 != 0 { plain.last().copied().unwrap_or(0) as usize } else { 0 };
+        depacketize(plain.get(skip..plain.len().saturating_sub(pad)).unwrap_or_default(), &mut self.frame);
         if pkt[1] & 0x80 == 0 { return None; } // more of this frame to come
         let whole = std::mem::take(&mut self.frame);
         self.c[1] += 1;
@@ -1393,6 +1396,29 @@ mod tests {
         sock.connect(sock.local_addr().unwrap()).unwrap();
         video.ask_for_keyframe(&sock, &tr, 5, 77);
         assert_eq!(video.c[7], 1); // one PLI out
+
+        // the official client's way: padded packets (P bit), and a padding-only one in front (bandwidth probing)
+        let mut enc = Encoder::with_api_config(openh264::OpenH264API::from_source(), EncoderConfig::new().usage_type(UsageType::CameraVideoRealTime)).unwrap();
+        let annexb = enc.encode(&YUVBuffer::from_rgb_source(RgbaSliceU8::new(&rgba, (w, h)))).unwrap().to_vec();
+        let mut seq = 100u16;
+        let packets = video_rtp(&sh.dave.lock().unwrap().encrypt_h264(&annexb).unwrap(), &mut seq, 9000, 77, &tr);
+        let repad = |p: &[u8], seq: u16, marker: bool, keep_payload: bool| {
+            let hl = 12 + 4 * (p[0] & 0x0f) as usize + if p[0] & 0x10 != 0 { 4 } else { 0 };
+            let skip = if p[0] & 0x10 != 0 { 4 * u16::from_be_bytes([p[hl - 2], p[hl - 1]]) as usize } else { 0 };
+            let mut plain = tr.open(p, hl).unwrap();
+            if !keep_payload { plain.truncate(skip); } // extension only: nothing but padding follows
+            plain.extend([0, 0, 0, 4]); // 4 bytes of padding, the last one saying so
+            let mut head = p[..hl].to_vec();
+            head[0] |= 0x20;
+            head[1] = if marker { head[1] | 0x80 } else { head[1] & 0x7f };
+            head[2..4].copy_from_slice(&seq.to_be_bytes());
+            tr.seal(&head, &plain).unwrap()
+        };
+        let mut sent = vec![repad(&packets[0], 99, false, false)]; // the probe, just before the frame
+        for (i, p) in packets.iter().enumerate() { sent.push(repad(p, 100 + i as u16, i + 1 == packets.len(), true)); }
+        let mut video = VideoIn::new().unwrap();
+        let pictures: Vec<_> = sent.iter().filter_map(|p| video.packet(p, &tr, &sh)).collect();
+        assert_eq!((pictures.len(), video.c[3], video.c[4]), (1, 0, 0)); // a picture; no DAVE or decoder failures
     }
 
     /// The whole screen-share path minus the network: encode, DAVE, RTP and back, then decode.
