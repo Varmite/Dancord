@@ -2,6 +2,7 @@
 
 use eframe::egui::Context;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
@@ -19,6 +20,7 @@ pub struct Guild {
     pub icon: String, // CDN URL, empty if the server has none
     pub channels: Vec<Channel>,
     pub emojis: Vec<Emoji>,
+    pub roles: HashMap<String, (String, Option<u32>)>, // role id -> (name, colour): the member list's group headers and name colours
 }
 
 pub struct Channel {
@@ -131,6 +133,7 @@ pub enum Ev {
     Update(crate::update::Release), // a newer Dancord is on GitHub
     UpdateNote(String), // how a Check for Updates went, for the settings page
     Sound(crate::sound::Sfx), // a call thread wants a sound played (someone started watching our stream)
+    MemberList { guild_id: String, ops: Vec<ListOp> }, // changes to a server's member list (GUILD_MEMBER_LIST_UPDATE)
     AuthFailed,
     Token(String),              // a login method produced a token
     Mfa(String),                // email login needs a 2FA code; holds the ticket
@@ -374,7 +377,9 @@ fn parse_guild(v: &Value) -> Option<Guild> {
     }).collect();
     let icon = v["icon"].as_str().or(v["properties"]["icon"].as_str())
         .map_or(String::new(), |h| format!("https://cdn.discordapp.com/icons/{}/{h}.png?size=96", s(&v["id"])));
-    Some(Guild { id: s(&v["id"]), name: name.to_owned(), icon, channels, emojis })
+    let roles = v["roles"].as_array().into_iter().flatten()
+        .map(|r| (s(&r["id"]), (s(&r["name"]), r["color"].as_u64().filter(|&c| c != 0).map(|c| c as u32)))).collect();
+    Some(Guild { id: s(&v["id"]), name: name.to_owned(), icon, channels, emojis, roles })
 }
 
 fn parse_dms(d: &Value) -> Guild {
@@ -396,7 +401,7 @@ fn parse_dms(d: &Value) -> Guild {
         let members = if c["type"].as_u64() == Some(3) { people.iter().map(|u| s(&u["id"])).collect() } else { Vec::new() };
         Channel { id: s(&c["id"]), name, icon, user_id, voice: false, members }
     }).collect();
-    Guild { id: "@me".into(), name: "Direct Messages".into(), icon: String::new(), channels, emojis: Vec::new() }
+    Guild { id: "@me".into(), name: "Direct Messages".into(), icon: String::new(), channels, emojis: Vec::new(), roles: HashMap::new() }
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
@@ -425,6 +430,67 @@ pub fn stream_key(guild: Option<&str>, channel: &str, user: &str) -> String {
 pub fn stream_create_cmds(guild: Option<&str>, channel: &str, key: &str) -> [String; 2] {
     [json!({"op": 18, "d": {"type": if guild.is_some() { "guild" } else { "call" }, "guild_id": guild, "channel_id": channel, "preferred_region": null}}).to_string(),
      json!({"op": 22, "d": {"stream_key": key, "paused": false}}).to_string()]
+}
+
+/// One row of a server's member list as Discord sends it: a group's header (a role shown apart, Online, Offline) or a member.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ListItem {
+    Group { id: String, count: u64 },
+    Member { id: String, name: String, avatar: String, status: String },
+}
+
+/// A change to a member list, at positions counted from the top of the whole list.
+#[derive(Debug, PartialEq)]
+pub enum ListOp {
+    Sync(usize, Vec<ListItem>), // the rows from here on, as they are now
+    Insert(usize, ListItem),
+    Update(usize, ListItem),
+    Delete(usize),
+}
+
+fn list_item(v: &Value) -> Option<ListItem> {
+    if let Some(g) = v.get("group") { return Some(ListItem::Group { id: s(&g["id"]), count: g["count"].as_u64().unwrap_or(0) }); }
+    let m = v.get("member")?;
+    let u = &m["user"];
+    Some(ListItem::Member { id: s(&u["id"]), name: m["nick"].as_str().map_or_else(|| user_name(u), str::to_owned), avatar: avatar_url(u),
+        status: m["presence"]["status"].as_str().unwrap_or("offline").to_owned() })
+}
+
+/// GUILD_MEMBER_LIST_UPDATE's operations, as ListOps (INVALIDATE, Discord dropping rows we no longer subscribe to, is left out).
+fn list_ops(d: &Value) -> Vec<ListOp> {
+    d["ops"].as_array().into_iter().flatten().filter_map(|op| {
+        let at = op["index"].as_u64().map(|i| i as usize);
+        match op["op"].as_str()? {
+            "SYNC" => Some(ListOp::Sync(op["range"][0].as_u64()? as usize, op["items"].as_array()?.iter().filter_map(list_item).collect())),
+            "INSERT" => Some(ListOp::Insert(at?, list_item(&op["item"])?)),
+            "UPDATE" => Some(ListOp::Update(at?, list_item(&op["item"])?)),
+            "DELETE" => Some(ListOp::Delete(at?)),
+            _ => None,
+        }
+    }).collect()
+}
+
+/// Applies member-list changes to our copy of it.
+pub fn apply_list_ops(list: &mut Vec<ListItem>, ops: Vec<ListOp>) {
+    for op in ops {
+        match op {
+            ListOp::Sync(start, items) => {
+                if list.len() < start + items.len() { list.resize(start + items.len(), ListItem::Group { id: String::new(), count: 0 }); }
+                list.splice(start..start + items.len(), items);
+            }
+            ListOp::Insert(i, item) => list.insert(i.min(list.len()), item),
+            ListOp::Update(i, item) => if let Some(slot) = list.get_mut(i) { *slot = item },
+            ListOp::Delete(i) => if i < list.len() { list.remove(i); },
+        }
+    }
+}
+
+/// Op 37: watch the member list `channel` shows (its permissions decide who's in it), its first 300 rows, as Discord's
+/// client does when a server channel opens; the rows arrive as GUILD_MEMBER_LIST_UPDATE.
+// shortcut: only the first 300 rows (groups and members); ask for further ranges on scrolling if big servers need them.
+pub fn member_list_cmd(guild: &str, channel: &str) -> String {
+    json!({"op": 37, "d": {"subscriptions": {guild: {"typing": true, "activities": true, "threads": true,
+        "channels": {channel: [[0, 99], [100, 199], [200, 299]]}}}}}).to_string()
 }
 
 /// Op 13: "is there a call in this DM?"; answered with CALL_CREATE if there is.
@@ -613,6 +679,7 @@ fn session(token: &str, tx: &Sender<Ev>, ctx: &Context, cmds: &std::sync::mpsc::
                         if let Some(t) = d["type"].as_u64() { send(Ev::Relationship { id: s(&d["id"]), kind: Some(t as u8) }); }
                     }
                     Some("RELATIONSHIP_REMOVE") => send(Ev::Relationship { id: s(&d["id"]), kind: None }),
+                    Some("GUILD_MEMBER_LIST_UPDATE") => send(Ev::MemberList { guild_id: s(&d["guild_id"]), ops: list_ops(d) }),
                     Some(t @ ("MESSAGE_REACTION_ADD" | "MESSAGE_REACTION_REMOVE")) => send(Ev::React {
                         channel_id: s(&d["channel_id"]), message_id: s(&d["message_id"]), user_id: s(&d["user_id"]),
                         reaction: reaction_of(&d["emoji"]), add: t == "MESSAGE_REACTION_ADD" }),
@@ -985,6 +1052,32 @@ mod tests {
         assert_eq!((m.reactions[1].key.as_str(), m.reactions[1].emoji.as_str()), ("pog:77", ":pog:"));
         assert_eq!(percent("👍"), "%F0%9F%91%8D");
         assert_eq!(percent("pog:77"), "pog:77");
+    }
+
+    #[test]
+    fn member_list_updates() {
+        let member = |id: &str, status: &str| json!({"member": {"user": {"id": id, "username": format!("u{id}")}, "presence": {"status": status}}});
+        let d = json!({"guild_id": "g", "ops": [
+            {"op": "SYNC", "range": [0, 99], "items": [{"group": {"id": "online", "count": 2}}, member("1", "online"), member("2", "dnd"),
+                {"group": {"id": "offline", "count": 1}}, member("3", "offline")]},
+            {"op": "INSERT", "index": 3, "item": member("4", "idle")},
+            {"op": "UPDATE", "index": 0, "item": {"group": {"id": "online", "count": 3}}},
+            {"op": "DELETE", "index": 5},
+            {"op": "INVALIDATE", "range": [100, 199]}]});
+        let ops = list_ops(&d);
+        assert_eq!(ops.len(), 4); // INVALIDATE left out
+        let mut list = Vec::new();
+        apply_list_ops(&mut list, ops);
+        let ids: Vec<String> = list.iter().map(|i| match i { ListItem::Group { id, count } => format!("{id}:{count}"), ListItem::Member { id, .. } => id.clone() }).collect();
+        assert_eq!(ids, ["online:3", "1", "2", "4", "offline:1"]); // 4 put in, 3 taken out
+        assert!(matches!(&list[2], ListItem::Member { name, status, .. } if name == "u2" && status == "dnd"));
+        let nick = list_item(&json!({"member": {"nick": "Nick", "user": {"id": "9", "username": "real"}}})).unwrap();
+        assert!(matches!(nick, ListItem::Member { name, status, .. } if name == "Nick" && status == "offline"));
+        // a later SYNC further down grows the list; one at the top replaces in place
+        apply_list_ops(&mut list, vec![ListOp::Sync(6, vec![ListItem::Group { id: "x".into(), count: 0 }])]);
+        assert_eq!(list.len(), 7);
+        apply_list_ops(&mut list, vec![ListOp::Delete(99), ListOp::Update(99, ListItem::Group { id: "y".into(), count: 0 })]); // out of range: ignored
+        assert_eq!(list.len(), 7);
     }
 
     #[test]

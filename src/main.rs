@@ -77,7 +77,8 @@ struct App {
     nitro: bool,
     settings: plugins::Settings,
     show_settings: bool,
-    show_members: bool, // the group DM member list on the right
+    show_members: bool, // the member list on the right (group DMs and servers)
+    member_lists: HashMap<String, Vec<discord::ListItem>>, // server id -> its member list, as far as Discord has sent it
     relationships: HashMap<String, u8>, // user id -> discord::FRIEND / INCOMING / OUTGOING (2: blocked)
     friends_tab: usize,                 // the Friends page: Online, All, Pending, Add Friend
     friend_name: String,                // the Add Friend box
@@ -158,7 +159,7 @@ impl App {
             .or_else(|| std::fs::read_to_string(token_path()?).ok())
             .map(|t| t.trim().to_owned()).filter(|t| !t.is_empty());
         let mut app = App { ctx: ctx.clone(), tx, rx, token: None, token_input: String::new(), me: String::new(), me_avatar: String::new(), me_id: String::new(), presence: HashMap::new(), nitro: false,
-            settings: plugins::Settings::load(settings_path()), show_settings: false, show_members: true, relationships: HashMap::new(), friends_tab: 0, friend_name: String::new(), friend_result: None, unfriend: None, update: None, updating: None, update_note: None, camera_sent: false, tile_tex: HashMap::new(), go_live: None, share: Default::default(), viewer: None, status: String::new(),
+            settings: plugins::Settings::load(settings_path()), show_settings: false, show_members: true, member_lists: HashMap::new(), relationships: HashMap::new(), friends_tab: 0, friend_name: String::new(), friend_result: None, unfriend: None, update: None, updating: None, update_note: None, camera_sent: false, tile_tex: HashMap::new(), go_live: None, share: Default::default(), viewer: None, status: String::new(),
             gw: None, users: HashMap::new(), in_voice: HashMap::new(), joining: None, voice_session: None, voice_server: None,
             ring_on_join: false, call: None, incoming: None, voice_flags: HashMap::new(), sharing: None, watching: None, pending_watch: None,
             stream_frame: Arc::default(), stream_tex: None, reply_to: None, editing: None, typing: HashMap::new(),
@@ -352,6 +353,7 @@ impl App {
             Ev::Update(r) => self.update = Some(r),
             Ev::UpdateNote(n) => self.update_note = Some(n),
             Ev::Sound(s) => self.sounds.play(s),
+            Ev::MemberList { guild_id, ops } => discord::apply_list_ops(self.member_lists.entry(guild_id).or_default(), ops),
             Ev::Status(s) => { log(&s); self.status = s; }
             Ev::Log(s) => log(&s),
             Ev::AuthFailed => {
@@ -699,6 +701,10 @@ impl App {
             discord::fetch_history(self.token.clone().unwrap(), id.clone(), self.tx.clone(), self.ctx.clone());
         }
         if self.guild == 0 { self.gateway(discord::call_connect_cmd(&id)); } // learn about a call running there
+        else if let Some(g) = self.guilds.get(self.guild).map(|g| g.id.clone()) { // a server channel: who can see it, on the right
+            self.member_lists.remove(&g); // each channel has its own list: start this one afresh
+            self.gateway(discord::member_list_cmd(&g, &id));
+        }
         if let Some(g) = self.guilds.get(self.guild) { self.last_channel.insert(g.id.clone(), id.clone()); }
         self.channel = Some(id);
     }
@@ -988,6 +994,13 @@ impl App {
                     }
                     None => rich_text(ui, name, 16.0, false, |t| RichText::new(t).strong().size(16.0).color(TEXT)),
                 }
+                if self.channel.is_some() && self.guild != 0 { // servers: the member list, on and off
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if icon_button(ui, "👥", false, if self.show_members { "Hide Member List" } else { "Show Member List" }).clicked() {
+                            self.show_members = !self.show_members;
+                        }
+                    });
+                }
                 // DMs: start (or join) a call
                 if let (Some(ch), true) = (&self.channel, self.guild == 0) {
                     let here = self.joining.as_ref().is_some_and(|(_, c)| c == ch);
@@ -1021,6 +1034,46 @@ impl App {
                 Some(false) => self.incoming = None,
                 None => {}
             }
+        }
+        // a server's member list, as Discord lays it out: role groups shown apart, then Online, then Offline
+        let server = self.guilds.get(self.guild).filter(|_| self.guild != 0 && self.channel.is_some() && self.show_members);
+        if let Some(g) = server {
+            let list = self.member_lists.get(&g.id).map_or(&[][..], |l| l.as_slice());
+            Panel::right("server-members").resizable(false).exact_size(240.0).frame(Frame::new().fill(SIDEBAR).inner_margin(Margin::symmetric(8, 16))).show(ui, |ui| {
+                if list.is_empty() { ui.label(RichText::new("Loading members…").size(13.0).color(MUTED)); return; }
+                ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                    let mut color = None; // the group's role colour, for its members' names
+                    for item in list {
+                        match item {
+                            discord::ListItem::Group { id, count } if !id.is_empty() => {
+                                let (name, c) = match id.as_str() {
+                                    "online" => ("Online".to_owned(), None),
+                                    "offline" => ("Offline".to_owned(), None),
+                                    _ => g.roles.get(id).cloned().unwrap_or_else(|| ("Members".into(), None)),
+                                };
+                                color = c.map(|c| Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8));
+                                ui.add_space(10.0);
+                                ui.label(RichText::new(format!("{} — {count}", name.to_uppercase())).size(12.0).strong().color(MUTED));
+                                ui.add_space(2.0);
+                            }
+                            discord::ListItem::Group { .. } => {} // a row not sent yet
+                            discord::ListItem::Member { id, name, avatar: pic, status } => {
+                                let r = ui.horizontal(|ui| {
+                                    ui.set_min_height(42.0);
+                                    avatar(ui, name, pic, 32.0, Some(status), SIDEBAR);
+                                    let c = if status == "offline" { MUTED } else { color.unwrap_or(CHANNEL) };
+                                    rich_text(ui, name, 15.0, false, |t| RichText::new(t).size(15.0).color(c));
+                                }).response;
+                                let r = ui.interact(r.rect, ui.scope_id().with(("server-member", id)), Sense::click());
+                                if r.clicked() { profile_click = Some(id.clone()); }
+                                if r.secondary_clicked() {
+                                    menu_open = Some(CtxMenu { target: Target::User { id: id.clone() }, pos: r.interact_pointer_pos().unwrap_or(r.rect.center()), confirm: false });
+                                }
+                            }
+                        }
+                    }
+                });
+            });
         }
         if let (Some(others), true) = (&group, self.show_members) {
             Panel::right("members").resizable(false).exact_size(240.0).frame(Frame::new().fill(SIDEBAR).inner_margin(Margin::symmetric(8, 16))).show(ui, |ui| {
