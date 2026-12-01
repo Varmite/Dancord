@@ -194,7 +194,7 @@ fn run(t: &Target, sh: Shared, connected: &AtomicBool, ctx: &Context) -> Result<
                 let stop = Arc::new(AtomicBool::new(false));
                 let (u, tr, s, c, st) = (sock.try_clone()?, tr.clone(), sh.clone(), ctx.clone(), stop.clone());
                 std::thread::spawn(move || {
-                    if let Err(e) = video_send_loop(u, &tr, v, &s, &c, &s.camera_key, Picture::Camera, &st, me) {
+                    if let Err(e) = video_send_loop(u, &tr, v, &s, &c, &s.camera_key, Picture::Camera, &st, me, None) {
                         s.camera.store(false, Ordering::Relaxed); // no camera after all: the button goes back off
                         problem(&s, &c, "Camera", &*e);
                     }
@@ -219,6 +219,9 @@ fn run(t: &Target, sh: Shared, connected: &AtomicBool, ctx: &Context) -> Result<
                     Some(2) => { // ready: our ssrc and the media server
                         let ssrc = d["ssrc"].as_u64().unwrap_or(0) as u32;
                         let sock = UdpSocket::bind("0.0.0.0:0")?;
+                        // room for a 1440p keyframe's burst while a frame decodes (Windows gives 64 KB: a few dozen packets)
+                        let _ = socket2::SockRef::from(&sock).set_recv_buffer_size(8 << 20);
+                        let _ = socket2::SockRef::from(&sock).set_send_buffer_size(2 << 20);
                         sock.connect((d["ip"].as_str().unwrap_or_default(), d["port"].as_u64().unwrap_or(0) as u16))?;
                         let (ip, port) = discover(&sock, ssrc)?;
                         let modes: Vec<&str> = d["modes"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
@@ -259,8 +262,9 @@ fn run(t: &Target, sh: Shared, connected: &AtomicBool, ctx: &Context) -> Result<
                                     "streams": [{"type": "video", "rid": "100", "ssrc": v, "active": true, "quality": 100, "rtx_ssrc": rtx,
                                         "max_bitrate": bitrate, "max_framerate": fps, "max_resolution": {"type": "fixed", "width": w, "height": h}}]}}).to_string()))?;
                                 let wants_key = Arc::new(AtomicBool::new(false)); // a viewer asked for a keyframe
-                                let (w1, s2) = (wants_key.clone(), s1.clone());
-                                std::thread::spawn(move || keyframe_requests(u2, &t2, &s2, &w1));
+                                let remb = Arc::new(AtomicU64::new(0)); // the viewers' bandwidth, as the server estimates it
+                                let (w1, s2, r1) = (wants_key.clone(), s1.clone(), remb.clone());
+                                std::thread::spawn(move || keyframe_requests(u2, &t2, &s2, &w1, &r1));
                                 #[cfg(windows)]
                                 if share.audio {
                                     let (u3, t3, s3, c3, sh3) = (sock.try_clone()?, t1.clone(), s1.clone(), ctx.clone(), share.clone());
@@ -268,7 +272,7 @@ fn run(t: &Target, sh: Shared, connected: &AtomicBool, ctx: &Context) -> Result<
                                 }
                                 let share = share.clone();
                                 std::thread::spawn(move || {
-                                    if let Err(e) = video_send_loop(u1, &t1, v, &s1, &c1, &wants_key, Picture::Screen(share), &s1.stop, 0) { problem(&s1, &c1, "Screen share", &*e) }
+                                    if let Err(e) = video_send_loop(u1, &t1, v, &s1, &c1, &wants_key, Picture::Screen(share), &s1.stop, 0, Some(&remb)) { problem(&s1, &c1, "Screen share", &*e) }
                                 });
                             }
                             Some(Video::Watch(slot)) => {
@@ -607,7 +611,7 @@ fn recv_loop(sock: UdpSocket, tr: &Transport, sh: &Shared, ctx: &Context, camera
             }
             continue;
         }
-        if n >= 12 && pkt[1] & 0x7f == H264 { let _ = cameras.send(pkt.to_vec()); continue; }
+        if n >= 12 && matches!(pkt[1] & 0x7f, H264 | RTX) { let _ = cameras.send(pkt.to_vec()); continue; } // cameras, and their retransmissions
         if n < 12 || pkt[1] & 0x7f != 0x78 { continue; } // anything else that isn't Opus
         bump(&sh.stats.rx);
         let ssrc = u32::from_be_bytes(pkt[8..12].try_into()?);
@@ -831,17 +835,53 @@ fn open_camera() -> Result<nokhwa::Camera, Box<dyn Error>> {
     Err(last.into())
 }
 
+/// Spreads packets out over time, as WebRTC's pacer does: a keyframe's hundreds of packets sent at once overflow
+/// router and server queues, and every one dropped costs viewers a frozen picture until the next keyframe.
+struct Pacer { next: Instant }
+
+impl Pacer {
+    /// Up to this much sending ahead of the rate goes at once: small frames aren't held back at all.
+    const BURST: Duration = Duration::from_millis(5);
+
+    /// When a packet of `bytes` may go, at `bps` bits a second (now, or later when we're ahead).
+    fn slot(&mut self, now: Instant, bytes: usize, bps: u64) -> Instant {
+        let at = self.next.max(now); // its place at the rate (idle time isn't saved up)
+        self.next = at + Duration::from_nanos(bytes as u64 * 8 * 1_000_000_000 / bps.max(1));
+        if at <= now + Self::BURST { now } else { at - Self::BURST }
+    }
+}
+
+/// A thread that sends what comes down the channel at the pace `bps` says (2.5 × the video bitrate, as WebRTC
+/// paces), so capturing and encoding never wait on it. Ends when the channel's sender is dropped.
+fn paced_sender(sock: UdpSocket, bps: Arc<AtomicU64>) -> std::sync::mpsc::Sender<Vec<u8>> {
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    std::thread::spawn(move || {
+        let mut pacer = Pacer { next: Instant::now() };
+        for pkt in rx {
+            let at = pacer.slot(Instant::now(), pkt.len(), bps.load(Ordering::Relaxed));
+            if let Some(wait) = at.checked_duration_since(Instant::now()) { std::thread::sleep(wait); }
+            let _ = sock.send(&pkt);
+        }
+    });
+    tx
+}
+
 /// Screen or camera -> scaled to fit -> YUV -> H.264 (graphics card, else openh264) -> DAVE -> RTP (with Discord's
 /// playout-delay extension) -> UDP, until `stop` or the call ends. A screen share goes at its quality (up to 1080p60);
 /// the camera at 720p30, its picture also going small to `sh.tiles` under `me`: your own preview.
 #[allow(clippy::too_many_arguments)]
 fn video_send_loop(sock: UdpSocket, tr: &Transport, ssrc: u32, sh: &Shared, ctx: &Context, wants_key: &AtomicBool, what: Picture,
-    stop: &AtomicBool, me: u64) -> Result<(), Box<dyn Error>> {
+    stop: &AtomicBool, me: u64, remb: Option<&AtomicU64>) -> Result<(), Box<dyn Error>> {
     let (mut grab, (max, fps, bitrate), label) = match &what {
         Picture::Screen(share) => (screen_grabber(share)?, share.quality(), "stream"),
         Picture::Camera => (camera_grabber()?, ((VIDEO_W, VIDEO_H), FPS, 1_500_000), "camera"),
     };
     let camera = matches!(what, Picture::Camera);
+    let pace = Arc::new(AtomicU64::new(bitrate as u64 * 5 / 2)); // bits a second the pacer lets out: 2.5 × the bitrate
+    let out = paced_sender(sock, pace.clone());
+    // the bitrate follows the viewers' bandwidth (REMB, from the server), never under a quarter of the target: a still
+    // screen lowers the estimate, and the picture shouldn't turn to mush the moment it moves again
+    let (mut rate, mut adapted) = (bitrate, Instant::now());
     let mut enc: Option<crate::encode::H264> = None; // made at the first picture, once its size is known
     let (start, mut seq, mut n) = (Instant::now(), 0u16, 0u64);
     let (mut scaled, mut small, mut yuv) = (Vec::new(), Vec::new(), crate::encode::Yuv::default());
@@ -851,13 +891,13 @@ fn video_send_loop(sock: UdpSocket, tr: &Transport, ssrc: u32, sh: &Shared, ctx:
         if Instant::now() >= next_log {
             next_log = Instant::now() + Duration::from_secs(5);
             let which = enc.as_ref().map_or("-", |e| e.which());
-            diag(sh, &format!("{label} tx: frames={frames} dropped={dropped} packets={sent} encoder={which} {}x{} | {}", yuv.w, yuv.h, sh.dave.lock().unwrap().summary()));
+            diag(sh, &format!("{label} tx: frames={frames} dropped={dropped} packets={sent} encoder={which} {}x{} bitrate={rate} | {}", yuv.w, yuv.h, sh.dave.lock().unwrap().summary()));
         }
         let due = start + Duration::from_micros(n * 1_000_000 / fps);
         if let Some(wait) = due.checked_duration_since(Instant::now()) { std::thread::sleep(wait); }
         n += 1;
-        // a keyframe every 2 s, so viewers can join, and when one asks (lost packets, or just joined): at most 2 a second
-        let key = last_key.elapsed() > Duration::from_secs(2) || (last_key.elapsed() > Duration::from_millis(500) && wants_key.swap(false, Ordering::Relaxed));
+        // a keyframe now and then, and when a viewer asks (lost packets, or just joined): at most 2 a second
+        let key = last_key.elapsed() > Duration::from_secs(crate::encode::KEYFRAME_SECONDS as u64) || (last_key.elapsed() > Duration::from_millis(500) && wants_key.swap(false, Ordering::Relaxed));
         match grab()? {
             Some((raw, sw, sh_)) => {
                 let (w, h) = fit_even(sw, sh_, max);
@@ -883,6 +923,15 @@ fn video_send_loop(sock: UdpSocket, tr: &Transport, ssrc: u32, sh: &Shared, ctx:
                 e
             }
         };
+        if let Some(estimate) = remb.map(|r| r.load(Ordering::Relaxed)).filter(|&r| r > 0) && adapted.elapsed() > Duration::from_secs(1) {
+            adapted = Instant::now();
+            let target = estimate.clamp(bitrate as u64 / 4, bitrate as u64) as u32;
+            if target.abs_diff(rate) > rate / 10 { // only changes worth making
+                e.set_bitrate(target);
+                rate = target;
+                pace.store(target as u64 * 5 / 2, Ordering::Relaxed);
+            }
+        }
         let annexb = e.encode(&yuv, key)?;
         last_sent = Instant::now();
         if key { last_key = Instant::now(); }
@@ -890,7 +939,7 @@ fn video_send_loop(sock: UdpSocket, tr: &Transport, ssrc: u32, sh: &Shared, ctx:
         let Some(frame) = sh.dave.lock().unwrap().encrypt_h264(&annexb) else { dropped += 1; continue };
         frames += 1;
         let ts = (start.elapsed().as_micros() * 90 / 1000) as u32; // 90 kHz video clock
-        for pkt in video_rtp(&frame, &mut seq, ts, ssrc, tr) { let _ = sock.send(&pkt); sent += 1; }
+        for pkt in video_rtp(&frame, &mut seq, ts, ssrc, tr) { let _ = out.send(pkt); sent += 1; } // the pacer sends them
     }
     Ok(())
 }
@@ -930,7 +979,7 @@ fn stream_audio_loop(sock: UdpSocket, tr: &Transport, ssrc: u32, sh: &Shared, sh
 
 /// While we stream: watches for viewers asking for a keyframe (RTCP PLI or FIR, packet type 206, formats 1 and 4),
 /// alone or inside a compound RTCP packet, whose parts after the first 8 bytes are encrypted.
-fn keyframe_requests(sock: UdpSocket, tr: &Transport, sh: &Shared, wants: &AtomicBool) {
+fn keyframe_requests(sock: UdpSocket, tr: &Transport, sh: &Shared, wants: &AtomicBool, bandwidth: &AtomicU64) {
     let _ = sock.set_read_timeout(Some(Duration::from_millis(300)));
     let (mut buf, mut next_log) = ([0u8; 1500], Instant::now() + Duration::from_secs(5));
     // for the call log, everything that comes back while we stream: RTCP packets by (type, format), and anything else
@@ -961,7 +1010,7 @@ fn keyframe_requests(sock: UdpSocket, tr: &Transport, sh: &Shared, wants: &Atomi
             match kind.0 {
                 201 => report = receiver_report(p, kind.1 as usize),
                 206 if kind.1 == 15 && p.get(12..16) == Some(b"REMB") => { // bitrate: 6-bit exponent, 18-bit mantissa
-                    if let Some(v) = be32(16) { remb = ((v & 0x3_ffff) as u64) << ((v >> 18) & 0x3f); }
+                    if let Some(v) = be32(16) { remb = ((v & 0x3_ffff) as u64) << ((v >> 18) & 0x3f); bandwidth.store(remb, Ordering::Relaxed); }
                 }
                 204 => { // Discord's own: its 4-letter name and contents, each new one logged
                     let what = format!("{} {:02x?}", String::from_utf8_lossy(p.get(8..12).unwrap_or_default()), &p[12.min(p.len())..p.len().min(40)]);
@@ -1015,82 +1064,200 @@ fn scale_nearest(src: &[u8], sw: usize, sh: usize, w: usize, h: usize, out: &mut
     }
 }
 
-/// One sender's video coming in: RTP packets -> whole H.264 frames -> DAVE -> decoder -> pictures. It needs a
-/// keyframe until the first picture, and after anything that leaves the frames that follow unusable (a lost packet,
-/// keys changing as people join or leave, a decoder error): it asks (RTCP PLI) rather than sit on a frozen image.
+/// How long a lost packet is waited for (asked for again, NACK, every `NACK_AGAIN`) before its frame is given up on and
+/// a keyframe asked for instead. Retransmissions come back in about a round trip, well inside this.
+const GIVE_UP: Duration = Duration::from_millis(300);
+const NACK_AGAIN: Duration = Duration::from_millis(60);
+const RTX: u8 = 102; // Discord's retransmissions: the original's sequence number, then its payload (RFC 4588)
+
+/// One sender's video coming in: RTP packets, in any order, -> whole H.264 frames -> DAVE -> decoder -> pictures.
+/// Like WebRTC, a lost packet is asked for again (RTCP NACK) and taken from the retransmission when it comes; only
+/// one that never comes costs a keyframe (RTCP PLI), and until it arrives frames that would show garbage are skipped.
 struct VideoIn {
     dec: crate::encode::H264Decoder, // Windows' own decoder, else openh264; its pictures as RGBA
-    frame: Vec<u8>,
-    last_seq: Option<u16>,
-    broken: bool,
-    got_picture: bool,
+    ssrc: u32,                        // the sender's video ssrc (retransmissions come on another one)
+    pending: std::collections::BTreeMap<u64, (bool, Vec<u8>)>, // by extended sequence number: (marker, payload)
+    next: Option<u64>,                // the first packet of the next frame to put together; None: not found yet
+    top: Option<(u64, u16)>,          // the highest sequence number so far, extended and as sent
+    missing: std::collections::BTreeMap<u64, (Instant, Option<Instant>)>, // gaps: when noticed, when last asked for
+    need_key: bool,                   // before the first picture, and after a frame was lost: only a keyframe can follow
     last_pli: Instant,
     heard: Instant, // the last packet: a sender gone quiet (camera off) is forgotten
-    c: [u64; 8],    // for the call log: video packets, whole frames, lost, bad DAVE, decoder errors, no picture yet, shown, PLIs
+    // for the call log: packets, frames, frames lost, bad DAVE, decoder errors, skipped for a keyframe, shown, PLIs,
+    // packets asked for again, packets recovered
+    c: [u64; 10],
 }
 
 impl VideoIn {
     fn new() -> Result<Self, Box<dyn Error>> {
-        Ok(VideoIn { dec: crate::encode::H264Decoder::new()?, frame: Vec::new(), last_seq: None, broken: false,
-            got_picture: false, last_pli: Instant::now() - Duration::from_secs(9), heard: Instant::now(), c: [0; 8] })
+        Ok(VideoIn { dec: crate::encode::H264Decoder::new()?, ssrc: 0, pending: Default::default(), next: None, top: None,
+            missing: Default::default(), need_key: true, last_pli: Instant::now() - Duration::from_secs(9), heard: Instant::now(), c: [0; 10] })
     }
 
     fn counts(&self) -> String {
         let c = self.c;
-        format!("decoder={} video={} frames={} lost={} bad_dave={} bad_decode={} no_picture={} shown={} pli={}", self.dec.which(), c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7])
+        format!("decoder={} video={} frames={} lost={} bad_dave={} bad_decode={} waiting_for_key={} shown={} pli={} nacked={} recovered={}",
+            self.dec.which(), c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9])
     }
 
-    /// Asks `ssrc` for a keyframe, from `mine`, if we need one and haven't asked in the last second.
-    fn ask_for_keyframe(&mut self, sock: &UdpSocket, tr: &Transport, mine: u32, ssrc: u32) {
-        if !(!self.got_picture || self.broken) || self.last_pli.elapsed() < Duration::from_secs(1) { return; }
-        // RTCP PLI (payload-specific feedback, FMT 1): the 8-byte header is authenticated, the media ssrc encrypted
-        let mut header = vec![0x81, 206, 0, 2];
-        header.extend(mine.to_be_bytes());
-        if let Some(p) = tr.seal(&header, &ssrc.to_be_bytes()) { let _ = sock.send(&p); self.c[7] += 1; }
-        self.last_pli = Instant::now();
+    /// The 16-bit sequence number as a 64-bit one that keeps counting past 65535 (relative to the highest so far).
+    fn extend(&self, seq: u16) -> u64 {
+        match self.top {
+            None => (1 << 32) + seq as u64, // room below for packets that arrive late
+            Some((ext, top)) => ext.wrapping_add_signed(seq.wrapping_sub(top) as i16 as i64),
+        }
     }
 
-    /// One H.264 RTP packet (header checked by the caller); a picture when it completes a frame that decodes.
-    fn packet(&mut self, pkt: &[u8], tr: &Transport, sh: &Shared) -> Option<eframe::egui::ColorImage> {
-        self.c[0] += 1;
+    /// What has to happen without a packet arriving: ask again for lost packets, give up on ones lost too long, and
+    /// ask for a keyframe while one is needed (at most every half second). `now`: the time (tests pass a later one).
+    fn tick(&mut self, now: Instant, sock: &UdpSocket, tr: &Transport, sh: &Shared, mine: u32) -> Option<eframe::egui::ColorImage> {
+        if self.ssrc == 0 { return None; }
+        let mut shown = None;
+        if let Some((&seq, &(noticed, _))) = self.missing.iter().next() && now.duration_since(noticed) > GIVE_UP {
+            // gone for good: drop its frame, carry on from the next frame (after the next marker), and need a keyframe
+            match self.pending.range(seq..).find(|(_, (marker, _))| *marker).map(|(&s, _)| s) {
+                Some(end) => {
+                    self.pending.retain(|&s, _| s > end);
+                    self.missing.retain(|&s, _| s > end);
+                    self.next = Some(end + 1);
+                    self.need_key = true;
+                    self.c[2] += 1;
+                    shown = self.assemble(sh);
+                }
+                None if self.pending.len() > 4000 => { self.pending.clear(); self.missing.clear(); self.next = None; self.need_key = true; }
+                None => {} // the rest of that frame is still on its way
+            }
+        }
+        // NACK what's missing and not asked for lately: RTCP 205 format 1, a (first, bitmask of the 16 after) per group
+        let ask: Vec<u64> = self.missing.iter().filter(|(_, (_, asked))| asked.is_none_or(|t| now.duration_since(t) > NACK_AGAIN))
+            .map(|(&s, _)| s).take(16 * 50).collect();
+        if !ask.is_empty() {
+            let mut fci = Vec::new();
+            let mut i = 0;
+            while i < ask.len() {
+                let (pid, mut blp) = (ask[i], 0u16);
+                i += 1;
+                while i < ask.len() && ask[i] - pid <= 16 { blp |= 1 << (ask[i] - pid - 1); i += 1; }
+                fci.extend((pid as u16).to_be_bytes());
+                fci.extend(blp.to_be_bytes());
+            }
+            let mut header = vec![0x81, 205];
+            header.extend(((2 + fci.len() / 4) as u16).to_be_bytes());
+            header.extend(mine.to_be_bytes());
+            let body = [&self.ssrc.to_be_bytes()[..], &fci].concat();
+            if let Some(p) = tr.seal(&header, &body) { let _ = sock.send(&p); }
+            for s in &ask { if let Some(m) = self.missing.get_mut(s) { m.1 = Some(now); } }
+            self.c[8] += ask.len() as u64;
+        }
+        if self.need_key && now.duration_since(self.last_pli) > Duration::from_millis(500) {
+            // RTCP PLI (payload-specific feedback, FMT 1): the 8-byte header is authenticated, the media ssrc encrypted
+            let mut header = vec![0x81, 206, 0, 2];
+            header.extend(mine.to_be_bytes());
+            if let Some(p) = tr.seal(&header, &self.ssrc.to_be_bytes()) { let _ = sock.send(&p); self.c[7] += 1; }
+            self.last_pli = now;
+        }
+        shown
+    }
+
+    /// One video packet (RTP header checked by the caller), or with `rtx` a retransmission of one; the newest picture
+    /// of the frames it completes, if any.
+    fn packet(&mut self, pkt: &[u8], rtx: bool, tr: &Transport, sh: &Shared) -> Option<eframe::egui::ColorImage> {
         self.heard = Instant::now();
-        let ssrc = u32::from_be_bytes(pkt[8..12].try_into().ok()?);
-        let seq = u16::from_be_bytes([pkt[2], pkt[3]]);
-        if self.last_seq.is_some_and(|l| seq != l.wrapping_add(1)) { self.broken = true; } // lost something: this frame is unusable
-        self.last_seq = Some(seq);
         let cc = (pkt[0] & 0x0f) as usize;
         let ext = pkt[0] & 0x10 != 0;
         let header_len = 12 + 4 * cc + if ext { 4 } else { 0 };
         let plain = tr.open(pkt, header_len)?;
         let skip = if ext { 4 * u16::from_be_bytes([pkt[header_len - 2], pkt[header_len - 1]]) as usize } else { 0 };
-        if self.c[0] == 1 { // the first packet from this sender, byte for byte where it counts, to compare with what we send
-            diag(sh, &format!("video from {ssrc}: rtp header {:02x?} extension {:02x?} payload starts {:02x?}",
+        if !rtx && self.c[0] == 0 { // the first packet from this sender, byte for byte where it counts, to compare with what we send
+            diag(sh, &format!("video from {}: rtp header {:02x?} extension {:02x?} payload starts {:02x?}", u32::from_be_bytes(pkt[8..12].try_into().ok()?),
                 &pkt[..header_len], &plain[..skip.min(plain.len())], &plain[skip.min(plain.len())..(skip + 4).min(plain.len())]));
         }
         // RTP padding (the P bit), as for audio: the official client pads packets, and sends padding-only ones to probe
         // bandwidth; left in, those bytes end up inside the frame and break its DAVE trailer and the decoder
         let pad = if pkt[0] & 0x20 != 0 { plain.last().copied().unwrap_or(0) as usize } else { 0 };
-        depacketize(plain.get(skip..plain.len().saturating_sub(pad)).unwrap_or_default(), &mut self.frame);
-        if pkt[1] & 0x80 == 0 { return None; } // more of this frame to come
-        let whole = std::mem::take(&mut self.frame);
-        self.c[1] += 1;
-        if self.broken { self.broken = false; self.got_picture = false; self.c[2] += 1; return None; } // wait for the next keyframe
-        let user = sh.users.lock().unwrap().get(&ssrc).copied().unwrap_or(0);
-        let Some(annexb) = sh.dave.lock().unwrap().decrypt(user, &whole) else { self.c[3] += 1; self.got_picture = false; return None };
+        let mut payload = plain.get(skip..plain.len().saturating_sub(pad)).unwrap_or_default();
+        let seq = if rtx { // the original's sequence number comes first; a padding-only one (bandwidth probing) carries nothing
+            if payload.len() < 3 { return None; }
+            let original = u16::from_be_bytes([payload[0], payload[1]]);
+            payload = &payload[2..];
+            original
+        } else {
+            self.c[0] += 1;
+            self.ssrc = u32::from_be_bytes(pkt[8..12].try_into().ok()?);
+            // padding only (bandwidth probing) still takes a sequence number: kept, empty, so it isn't taken for a lost packet
+            u16::from_be_bytes([pkt[2], pkt[3]])
+        };
+        if self.ssrc == 0 { return None; } // a retransmission before anything else: nothing to fit it into
+        let ext_seq = self.extend(seq);
+        if self.next.is_some_and(|n| ext_seq < n) || self.pending.contains_key(&ext_seq) { return None; } // late or twice
+        if !rtx {
+            let now = Instant::now();
+            if let Some((top, _)) = self.top {
+                for gap in (top + 1..ext_seq).take(1000) { self.missing.entry(gap).or_insert((now, None)); } // to ask for again
+            }
+            if self.top.is_none_or(|(t, _)| ext_seq > t) { self.top = Some((ext_seq, seq)); }
+        }
+        if self.missing.remove(&ext_seq).is_some() && rtx { self.c[9] += 1; } // a hole filled by a retransmission (or just late)
+        let marker = pkt[1] & 0x80 != 0;
+        // joining: a keyframe (what's needed first) starts with an SPS, a delimiter, or a bundle (STAP-A) led by one
+        let starts_frame = payload.first().is_some_and(|b| matches!(b & 0x1f, 7 | 9 | 24));
+        self.pending.insert(ext_seq, (marker, payload.to_vec()));
+        if self.next.is_none() {
+            let from = if starts_frame { ext_seq } else if marker { ext_seq + 1 } else { return None }; // else after a frame's end
+            self.pending.retain(|&s, _| s >= from);
+            self.missing.retain(|&s, _| s >= from);
+            self.next = Some(from);
+        }
+        self.assemble(sh)
+    }
+
+    /// Every frame now whole from `next` on, in order, through DAVE and the decoder; the newest picture.
+    fn assemble(&mut self, sh: &Shared) -> Option<eframe::egui::ColorImage> {
+        let mut shown = None;
+        while let Some(start) = self.next {
+            if self.pending.get(&start).is_some_and(|(_, p)| p.is_empty()) { // padding between frames: no frame of its own
+                self.pending.remove(&start);
+                self.next = Some(start + 1);
+                continue;
+            }
+            let mut end = start;
+            loop { // the frame's packets, in a row, up to its marker
+                match self.pending.get(&end) {
+                    Some((true, _)) => break,
+                    Some(_) => end += 1,
+                    None => return shown, // not all here yet
+                }
+            }
+            let mut whole = Vec::new();
+            for s in start..=end { if let Some((_, p)) = self.pending.remove(&s) { depacketize(&p, &mut whole); } }
+            self.next = Some(end + 1);
+            self.c[1] += 1;
+            if let Some(img) = self.decode(&whole, sh) { shown = Some(img); }
+        }
+        shown
+    }
+
+    /// One whole frame: DAVE, then the decoder (skipped while waiting for a keyframe: it would only show garbage).
+    fn decode(&mut self, whole: &[u8], sh: &Shared) -> Option<eframe::egui::ColorImage> {
+        let user = sh.users.lock().unwrap().get(&self.ssrc).copied().unwrap_or(0);
+        let Some(annexb) = sh.dave.lock().unwrap().decrypt(user, whole) else { self.c[3] += 1; self.need_key = true; return None };
+        if self.need_key {
+            if !split_annexb(&annexb).iter().any(|n| n.first().is_some_and(|b| b & 0x1f == 5)) { self.c[5] += 1; return None; }
+            self.need_key = false; // a keyframe (IDR): everything after it can be shown again
+        }
         let (w, h) = match self.dec.decode(&annexb) {
             Ok(Some(size)) => size,
-            Ok(None) => { self.c[5] += 1; return None } // needs more (or a keyframe) first
+            Ok(None) => return None,
             Err(e) => {
                 // the first few in full, then 1 in 200: what the stream holds that the decoder won't take
                 if self.c[4] < 8 || self.c[4] % 200 == 0 {
                     diag(sh, &format!("video decode error #{} after {} shown: {e} | {} bytes, {}", self.c[4], self.c[6], annexb.len(), nal_summary(&annexb)));
                 }
                 self.c[4] += 1;
-                self.got_picture = false;
+                self.need_key = true;
                 return None;
             }
         };
-        self.got_picture = true;
         self.c[6] += 1;
         Some(eframe::egui::ColorImage::from_rgba_unmultiplied([w, h], &self.dec.rgba))
     }
@@ -1151,24 +1318,27 @@ impl Bits<'_> {
 fn video_recv_loop(sock: UdpSocket, tr: &Transport, mine: u32, sh: &Shared, slot: &Mutex<Option<eframe::egui::ColorImage>>, ctx: &Context)
     -> Result<(), Box<dyn Error>> {
     let mut video = VideoIn::new()?;
-    sock.set_read_timeout(Some(Duration::from_millis(300)))?;
+    sock.set_read_timeout(Some(Duration::from_millis(20)))?; // short: asking again for lost packets can't wait long
     let mut buf = [0u8; 2048];
-    let (mut streamer, mut udp) = (0u32, 0u64);
+    let mut udp = 0u64;
     let mut next_log = Instant::now() + Duration::from_secs(5);
     let mut other_types = std::collections::BTreeSet::new(); // payload types we skip, to spot a codec we don't speak
+    let show = |img: Option<eframe::egui::ColorImage>| if let Some(img) = img { *slot.lock().unwrap() = Some(img); ctx.request_repaint(); };
     while !sh.stop.load(Ordering::Relaxed) {
         if Instant::now() >= next_log {
             next_log = Instant::now() + Duration::from_secs(5);
             diag(sh, &format!("stream rx: udp={udp} {} other_pt={other_types:?} | {}", video.counts(), sh.dave.lock().unwrap().summary()));
         }
-        if streamer != 0 { video.ask_for_keyframe(&sock, tr, mine, streamer); }
+        show(video.tick(Instant::now(), &sock, tr, sh, mine));
         let Ok(n) = sock.recv(&mut buf) else { continue };
         let pkt = &buf[..n];
         udp += 1;
-        if n >= 12 && pkt[1] & 0x7f != H264 && !(200..=206).contains(&pkt[1]) { other_types.insert(pkt[1] & 0x7f); }
-        if n < 12 || pkt[1] & 0x7f != H264 { continue; } // audio, retransmissions, RTCP
-        streamer = u32::from_be_bytes(pkt[8..12].try_into()?);
-        if let Some(img) = video.packet(pkt, tr, sh) { *slot.lock().unwrap() = Some(img); ctx.request_repaint(); }
+        if n < 12 || (200..=206).contains(&pkt[1]) { continue; } // RTCP
+        match pkt[1] & 0x7f {
+            H264 => show(video.packet(pkt, false, tr, sh)),
+            RTX => show(video.packet(pkt, true, tr, sh)),
+            pt => { other_types.insert(pt); } // audio, or a codec we don't speak
+        }
     }
     Ok(())
 }
@@ -1180,25 +1350,32 @@ fn camera_recv_loop(packets: std::sync::mpsc::Receiver<Vec<u8>>, sock: UdpSocket
     let mut next_log = Instant::now() + Duration::from_secs(10);
     while !sh.stop.load(Ordering::Relaxed) {
         senders.retain(|_, v| v.heard.elapsed() < Duration::from_secs(5)); // their camera went off
-        for (&ssrc, v) in &mut senders { v.ask_for_keyframe(&sock, tr, mine, ssrc); }
+        let mut pictures: Vec<(u32, eframe::egui::ColorImage)> = Vec::new();
+        for (&ssrc, v) in &mut senders { if let Some(img) = v.tick(Instant::now(), &sock, tr, sh, mine) { pictures.push((ssrc, img)); } }
         if Instant::now() >= next_log && !senders.is_empty() {
             next_log = Instant::now() + Duration::from_secs(10);
             for (ssrc, v) in &senders { diag(sh, &format!("camera rx {ssrc}: {}", v.counts())); }
         }
-        let pkt = match packets.recv_timeout(Duration::from_millis(300)) {
-            Ok(p) => p,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+        match packets.recv_timeout(Duration::from_millis(20)) {
+            Ok(pkt) => {
+                let ssrc = u32::from_be_bytes([pkt[8], pkt[9], pkt[10], pkt[11]]);
+                let rtx = pkt[1] & 0x7f == RTX;
+                // a retransmission comes on the sender's second ssrc (the video one plus one); only for a sender we know
+                let video = match (rtx, senders.entry(if rtx { ssrc.wrapping_sub(1) } else { ssrc })) {
+                    (_, std::collections::hash_map::Entry::Occupied(e)) => Some(e.into_mut()),
+                    (false, std::collections::hash_map::Entry::Vacant(e)) => VideoIn::new().ok().map(|v| e.insert(v)),
+                    (true, _) => None,
+                };
+                if let Some(v) = video && let Some(img) = v.packet(&pkt, rtx, tr, sh) { pictures.push((v.ssrc, img)); }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             Err(_) => return, // the call's receiver stopped
-        };
-        let ssrc = u32::from_be_bytes([pkt[8], pkt[9], pkt[10], pkt[11]]);
-        let video = match senders.entry(ssrc) {
-            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-            std::collections::hash_map::Entry::Vacant(e) => match VideoIn::new() { Ok(v) => e.insert(v), Err(_) => continue },
-        };
-        let Some(img) = video.packet(&pkt, tr, sh) else { continue };
-        if let Some(user) = sh.users.lock().unwrap().get(&ssrc).copied() {
-            sh.tiles.lock().unwrap().insert(user, (Some(img), Instant::now()));
-            ctx.request_repaint();
+        }
+        for (ssrc, img) in pictures {
+            if let Some(user) = sh.users.lock().unwrap().get(&ssrc).copied() {
+                sh.tiles.lock().unwrap().insert(user, (Some(img), Instant::now()));
+                ctx.request_repaint();
+            }
         }
     }
 }
@@ -1456,24 +1633,31 @@ mod tests {
         let (w, h) = (320, 240);
         let rgba: Vec<u8> = (0..w * h).flat_map(|_| [40u8, 40, 200, 255]).collect(); // blue
         let mut enc = Encoder::with_api_config(openh264::OpenH264API::from_source(), EncoderConfig::new().usage_type(UsageType::CameraVideoRealTime)).unwrap();
-        let mut frame = || {
+        let frame = |enc: &mut Encoder| {
             let annexb = enc.encode(&YUVBuffer::from_rgb_source(RgbaSliceU8::new(&rgba, (w, h)))).unwrap().to_vec();
             sh.dave.lock().unwrap().encrypt_h264(&annexb).unwrap()
         };
         let (mut seq, mut video) = (0u16, VideoIn::new().unwrap());
-        let first = video_rtp(&frame(), &mut seq, 0, 77, &tr);
-        let pictures: Vec<_> = first.iter().filter_map(|p| video.packet(p, &tr, &sh)).collect();
+        let first = video_rtp(&frame(&mut enc), &mut seq, 0, 77, &tr);
+        let pictures: Vec<_> = first.iter().filter_map(|p| video.packet(p, false, &tr, &sh)).collect();
         assert_eq!(pictures.len(), 1);
         assert_eq!(pictures[0].size, [w, h]);
         assert!(pictures[0].pixels[0].b() > 150); // still blue
-        let _lost = video_rtp(&frame(), &mut seq, 3000, 77, &tr); // never arrives
-        let after = video_rtp(&frame(), &mut seq, 6000, 77, &tr); // depends on the lost one
-        assert!(after.iter().all(|p| video.packet(p, &tr, &sh).is_none()));
-        assert!(!video.got_picture); // so it asks for a keyframe
+        let _lost = video_rtp(&frame(&mut enc), &mut seq, 3000, 77, &tr); // never arrives, not even when asked for again
+        let after = video_rtp(&frame(&mut enc), &mut seq, 6000, 77, &tr); // depends on the lost one
+        assert!(after.iter().all(|p| video.packet(p, false, &tr, &sh).is_none()));
         let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
         sock.connect(sock.local_addr().unwrap()).unwrap();
-        video.ask_for_keyframe(&sock, &tr, 5, 77);
-        assert_eq!(video.c[7], 1); // one PLI out
+        let now = Instant::now();
+        assert!(video.tick(now, &sock, &tr, &sh, 5).is_none());
+        assert!(video.c[8] > 0 && video.c[7] == 0); // asked for again (NACK); no keyframe asked for yet
+        assert!(video.tick(now + GIVE_UP + Duration::from_millis(50), &sock, &tr, &sh, 5).is_none()); // waited long enough
+        assert_eq!((video.c[2], video.c[7]), (1, 1)); // that frame given up, a keyframe asked for (PLI)
+        let mut later = video_rtp(&frame(&mut enc), &mut seq, 9000, 77, &tr); // a P-frame: would show garbage, so skipped
+        enc.force_intra_frame();
+        later.extend(video_rtp(&frame(&mut enc), &mut seq, 12000, 77, &tr)); // the keyframe asked for
+        let pictures: Vec<_> = later.iter().filter_map(|p| video.packet(p, false, &tr, &sh)).collect();
+        assert_eq!((pictures.len(), video.c[5]), (1, 1)); // the keyframe shows; the frame before it was skipped
 
         // the official client's way: padded packets (P bit), and a padding-only one in front (bandwidth probing)
         let mut enc = Encoder::with_api_config(openh264::OpenH264API::from_source(), EncoderConfig::new().usage_type(UsageType::CameraVideoRealTime)).unwrap();
@@ -1495,8 +1679,76 @@ mod tests {
         let mut sent = vec![repad(&packets[0], 99, false, false)]; // the probe, just before the frame
         for (i, p) in packets.iter().enumerate() { sent.push(repad(p, 100 + i as u16, i + 1 == packets.len(), true)); }
         let mut video = VideoIn::new().unwrap();
-        let pictures: Vec<_> = sent.iter().filter_map(|p| video.packet(p, &tr, &sh)).collect();
+        let pictures: Vec<_> = sent.iter().filter_map(|p| video.packet(p, false, &tr, &sh)).collect();
         assert_eq!((pictures.len(), video.c[3], video.c[4]), (1, 0, 0)); // a picture; no DAVE or decoder failures
+    }
+
+    /// A keyframe's packets leave spread out at the rate, not all at once; a small frame isn't held back at all.
+    #[test]
+    fn pacer_spreads_keyframes() {
+        let t0 = Instant::now();
+        let mut p = Pacer { next: t0 };
+        let bps = 9_600_000; // 1200-byte packets: one per millisecond
+        let slots: Vec<Duration> = (0..100).map(|_| p.slot(t0, 1200, bps) - t0).collect();
+        assert!(slots[..5].iter().all(|d| d.is_zero())); // within the 5 ms burst: at once
+        assert!(slots[99] >= Duration::from_millis(94) && slots[99] <= Duration::from_millis(96), "{:?}", slots[99]);
+        assert!(slots.windows(2).all(|w| w[1] >= w[0])); // in order
+        let later = t0 + Duration::from_secs(1); // idle since: the next small frame goes straight out
+        assert_eq!(p.slot(later, 1200, bps), later);
+    }
+
+    /// The network's usual trouble, as WebRTC handles it: packets out of order still make the frame; a lost one is asked
+    /// for again (NACK) and taken from its retransmission (RTX: another ssrc, the original's number first), with no
+    /// keyframe needed and nothing skipped.
+    #[test]
+    fn video_in_recovers_lost_packets() {
+        use openh264::encoder::{Encoder, EncoderConfig, UsageType};
+        use openh264::formats::{RgbaSliceU8, YUVBuffer};
+        let (sh, tr) = (test_shared(), Transport::new("aead_aes256_gcm_rtpsize", &[9; 32]).unwrap());
+        let (w, h) = (320, 240);
+        // noise never fits a bitrate: rate control off, so no frame is skipped and every one really is sent
+        let cfg = EncoderConfig::new().usage_type(UsageType::CameraVideoRealTime).rate_control_mode(openh264::encoder::RateControlMode::Off);
+        let mut enc = Encoder::with_api_config(openh264::OpenH264API::from_source(), cfg).unwrap();
+        let mut noise = 1u32;
+        let mut frame = |enc: &mut Encoder| { // noise: many packets a frame
+            let rgba: Vec<u8> = (0..w * h * 4).map(|_| { noise ^= noise << 13; noise ^= noise >> 17; noise ^= noise << 5; noise as u8 }).collect();
+            let annexb = enc.encode(&YUVBuffer::from_rgb_source(RgbaSliceU8::new(&rgba, (w, h)))).unwrap().to_vec();
+            sh.dave.lock().unwrap().encrypt_h264(&annexb).unwrap()
+        };
+        let rtx_of = |p: &[u8], rtx_seq: u16| { // what the server sends when asked: the same packet, re-wrapped
+            let hl = 12 + 4 * (p[0] & 0x0f) as usize + if p[0] & 0x10 != 0 { 4 } else { 0 };
+            let skip = if p[0] & 0x10 != 0 { 4 * u16::from_be_bytes([p[hl - 2], p[hl - 1]]) as usize } else { 0 };
+            let plain = tr.open(p, hl).unwrap();
+            let body = [&plain[..skip], &p[2..4], &plain[skip..]].concat(); // the original sequence number, then its payload
+            let mut head = p[..hl].to_vec();
+            head[1] = (p[1] & 0x80) | RTX;
+            head[2..4].copy_from_slice(&rtx_seq.to_be_bytes());
+            head[8..12].copy_from_slice(&78u32.to_be_bytes());
+            tr.seal(&head, &body).unwrap()
+        };
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        sock.connect(sock.local_addr().unwrap()).unwrap();
+        let (mut seq, mut video) = (65_500u16, VideoIn::new().unwrap()); // crosses 65535 on the way
+        let key = video_rtp(&frame(&mut enc), &mut seq, 0, 77, &tr);
+        assert!(key.len() > 5);
+        assert_eq!(key.iter().filter_map(|p| video.packet(p, false, &tr, &sh)).count(), 1);
+        // out of order: backwards
+        let b = video_rtp(&frame(&mut enc), &mut seq, 1500, 77, &tr);
+        let shown_b = b.iter().rev().filter_map(|p| video.packet(p, false, &tr, &sh)).count();
+        assert_eq!(shown_b, 1, "{} next={:?} pending={} missing={:?}", video.counts(), video.next, video.pending.len(), video.missing.keys().collect::<Vec<_>>());
+        // one lost: nothing yet, asked for again, then its retransmission completes the frame
+        let c = video_rtp(&frame(&mut enc), &mut seq, 3000, 77, &tr);
+        assert!(c.len() > 3);
+        assert!(c.iter().enumerate().filter(|(i, _)| *i != 2).all(|(_, p)| video.packet(p, false, &tr, &sh).is_none()));
+        assert!(video.tick(Instant::now(), &sock, &tr, &sh, 5).is_none());
+        assert_eq!(video.c[8], 1); // that one packet asked for
+        let picture = video.packet(&rtx_of(&c[2], 7), true, &tr, &sh).expect("the frame, once the lost packet is back");
+        assert_eq!(picture.size, [w, h]);
+        // and the next frame goes on as normal: nothing lost, skipped, failed, or asked for as a keyframe
+        let d = video_rtp(&frame(&mut enc), &mut seq, 4500, 77, &tr);
+        assert_eq!(d.iter().filter_map(|p| video.packet(p, false, &tr, &sh)).count(), 1);
+        assert_eq!((video.c[2], video.c[3], video.c[4], video.c[5], video.c[7], video.c[9]), (0, 0, 0, 0, 0, 1), "{}", video.counts());
+        assert!(video.missing.is_empty() && video.pending.is_empty());
     }
 
     /// The whole screen-share path minus the network: encode, DAVE, RTP and back, then decode.

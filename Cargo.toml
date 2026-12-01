@@ -33,6 +33,7 @@ sha2 = "0.11.2"
 tungstenite = { version = "0.30.0", features = ["rustls-tls-webpki-roots"] }
 twemoji-assets = { version = "1.5.1", default-features = false, features = ["png"] } # colour emoji as images (egui fonts are single-colour)
 unicode-segmentation = "1.12"
+socket2 = "0.6" # bigger UDP buffers for video (already in the build, through other crates)
 ureq = { version = "3.5.2", features = ["json"] }
 xcap = "0.9.11" # screen capture for screen sharing
 symphonia-codec-aac = "0.6.1"

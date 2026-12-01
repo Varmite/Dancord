@@ -1402,6 +1402,7 @@ dependencies = [
  "rsa",
  "serde_json",
  "sha2 0.11.2",
+ "socket2",
  "sonora",
  "symphonia-codec-aac",
  "symphonia-core",

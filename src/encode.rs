@@ -69,6 +69,10 @@ impl YUVSource for Yuv {
     fn v(&self) -> &[u8] { &self.v }
 }
 
+/// Seconds between keyframes when nobody asks for one: each is many times a normal frame's size, so not too often;
+/// a viewer who joins or loses a frame asks (RTCP PLI) and gets one at once.
+pub const KEYFRAME_SECONDS: u32 = 5;
+
 /// An H.264 encoder for one stream: Annex B access units out, SPS and PPS with every keyframe.
 pub struct H264 {
     fps: u32,
@@ -105,6 +109,22 @@ impl H264 {
             #[cfg(windows)]
             Kind::Card(..) => "graphics card",
             Kind::Software(_) => "software",
+        }
+    }
+
+    /// Changes the bitrate from the next frame on (following the viewers' bandwidth), without a new keyframe.
+    pub fn set_bitrate(&mut self, bps: u32) {
+        self.bitrate = bps; // an encoder made again for a new size starts at it too
+        match &mut self.kind {
+            #[cfg(windows)]
+            Kind::Card(e, _) => e.set_bitrate(bps),
+            Kind::Software(e) => {
+                #[repr(C)]
+                struct BitrateInfo { layer: i32, bitrate: i32 } // openh264's SBitrateInfo
+                let mut info = BitrateInfo { layer: 4, bitrate: bps as i32 }; // 4: SPATIAL_LAYER_ALL
+                // SAFETY: option 5 (ENCODER_OPTION_BITRATE) takes a pointer to an SBitrateInfo, which `info` is laid out as
+                unsafe { e.raw_api().set_option(5, &mut info as *mut BitrateInfo as *mut std::ffi::c_void); }
+            }
         }
     }
 
@@ -289,7 +309,7 @@ mod card {
                 if let Some(c) = &codec { // best effort: not every encoder takes every setting
                     let _ = c.SetValue(&CODECAPI_AVEncCommonRateControlMode, &uint(eAVEncCommonRateControlMode_CBR.0 as u32));
                     let _ = c.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &uint(bitrate));
-                    let _ = c.SetValue(&CODECAPI_AVEncMPVGOPSize, &uint(fps * 2)); // a keyframe every 2 s, as before
+                    let _ = c.SetValue(&CODECAPI_AVEncMPVGOPSize, &uint(fps * super::KEYFRAME_SECONDS)); // viewers ask (PLI) when they need one sooner
                     let _ = c.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &uint(0)); // frames in order: no waiting to show them
                     let _ = c.SetValue(&CODECAPI_AVLowLatencyMode, &boolean(true));
                 }
@@ -318,6 +338,12 @@ mod card {
                 let events: IMFMediaEventGenerator = mft.cast()?;
                 Ok(Encoder { mft, events, codec, size: (w, h), ids, wanted: 0, frame: 0, frame_time: 10_000_000 / fps.max(1) as i64 })
             }
+        }
+
+        /// A new target bitrate (CBR), from the next frame on.
+        pub fn set_bitrate(&self, bps: u32) {
+            // SAFETY: an ICodecAPI call with a VARIANT that lives through it
+            if let Some(c) = &self.codec { unsafe { let _ = c.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &uint(bps)); } }
         }
 
         /// One NV12 frame in; the access units finished so far out (often the previous frame's).
