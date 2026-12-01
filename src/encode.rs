@@ -129,6 +129,77 @@ impl H264 {
     }
 }
 
+/// An H.264 decoder for one incoming stream: Windows' own (Media Foundation's, as Discord itself uses; it takes
+/// every encoder's H.264, which openh264 doesn't: hardware encoders' streams made it give up every ~20 frames), else
+/// openh264. Pictures come out as RGBA in `rgba`.
+pub struct H264Decoder {
+    kind: DecKind,
+    pub rgba: Vec<u8>,
+}
+
+enum DecKind {
+    #[cfg(windows)]
+    Windows(card::Decoder),
+    Software(Box<openh264::decoder::Decoder>),
+}
+
+impl H264Decoder {
+    pub fn new() -> Result<Self, Box<dyn Error>> {
+        #[cfg(windows)]
+        if let Ok(d) = card::Decoder::new() { return Ok(H264Decoder { kind: DecKind::Windows(d), rgba: Vec::new() }); }
+        Ok(H264Decoder { kind: DecKind::Software(Box::new(openh264::decoder::Decoder::new()?)), rgba: Vec::new() })
+    }
+
+    /// "Windows" or "openh264": for the call log.
+    pub fn which(&self) -> &'static str {
+        match self.kind {
+            #[cfg(windows)]
+            DecKind::Windows(_) => "Windows",
+            DecKind::Software(_) => "openh264",
+        }
+    }
+
+    /// One access unit (Annex B); the size of the picture it completes, now in `rgba`, or None if there isn't one yet.
+    pub fn decode(&mut self, annexb: &[u8]) -> Result<Option<(usize, usize)>, Box<dyn Error>> {
+        match &mut self.kind {
+            #[cfg(windows)]
+            DecKind::Windows(d) => Ok(d.decode(annexb, &mut self.rgba)?),
+            DecKind::Software(d) => {
+                let Some(yuv) = d.decode(annexb)? else { return Ok(None) };
+                let (w, h) = yuv.dimensions();
+                self.rgba.resize(w * h * 4, 0);
+                yuv.write_rgba8(&mut self.rgba);
+                Ok(Some((w, h)))
+            }
+        }
+    }
+}
+
+/// NV12 (`stride` bytes a row, the UV plane after `rows` rows of Y) to RGBA, BT.601 limited range (the inverse of
+/// `rgba_rows`), the visible `w`×`h`. Split across the CPU's cores in bands of rows, as the other way.
+fn nv12_to_rgba(src: &[u8], stride: usize, rows: usize, w: usize, h: usize, out: &mut Vec<u8>) {
+    out.resize(w * h * 4, 0);
+    let (y_plane, uv_plane) = src.split_at((stride * rows).min(src.len()));
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 8);
+    let band = (h / 2).div_ceil(threads).max(1) * 2;
+    std::thread::scope(|s| {
+        for (b, chunk) in out.chunks_mut(band * w * 4).enumerate() {
+            s.spawn(move || for (i, row) in chunk.chunks_mut(w * 4).enumerate() {
+                let r = b * band + i;
+                let (ys, uvs) = (&y_plane[r * stride..], &uv_plane[(r / 2) * stride..]);
+                for c in 0..w {
+                    let (y, u, v) = (ys[c] as i32 - 16, uvs[c & !1] as i32 - 128, uvs[c | 1] as i32 - 128);
+                    let px = &mut row[c * 4..c * 4 + 4];
+                    px[0] = ((298 * y + 409 * v + 128) >> 8).clamp(0, 255) as u8;
+                    px[1] = ((298 * y - 100 * u - 208 * v + 128) >> 8).clamp(0, 255) as u8;
+                    px[2] = ((298 * y + 516 * u + 128) >> 8).clamp(0, 255) as u8;
+                    px[3] = 255;
+                }
+            });
+        }
+    });
+}
+
 /// The hardware encoder through Media Foundation. Hardware encoders are asynchronous: they say when they want a frame
 /// (METransformNeedInput) and when one is done (METransformHaveOutput); `encode` waits for the first and takes
 /// whatever is done.
@@ -326,6 +397,135 @@ mod card {
         }
     }
 
+    /// Microsoft's H.264 decoder (a synchronous MFT), in low-latency mode: one frame in, its picture out, no reordering
+    /// delay. NV12 out.
+    pub struct Decoder {
+        mft: IMFTransform,
+        layout: Option<(usize, usize, usize, usize)>, // the output's (stride, rows in the Y plane, visible width, height)
+        frame: i64,
+    }
+
+    impl Decoder {
+        pub fn new() -> Result<Self> {
+            // SAFETY: Media Foundation calls with arguments that live through each call
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                MFStartup(MF_VERSION, MFSTARTUP_FULL)?;
+                let made = (|| {
+                    let mft: IMFTransform = windows::Win32::System::Com::CoCreateInstance(&CLSID_MSH264DecoderMFT, None,
+                        windows::Win32::System::Com::CLSCTX_INPROC_SERVER)?;
+                    // low latency: a picture per frame at once; else it holds up to 16 back for reordering we never need
+                    if let Ok(a) = mft.GetAttributes() { let _ = a.SetUINT32(&MF_LOW_LATENCY, 1); let _ = a.SetUINT32(&CODECAPI_AVLowLatencyMode, 1); }
+                    if let Ok(c) = mft.cast::<ICodecAPI>() { let _ = c.SetValue(&CODECAPI_AVLowLatencyMode, &boolean(true)); }
+                    let inp = MFCreateMediaType()?;
+                    inp.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+                    inp.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
+                    mft.SetInputType(0, &inp, 0)?;
+                    let layout = Self::nv12_out(&mft).ok(); // may only be known once the stream says its size
+                    mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
+                    mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
+                    Ok(Decoder { mft, layout, frame: 0 })
+                })();
+                if made.is_err() { let _ = MFShutdown(); }
+                made
+            }
+        }
+
+        /// Picks NV12 output; its layout: stride, rows of Y (the coded height, a multiple of 16), the visible size.
+        unsafe fn nv12_out(mft: &IMFTransform) -> Result<(usize, usize, usize, usize)> {
+            unsafe {
+                for i in 0.. {
+                    let t = mft.GetOutputAvailableType(0, i)?; // runs out with an error: no NV12 on offer
+                    if t.GetGUID(&MF_MT_SUBTYPE)? != MFVideoFormat_NV12 { continue; }
+                    mft.SetOutputType(0, &t, 0)?;
+                    let size = t.GetUINT64(&MF_MT_FRAME_SIZE)?;
+                    let (cw, ch) = ((size >> 32) as usize, (size & 0xffff_ffff) as usize);
+                    let stride = t.GetUINT32(&MF_MT_DEFAULT_STRIDE).map_or(cw, |s| (s as i32).unsigned_abs() as usize).max(cw);
+                    let mut area = MFVideoArea::default();
+                    let shown = t.GetBlob(&MF_MT_MINIMUM_DISPLAY_APERTURE,
+                        std::slice::from_raw_parts_mut(&mut area as *mut MFVideoArea as *mut u8, std::mem::size_of::<MFVideoArea>()), None);
+                    let (w, h) = match shown {
+                        Ok(()) if area.Area.cx > 0 && area.Area.cy > 0 => ((area.Area.cx as usize).min(cw), (area.Area.cy as usize).min(ch)),
+                        _ => (cw, ch),
+                    };
+                    return Ok((stride, ch, w & !1, h & !1));
+                }
+                unreachable!()
+            }
+        }
+
+        /// One access unit in; the newest picture it gave, as RGBA into `rgba`, and its size.
+        pub fn decode(&mut self, annexb: &[u8], rgba: &mut Vec<u8>) -> Result<Option<(usize, usize)>> {
+            // SAFETY: Media Foundation calls; buffers are locked only while copied, within their lengths
+            unsafe {
+                let buf = MFCreateMemoryBuffer(annexb.len() as u32)?;
+                let mut p = std::ptr::null_mut();
+                buf.Lock(&mut p, None, None)?;
+                std::ptr::copy_nonoverlapping(annexb.as_ptr(), p, annexb.len());
+                buf.Unlock()?;
+                buf.SetCurrentLength(annexb.len() as u32)?;
+                let sample = MFCreateSample()?;
+                sample.AddBuffer(&buf)?;
+                sample.SetSampleTime(self.frame * 166_667)?; // 60 a second; only their order matters here
+                self.frame += 1;
+                let mut shown = None;
+                if let Err(e) = self.mft.ProcessInput(0, &sample, 0) {
+                    if e.code() != MF_E_NOTACCEPTING { return Err(e); }
+                    shown = self.drain(rgba)?; // it still holds pictures: take them, then it takes this frame
+                    self.mft.ProcessInput(0, &sample, 0)?;
+                }
+                Ok(self.drain(rgba)?.or(shown))
+            }
+        }
+
+        /// Takes every finished picture (keeping the newest); its size, if there was one.
+        unsafe fn drain(&mut self, rgba: &mut Vec<u8>) -> Result<Option<(usize, usize)>> {
+            unsafe {
+                let mut got = None;
+                loop {
+                    let info = self.mft.GetOutputStreamInfo(0)?;
+                    let provides = (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0) as u32;
+                    let ours = if info.dwFlags & provides != 0 || info.cbSize == 0 { None } else {
+                        let s = MFCreateSample()?;
+                        s.AddBuffer(&MFCreateMemoryBuffer(info.cbSize)?)?;
+                        Some(s)
+                    };
+                    let mut data = [MFT_OUTPUT_DATA_BUFFER { dwStreamID: 0, pSample: ManuallyDrop::new(ours), dwStatus: 0, pEvents: ManuallyDrop::new(None) }];
+                    let mut status = 0;
+                    let done = self.mft.ProcessOutput(0, &mut data, &mut status);
+                    let sample = ManuallyDrop::take(&mut data[0].pSample);
+                    drop(ManuallyDrop::take(&mut data[0].pEvents));
+                    match done {
+                        Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => { self.layout = Some(Self::nv12_out(&self.mft)?); continue; } // the size is known (or changed)
+                        Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(got),
+                        other => other?,
+                    }
+                    let (Some(sample), Some((stride, rows, w, h))) = (sample, self.layout) else { continue };
+                    let buf = sample.ConvertToContiguousBuffer()?;
+                    let (mut p, mut len) = (std::ptr::null_mut(), 0u32);
+                    buf.Lock(&mut p, None, Some(&mut len))?;
+                    let src = std::slice::from_raw_parts(p, len as usize);
+                    if src.len() >= stride * rows + stride * (h / 2) && h <= rows { // a whole picture, as the layout says
+                        super::nv12_to_rgba(src, stride, rows, w, h, rgba);
+                        got = Some((w, h));
+                    }
+                    buf.Unlock()?;
+                }
+            }
+        }
+    }
+
+    impl Drop for Decoder {
+        fn drop(&mut self) {
+            // SAFETY: ends the stream and balances new()'s MFStartup
+            unsafe {
+                let _ = self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+                let _ = self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+                let _ = MFShutdown();
+            }
+        }
+    }
+
     impl Drop for Encoder {
         fn drop(&mut self) {
             // SAFETY: ends the stream and balances new()'s MFStartup
@@ -357,6 +557,34 @@ mod tests {
         yuv.nv12(&mut nv12);
         assert_eq!(nv12.len(), w * h * 3 / 2);
         assert_eq!(&nv12[w * h..w * h + 2], &[128, 128]);
+    }
+
+    /// Windows' decoder (where there is one) turns our encoder's frames back into the picture: the right (cropped) size,
+    /// the right colours, a picture for every frame with no delay, keyframe first and also after a size change.
+    #[test]
+    fn decoder_round_trip() {
+        let mut dec = H264Decoder::new().unwrap();
+        println!("decoder: {}", dec.which());
+        #[cfg(windows)]
+        assert_eq!(dec.which(), "Windows");
+        for (w, h, color) in [(640usize, 360usize, [200u8, 40, 40]), (1280, 720, [40, 200, 40])] { // 360: not a multiple of 16
+            let rgba: Vec<u8> = (0..w * h).flat_map(|_| [color[0], color[1], color[2], 255]).collect();
+            let mut yuv = Yuv::default();
+            yuv.from_rgba(&rgba, w, h);
+            let mut enc = H264::new(w, h, 60, 4_000_000, false).unwrap();
+            let mut shown = 0;
+            for n in 0..20 {
+                let au = enc.encode(&yuv, n == 0).unwrap();
+                if au.is_empty() { continue; }
+                if let Some(size) = dec.decode(&au).unwrap() {
+                    assert_eq!(size, (w, h));
+                    let px = &dec.rgba[(h / 2 * w + w / 2) * 4..][..3]; // the middle pixel
+                    for (got, want) in px.iter().zip(color) { assert!((*got as i32 - want as i32).abs() < 12, "{px:?} vs {color:?}"); }
+                    shown += 1;
+                }
+            }
+            assert!(shown >= 15, "{shown} pictures of 20 frames at {w}x{h}");
+        }
     }
 
     /// Whichever encoder this machine has, its output is H.264 openh264 decodes, at the right size, and a keyframe

@@ -1019,9 +1019,8 @@ fn scale_nearest(src: &[u8], sw: usize, sh: usize, w: usize, h: usize, out: &mut
 /// keyframe until the first picture, and after anything that leaves the frames that follow unusable (a lost packet,
 /// keys changing as people join or leave, a decoder error): it asks (RTCP PLI) rather than sit on a frozen image.
 struct VideoIn {
-    dec: openh264::decoder::Decoder,
+    dec: crate::encode::H264Decoder, // Windows' own decoder, else openh264; its pictures as RGBA
     frame: Vec<u8>,
-    rgba: Vec<u8>,
     last_seq: Option<u16>,
     broken: bool,
     got_picture: bool,
@@ -1032,13 +1031,13 @@ struct VideoIn {
 
 impl VideoIn {
     fn new() -> Result<Self, Box<dyn Error>> {
-        Ok(VideoIn { dec: openh264::decoder::Decoder::new()?, frame: Vec::new(), rgba: Vec::new(), last_seq: None, broken: false,
+        Ok(VideoIn { dec: crate::encode::H264Decoder::new()?, frame: Vec::new(), last_seq: None, broken: false,
             got_picture: false, last_pli: Instant::now() - Duration::from_secs(9), heard: Instant::now(), c: [0; 8] })
     }
 
     fn counts(&self) -> String {
         let c = self.c;
-        format!("video={} frames={} lost={} bad_dave={} bad_decode={} no_picture={} shown={} pli={}", c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7])
+        format!("decoder={} video={} frames={} lost={} bad_dave={} bad_decode={} no_picture={} shown={} pli={}", self.dec.which(), c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7])
     }
 
     /// Asks `ssrc` for a keyframe, from `mine`, if we need one and haven't asked in the last second.
@@ -1078,22 +1077,73 @@ impl VideoIn {
         if self.broken { self.broken = false; self.got_picture = false; self.c[2] += 1; return None; } // wait for the next keyframe
         let user = sh.users.lock().unwrap().get(&ssrc).copied().unwrap_or(0);
         let Some(annexb) = sh.dave.lock().unwrap().decrypt(user, &whole) else { self.c[3] += 1; self.got_picture = false; return None };
-        let yuv = match self.dec.decode(&annexb) {
-            Ok(Some(yuv)) => yuv,
+        let (w, h) = match self.dec.decode(&annexb) {
+            Ok(Some(size)) => size,
             Ok(None) => { self.c[5] += 1; return None } // needs more (or a keyframe) first
             Err(e) => {
-                if self.c[4] == 0 { diag(sh, &format!("video decode error: {e}")); }
+                // the first few in full, then 1 in 200: what the stream holds that the decoder won't take
+                if self.c[4] < 8 || self.c[4] % 200 == 0 {
+                    diag(sh, &format!("video decode error #{} after {} shown: {e} | {} bytes, {}", self.c[4], self.c[6], annexb.len(), nal_summary(&annexb)));
+                }
                 self.c[4] += 1;
                 self.got_picture = false;
                 return None;
             }
         };
-        let (w, h) = openh264::formats::YUVSource::dimensions(&yuv);
-        self.rgba.resize(w * h * 4, 0);
-        yuv.write_rgba8(&mut self.rgba);
         self.got_picture = true;
         self.c[6] += 1;
-        Some(eframe::egui::ColorImage::from_rgba_unmultiplied([w, h], &self.rgba))
+        Some(eframe::egui::ColorImage::from_rgba_unmultiplied([w, h], &self.dec.rgba))
+    }
+}
+
+/// For the call log: each NAL unit of an Annex B frame: its type, and for an SPS the profile and level, for a slice
+/// its type (P, B, I, …) and, for P and B, how many reference pictures it may use.
+fn nal_summary(annexb: &[u8]) -> String {
+    let mut out = Vec::new();
+    for nal in split_annexb(annexb) {
+        let Some(&h) = nal.first() else { continue };
+        let t = h & 0x1f;
+        out.push(match t {
+            7 if nal.len() >= 4 => format!("SPS(profile {} constraints {:02x} level {})", nal[1], nal[2], nal[3]),
+            1 | 5 => {
+                let mut r = Bits(&nal[1..], 0);
+                let (_first_mb, kind) = (r.ue(), r.ue().map(|k| ["P", "B", "I", "SP", "SI"][k as usize % 5]));
+                format!("{}{}(nal_ref {})", if t == 5 { "IDR-" } else { "" }, kind.unwrap_or("?"), h >> 5)
+            }
+            _ => format!("nal{t}"),
+        });
+    }
+    out.join(" ")
+}
+
+/// The NAL units of an Annex B buffer (3- or 4-byte start codes).
+fn split_annexb(b: &[u8]) -> Vec<&[u8]> {
+    let mut starts = Vec::new();
+    let mut i = 0;
+    while i + 3 <= b.len() {
+        if b[i] == 0 && b[i + 1] == 0 && b[i + 2] == 1 { starts.push(i + 3); i += 3; } else { i += 1; }
+    }
+    starts.iter().enumerate().map(|(k, &s)| {
+        let end = starts.get(k + 1).map_or(b.len(), |&n| n - 3);
+        let end = if end > s && b[end - 1] == 0 && starts.get(k + 1).is_some() { end - 1 } else { end }; // a 4-byte start code's extra 0
+        &b[s..end.max(s)]
+    }).collect()
+}
+
+/// Reads H.264's Exp-Golomb numbers (enough for the first fields of a slice header).
+struct Bits<'a>(&'a [u8], usize);
+impl Bits<'_> {
+    fn bit(&mut self) -> Option<u32> {
+        let b = (*self.0.get(self.1 / 8)? >> (7 - self.1 % 8)) & 1;
+        self.1 += 1;
+        Some(b as u32)
+    }
+    fn ue(&mut self) -> Option<u32> {
+        let mut zeros = 0;
+        while self.bit()? == 0 { zeros += 1; if zeros > 31 { return None; } }
+        let mut v = 0;
+        for _ in 0..zeros { v = (v << 1) | self.bit()?; }
+        Some((1 << zeros) - 1 + v)
     }
 }
 
@@ -1290,6 +1340,34 @@ mod tests {
         assert!(mix.by_ref().take(4).all(|s| s == 0.0)); // dry
         queues.lock().unwrap().get_mut(&1).unwrap().extend([0.1, 0.9]);
         assert!(mix.by_ref().take(4).all(|s| s == 0.0)); // a little arriving doesn't restart it: buffering again
+    }
+
+    #[test]
+    fn delimited_frames_keep_decoding() {
+        // the official client's frames: each led by an access unit delimiter (NAL 9), through the decoder VideoIn uses
+        let (w, h) = (640, 360);
+        let mut enc = crate::encode::H264::new(w, h, 60, 4_000_000, true).unwrap();
+        let mut dec = crate::encode::H264Decoder::new().unwrap();
+        let (mut rgba, mut yuv, mut shown) = (vec![0u8; w * h * 4], crate::encode::Yuv::default(), 0);
+        for i in 0..90usize {
+            for (k, px) in rgba.chunks_mut(4).enumerate() { // something that changes a lot every frame
+                let v = ((k * 7 + i * 13) ^ (k / w * 3)) as u8;
+                px.copy_from_slice(&[v, v.wrapping_mul(3), v.wrapping_add(i as u8), 255]);
+            }
+            yuv.from_rgba(&rgba, w, h);
+            let au = enc.encode(&yuv, i == 0).unwrap();
+            if au.is_empty() { continue; }
+            let f = [&[0, 0, 0, 1, 0x09, 0xf0][..], &au].concat(); // the delimiter first
+            if dec.decode(&f).unwrap_or_else(|e| panic!("frame {i}: {e}")).is_some() { shown += 1; }
+        }
+        assert!(shown >= 85, "{shown} of 90 shown");
+    }
+
+    #[test]
+    fn nal_summaries() {
+        // SPS (High 100, level 4.2), then an IDR I slice (first_mb 0 = "1", slice_type 7 = "0001000"), then a B slice (1)
+        let f = [0, 0, 0, 1, 0x67, 100, 0, 42, 0xff, 0, 0, 1, 0x65, 0b1000_1000, 0, 0, 0, 1, 0x41, 0b1010_0000];
+        assert_eq!(nal_summary(&f), "SPS(profile 100 constraints 00 level 42) IDR-I(nal_ref 3) B(nal_ref 2)");
     }
 
     #[test]
