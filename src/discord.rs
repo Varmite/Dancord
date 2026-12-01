@@ -32,6 +32,7 @@ pub struct Channel {
     pub voice: bool,     // a server voice channel: clicking joins it
     pub members: Vec<String>, // group DMs: the other people's user ids (not us); empty otherwise
     pub owner: String,        // group DMs: whose group it is; empty otherwise
+    pub category: String,     // server channels: the category's name, a header in the list; empty outside one
 }
 
 pub struct Emoji {
@@ -159,6 +160,7 @@ pub enum Ev {
     DmOpened(Channel),
     Typing { channel_id: String, user_id: String },
     React { channel_id: String, message_id: String, user_id: String, reaction: Reaction, add: bool },
+    Pins(String, Result<Vec<Msg>, String>), // a channel's pinned messages, newest first, or why they couldn't load
 }
 
 pub type Ws = tungstenite::WebSocket<MaybeTlsStream<std::net::TcpStream>>;
@@ -363,14 +365,20 @@ pub fn segments(text: &str) -> Vec<Seg<'_>> {
 
 fn parse_guild(v: &Value) -> Option<Guild> {
     let name = v["name"].as_str().or(v["properties"]["name"].as_str())?; // unavailable guilds have no name
-    let mut chans: Vec<&Value> = v["channels"].as_array().into_iter().flatten()
+    let all = v["channels"].as_array().map_or(&[][..], Vec::as_slice);
+    let categories: HashMap<String, (i64, String)> = all.iter().filter(|c| c["type"].as_u64() == Some(4))
+        .map(|c| (s(&c["id"]), (c["position"].as_i64().unwrap_or(0), s(&c["name"])))).collect();
+    let mut chans: Vec<&Value> = all.iter()
         .filter(|c| matches!(c["type"].as_u64(), Some(0 | 2 | 5))) // text, voice, announcement
         .collect();
-    // shortcut: ignores categories and permission overwrites; hidden channels show and 403 on open.
-    chans.sort_by_key(|c| c["position"].as_i64());
+    // shortcut: ignores permission overwrites; hidden channels show and 403 on open.
+    // Discord's order: channels outside categories first, then by category; in each, text before voice, then position
+    let cat = |c: &Value| c["parent_id"].as_str().and_then(|p| categories.get(p));
+    chans.sort_by_key(|c| (cat(c).map_or(i64::MIN, |k| k.0), cat(c).map(|_| s(&c["parent_id"])).unwrap_or_default(), c["type"].as_u64() == Some(2), c["position"].as_i64(), s(&c["id"])));
     let channels = chans.iter().map(|c| {
         let voice = c["type"].as_u64() == Some(2);
-        Channel { id: s(&c["id"]), name: format!("{} {}", if voice { "🔊" } else { "#" }, s(&c["name"])), icon: String::new(), user_id: String::new(), voice, members: Vec::new(), owner: String::new() }
+        Channel { id: s(&c["id"]), name: format!("{} {}", if voice { "🔊" } else { "#" }, s(&c["name"])), icon: String::new(), user_id: String::new(),
+            voice, members: Vec::new(), owner: String::new(), category: cat(c).map_or(String::new(), |k| k.1.clone()) }
     }).collect();
     let emojis = v["emojis"].as_array().into_iter().flatten().filter(|e| e["available"].as_bool() != Some(false)).map(|e| {
         let (name, id, animated) = (s(&e["name"]), s(&e["id"]), e["animated"].as_bool() == Some(true));
@@ -402,7 +410,7 @@ fn parse_dms(d: &Value) -> Guild {
             _ => (String::new(), String::new()), // group without an icon: initials
         };
         let members = if c["type"].as_u64() == Some(3) { people.iter().map(|u| s(&u["id"])).collect() } else { Vec::new() };
-        Channel { id: s(&c["id"]), name, icon, user_id, voice: false, members, owner: s(&c["owner_id"]) }
+        Channel { id: s(&c["id"]), name, icon, user_id, voice: false, members, owner: s(&c["owner_id"]), category: String::new() }
     }).collect();
     Guild { id: "@me".into(), name: "Direct Messages".into(), icon: String::new(), channels, emojis: Vec::new(), roles: HashMap::new(), owner: String::new() }
 }
@@ -746,6 +754,23 @@ pub fn pin(token: String, channel: String, id: String, tx: Sender<Ev>, ctx: Cont
     rest(token, "PUT", format!("/channels/{channel}/pins/{id}"), None, "Pin failed", tx, ctx);
 }
 
+/// The channel's pinned messages (newest first), for the pins popup.
+pub fn fetch_pins(token: String, channel: String, tx: Sender<Ev>, ctx: Context) {
+    std::thread::spawn(move || {
+        let pins = get(&token, &format!("/channels/{channel}/messages/pins?limit=50")).map(|v| parse_pins(&v)).map_err(|e| e.to_string());
+        let _ = tx.send(Ev::Pins(channel, pins));
+        ctx.request_repaint();
+    });
+}
+
+/// `{"items": [{"pinned_at", "message"}], "has_more"}` (current), or a bare array of messages (the older endpoint).
+fn parse_pins(v: &Value) -> Vec<Msg> {
+    match v["items"].as_array() {
+        Some(items) => items.iter().map(|p| parse_msg(&p["message"])).collect(),
+        None => v.as_array().into_iter().flatten().map(parse_msg).collect(),
+    }
+}
+
 /// Adds (or with `add` false, removes) our reaction. `key`: the emoji, or name:id for custom ones.
 pub fn react(token: String, channel: String, id: String, key: &str, add: bool, tx: Sender<Ev>, ctx: Context) {
     let path = format!("/channels/{channel}/messages/{id}/reactions/{}/@me", percent(key));
@@ -999,8 +1024,24 @@ mod tests {
             {"id": "b", "name": "two", "type": 0, "position": 2},
             {"id": "v", "name": "voice", "type": 2, "position": 0},
             {"id": "a", "name": "one", "type": 5, "position": 1}]})).unwrap();
-        assert_eq!(g.channels.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["v", "a", "b"]);
-        assert!(g.channels[0].voice && g.channels[0].name == "🔊 voice" && !g.channels[1].voice);
+        assert_eq!(g.channels.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["a", "b", "v"]); // text before voice, as in Discord
+        assert!(g.channels[2].voice && g.channels[2].name == "🔊 voice" && !g.channels[0].voice);
+        // categories: loose channels first, then each category in its own position, whatever the channels' positions
+        let g = parse_guild(&json!({"id": "1", "name": "G", "channels": [
+            {"id": "k2", "name": "Games", "type": 4, "position": 1},
+            {"id": "k1", "name": "Info", "type": 4, "position": 0},
+            {"id": "g", "name": "lfg", "type": 0, "position": 0, "parent_id": "k2"},
+            {"id": "r", "name": "rules", "type": 0, "position": 5, "parent_id": "k1"},
+            {"id": "gv", "name": "party", "type": 2, "position": 0, "parent_id": "k2"},
+            {"id": "x", "name": "loose", "type": 0, "position": 9},
+            {"id": "o", "name": "orphan", "type": 0, "position": 1, "parent_id": "gone"}]})).unwrap();
+        let msg = |id: &str| json!({"id": id, "content": format!("pinned {id}"), "author": {"id": "1", "username": "u"}, "timestamp": "2024-03-05T14:07:00+00:00"});
+        let pins = parse_pins(&json!({"items": [{"pinned_at": "2024-03-06T00:00:00+00:00", "message": msg("2")}, {"pinned_at": "x", "message": msg("1")}], "has_more": false}));
+        assert_eq!(pins.iter().map(|m| (m.id.as_str(), m.content.as_str())).collect::<Vec<_>>(), [("2", "pinned 2"), ("1", "pinned 1")]);
+        assert_eq!(parse_pins(&json!([msg("7")]))[0].id, "7"); // the older endpoint's bare array
+        assert!(parse_pins(&json!({"items": []})).is_empty());
+        let order: Vec<(&str, &str)> = g.channels.iter().map(|c| (c.id.as_str(), c.category.as_str())).collect();
+        assert_eq!(order, [("o", ""), ("x", ""), ("r", "Info"), ("g", "Games"), ("gv", "Games")]);
         assert!(parse_guild(&json!({"id": "2", "unavailable": true})).is_none());
         assert_eq!(parse_guild(&json!({"id": "3", "properties": {"name": "P", "owner_id": "42"}})).unwrap().owner, "42");
 

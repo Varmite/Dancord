@@ -81,6 +81,7 @@ struct App {
     settings: plugins::Settings,
     show_settings: bool,
     show_members: bool, // the member list on the right (group DMs and servers)
+    collapsed: HashSet<String>, // server categories folded shut in the channel list: "guild id/category name"
     member_lists: HashMap<String, Vec<discord::ListItem>>, // server id -> its member list, as far as Discord has sent it
     relationships: HashMap<String, u8>, // user id -> discord::FRIEND / INCOMING / OUTGOING (2: blocked)
     friends_tab: usize,                 // the Friends page: Online, All, Pending, Add Friend
@@ -132,6 +133,7 @@ struct App {
     msgs: HashMap<String, Vec<Msg>>,
     input: String,
     picker: Option<Picker>,
+    pins: Option<(String, Option<Result<Vec<discord::Msg>, String>>)>, // the pins popup: (channel, its pins or the error; None while loading)
     tray: Option<Box<dyn std::any::Any>>, // the tray icon (Windows), kept alive while the app runs
     rang: bool, // an incoming call was ringing last pass: one appearing brings a hidden window back
     emoji_pick: usize, // which :name: suggestion is highlighted (up and down change it)
@@ -165,12 +167,12 @@ impl App {
             .or_else(|| std::fs::read_to_string(token_path()?).ok())
             .map(|t| t.trim().to_owned()).filter(|t| !t.is_empty());
         let mut app = App { ctx: ctx.clone(), tx, rx, token: None, token_input: String::new(), me: String::new(), me_avatar: String::new(), me_id: String::new(), presence: HashMap::new(), nitro: false,
-            settings: plugins::Settings::load(settings_path()), show_settings: false, show_members: true, member_lists: HashMap::new(), relationships: HashMap::new(), friends_tab: 0, friend_name: String::new(), friend_result: None, unfriend: None, update: None, updating: None, update_note: None, camera_sent: false, tile_tex: HashMap::new(), go_live: None, share: Default::default(), viewer: None, status: String::new(),
+            settings: plugins::Settings::load(settings_path()), show_settings: false, show_members: true, collapsed: HashSet::new(), member_lists: HashMap::new(), relationships: HashMap::new(), friends_tab: 0, friend_name: String::new(), friend_result: None, unfriend: None, update: None, updating: None, update_note: None, camera_sent: false, tile_tex: HashMap::new(), go_live: None, share: Default::default(), viewer: None, status: String::new(),
             gw: None, users: HashMap::new(), in_voice: HashMap::new(), joining: None, voice_session: None, voice_server: None,
             ring_on_join: false, call: None, incoming: None, voice_flags: HashMap::new(), sharing: None, watching: None, pending_watch: None,
             stream_frame: Arc::default(), stream_tex: None, reply_to: None, editing: None, typing: HashMap::new(),
             typing_sent: std::time::Instant::now() - Duration::from_secs(60), history_done: Default::default(), scrolled_back: HashSet::new(), loading_older: None, menu: None, profile: None, settings_tab: 0, devices: None, zoom_draft: None, dm_filter: String::new(),
-            guilds: Vec::new(), guild: 0, channel: None, msgs: HashMap::new(), input: String::new(), picker: None, tray: None, rang: false, emoji_pick: 0, gif_query: String::new(), gifs: Vec::new(), playing: None, video: None, sounds: Default::default(), last_channel: HashMap::new(), unread: HashSet::new(), mentions: HashMap::new(), ctx_menu: None,
+            guilds: Vec::new(), guild: 0, channel: None, msgs: HashMap::new(), input: String::new(), picker: None, pins: None, tray: None, rang: false, emoji_pick: 0, gif_query: String::new(), gifs: Vec::new(), playing: None, video: None, sounds: Default::default(), last_channel: HashMap::new(), unread: HashSet::new(), mentions: HashMap::new(), ctx_menu: None,
             email: String::new(), password: String::new(), mfa_ticket: None, mfa_code: String::new(),
             qr: None, qr_user: String::new(), qr_stop: Arc::default(),
             logo: ctx.load_texture("logo", egui::ColorImage::from_rgba_unmultiplied([128, 128], &logo::logo_rgba(128)), Default::default()) };
@@ -374,6 +376,10 @@ impl App {
             Ev::Mfa(ticket) => { self.mfa_ticket = Some(ticket); self.status.clear(); }
             Ev::Qr(w, dark) => { self.qr = Some((w, dark)); self.qr_user.clear(); }
             Ev::Gifs(g) => self.gifs = g,
+            Ev::Pins(ch, mut got) => {
+                if let Ok(list) = &mut got { self.name_all(list); }
+                if let Some((open, pins)) = &mut self.pins && *open == ch { *pins = Some(got); } // still open on that channel
+            }
             Ev::QrUser(u) => { log(&format!("QR scanned by {u}")); self.qr_user = u; }
         }
     }
@@ -876,6 +882,7 @@ impl App {
         let mut filter = self.dm_filter.clone();
         let mut menu_open = None; // a channel or DM right-clicked in the list
         let mut friends_click = false;
+        let mut fold: Option<String> = None; // a category header clicked: fold it shut or open
         let side = Panel::left("channels").resizable(true).default_size(294.0).frame(Frame::new().fill(SIDEBAR)).show(ui, |ui| {
             Panel::bottom("me-pad").exact_size(ME_SPACE).frame(Frame::NONE).show(ui, |_| {});
             if self.joining.is_some() {
@@ -909,7 +916,19 @@ impl App {
                         ui.horizontal(|ui| { ui.add_space(10.0); ui.label(RichText::new("Direct Messages").size(14.0).color(MUTED)); });
                         ui.add_space(4.0);
                     }
+                    let mut heading: Option<&str> = None; // the category whose header is drawn last
                     for c in &g.channels {
+                        if !c.category.is_empty() {
+                            let key = format!("{}/{}", g.id, c.category);
+                            let shut = self.collapsed.contains(&key);
+                            if heading != Some(c.category.as_str()) {
+                                heading = Some(&c.category);
+                                if category_row(ui, &c.category, shut).clicked() { fold = Some(key); }
+                            }
+                            // folded: only the open channel (and a voice channel we're in) stays, as in Discord
+                            let ours = self.in_voice.get(&c.id).is_some_and(|p| p.contains(&self.me_id));
+                            if shut && self.channel.as_ref() != Some(&c.id) && !ours { continue; }
+                        }
                         let st = if c.user_id.is_empty() { None } else { status_of(&c.user_id) };
                         let people = self.in_voice.get(&c.id).filter(|p| !p.is_empty());
                         let live = |id: &String| self.voice_flags.get(id).is_some_and(|f| f.streaming);
@@ -995,6 +1014,7 @@ impl App {
             });
         });
 
+        let mut pins_click = false; // the 📌 button: open or close the pins popup
         let head = Panel::top("header").exact_size(HEAD).frame(Frame::new().fill(MAIN).inner_margin(Margin::symmetric(16, 0))).show(ui, |ui| {
             ui.horizontal_centered(|ui| {
                 let name = channel_name.as_deref().unwrap_or(if self.guild == 0 { "Friends" } else { "Dancord" });
@@ -1015,6 +1035,7 @@ impl App {
                         if icon_button(ui, "👥", false, if self.show_members { "Hide Member List" } else { "Show Member List" }).clicked() {
                             self.show_members = !self.show_members;
                         }
+                        if icon_button(ui, "📌", false, "Pinned Messages").clicked() { pins_click = true; }
                     });
                 }
                 // DMs: start (or join) a call
@@ -1025,6 +1046,7 @@ impl App {
                         if group.is_some() && icon_button(ui, "👥", false,if self.show_members { "Hide Member List" } else { "Show Member List" }).clicked() {
                             self.show_members = !self.show_members;
                         }
+                        if icon_button(ui, "📌", false, "Pinned Messages").clicked() { pins_click = true; }
                         if !here && icon_button(ui, "📞", false, if others { "Join Voice Call" } else { "Start Voice Call" }).clicked() {
                             join = Some((None, ch.clone()));
                         }
@@ -1118,6 +1140,7 @@ impl App {
         if settings_click { self.show_settings = !self.show_settings; }
         self.dm_filter = filter;
         if friends_click { self.channel = None; }
+        if let Some(k) = fold { if !self.collapsed.remove(&k) { self.collapsed.insert(k); } }
         if menu_open.is_some() { self.ctx_menu = menu_open; }
         if let Some(id) = profile_click { self.open_profile(id); }
         self.apply_call_clicks(call_clicks);
@@ -1228,6 +1251,8 @@ impl App {
             }
             self.picker_ui(&ch);
         }
+        if pins_click { self.toggle_pins(); }
+        self.pins_ui();
         CentralPanel::default().frame(Frame::new().fill(MAIN)).show(ui, |ui| {
             if self.guild == 0 && self.channel.is_none() { self.friends_ui(ui); return; } // the DM home: Friends, as in Discord
             let Some(list) = self.channel.as_ref().and_then(|c| self.msgs.get(c)) else {
@@ -2072,6 +2097,59 @@ impl App {
     }
 
     /// Emoji and GIF picker, floating above the message box.
+    /// The 📌 button: opens the open channel's pinned messages (fetched fresh each time, pins change), or closes them.
+    fn toggle_pins(&mut self) {
+        let Some(ch) = self.channel.clone() else { return };
+        if self.pins.take().is_some_and(|(open, _)| open == ch) { return; } // was open here: now closed
+        self.pins = Some((ch.clone(), None));
+        discord::fetch_pins(self.token.clone().unwrap(), ch, self.tx.clone(), self.ctx.clone());
+    }
+
+    /// The pins popup, under the header on the right, as in Discord. Closes with Escape or on leaving the channel.
+    fn pins_ui(&mut self) {
+        if self.pins.as_ref().is_some_and(|(ch, _)| Some(ch) != self.channel.as_ref()) || self.ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.pins = None;
+        }
+        let Some((_, list)) = &self.pins else { return };
+        let (ctx, h24) = (self.ctx.clone(), self.settings.time_24h);
+        let mut close = false;
+        egui::Window::new("pins").title_bar(false).resizable(false).collapsible(false)
+            .anchor(Align2::RIGHT_TOP, vec2(-16.0, 56.0) /* just under the 48 px header */).fixed_size(vec2(420.0, 460.0))
+            .frame(Frame::new().fill(SIDEBAR).corner_radius(10).inner_margin(12).shadow(Shadow { offset: [0, 4], blur: 20, spread: 0, color: Color32::from_black_alpha(140) }))
+            .show(&ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Pinned Messages").strong().size(16.0).color(TEXT));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(egui::Button::new(RichText::new("✕").color(MUTED)).frame(false)).on_hover_text("Close").clicked() { close = true; }
+                    });
+                });
+                ui.separator();
+                ScrollArea::vertical().auto_shrink(false).show(ui, |ui| match list {
+                    None => { ui.label(RichText::new("Loading…").color(MUTED)); }
+                    Some(Err(e)) => { ui.label(RichText::new(format!("Couldn't load pinned messages: {e}")).color(DELETED)); }
+                    Some(Ok(l)) if l.is_empty() => { ui.label(RichText::new("This channel doesn't have any pinned messages yet.").color(MUTED)); }
+                    Some(Ok(l)) => for m in l {
+                        Frame::new().fill(MAIN).corner_radius(8).inner_margin(10).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal_top(|ui| {
+                                avatar(ui, &m.author, &m.avatar, 32.0, None, MAIN);
+                                ui.vertical(|ui| {
+                                    ui.horizontal(|ui| {
+                                        rich_text(ui, &m.author, 15.0, false, |t| RichText::new(t).strong().size(15.0).color(TEXT));
+                                        ui.label(RichText::new(fmt_time(m.when, h24)).small().color(MUTED));
+                                    });
+                                    if !m.content.is_empty() { rich_text(ui, &m.content, 15.0, true, |t| RichText::new(t).size(15.0).color(TEXT)); }
+                                    if !m.media.is_empty() { ui.label(RichText::new(format!("📎 {} attachment(s)", m.media.len())).small().color(MUTED)); }
+                                });
+                            });
+                        });
+                        ui.add_space(6.0);
+                    },
+                });
+            });
+        if close { self.pins = None; }
+    }
+
     fn picker_ui(&mut self, channel: &str) {
         let Some(tab) = self.picker else { return };
         if self.ctx.input(|i| i.key_pressed(Key::Escape)) { self.picker = None; return; }
@@ -2849,6 +2927,18 @@ fn guild_icon(ui: &mut egui::Ui, g: &Guild, selected: bool, unread: bool, pings:
     }
     if pings > 0 { mention_badge(ui, rect.right_bottom() - vec2(4.0, 4.0), pings, RAIL); }
     resp.on_hover_text(&g.name)
+}
+
+/// A category's header in a server's channel list: a chevron (pointing right when folded) and the name in capitals.
+fn category_row(ui: &mut egui::Ui, name: &str, shut: bool) -> egui::Response {
+    ui.add_space(12.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 18.0), Sense::click());
+    let color = if resp.hovered() { TEXT } else { MUTED };
+    let c = egui::pos2(rect.left() + 8.0, rect.center().y);
+    let pts = if shut { vec![c + vec2(-1.5, -3.5), c + vec2(2.0, 0.0), c + vec2(-1.5, 3.5)] } else { vec![c + vec2(-3.5, -1.5), c + vec2(0.0, 2.0), c + vec2(3.5, -1.5)] };
+    ui.painter().line(pts, Stroke::new(1.6, color));
+    ui.painter().text(egui::pos2(rect.left() + 16.0, rect.center().y), Align2::LEFT_CENTER, name.to_uppercase(), FontId::proportional(12.0), color);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// Channel list row. DMs get the person's picture with their status (or the group's icon).
