@@ -218,7 +218,7 @@ fn run(t: &Target, sh: Shared, connected: &AtomicBool, ctx: &Context) -> Result<
                         ws.send(Message::text(json!({"op": 1, "d": {"protocol": "udp", "codecs": codecs,
                             "data": {"address": ip, "port": port, "mode": mode}}}).to_string()))?;
                         video_ssrc = (d["streams"][0]["ssrc"].as_u64().unwrap_or(0) as u32, d["streams"][0]["rtx_ssrc"].as_u64().unwrap_or(0) as u32);
-                        diag(&sh, &format!("voice ready: ssrc {ssrc}, modes {modes:?}, using {mode}"));
+                        diag(&sh, &format!("voice ready: ssrc {ssrc}, modes {modes:?}, using {mode}, streams {}", d["streams"]));
                         udp = Some((sock, ssrc));
                     }
                     Some(4) => { // session description: the transport key; media can flow
@@ -562,6 +562,7 @@ fn recv_loop(sock: UdpSocket, tr: &Transport, sh: &Shared, ctx: &Context, camera
     sock.set_read_timeout(Some(Duration::from_millis(300)))?;
     let mut decoders: HashMap<u32, OpusDecoder> = HashMap::new();
     let mut last_seq: HashMap<u32, u16> = HashMap::new(); // per sender: the last packet decoded
+    let mut rr_logged = Instant::now() - Duration::from_secs(60); // receiver reports on our voice: logged every 10 s
     let (mut buf, mut pcm) = ([0u8; 2048], vec![0f32; MAX_PACKET_SAMPLES * 2]);
     while !sh.stop.load(Ordering::Relaxed) {
         let Ok(n) = sock.recv(&mut buf) else { continue };
@@ -570,6 +571,11 @@ fn recv_loop(sock: UdpSocket, tr: &Transport, sh: &Shared, ctx: &Context, camera
             let mut rtcp = pkt[..8].to_vec();
             if let Some(rest) = tr.open(pkt, 8) { rtcp.extend(rest); }
             if rtcp_asks_for_keyframe(&rtcp) { sh.camera_key.store(true, Ordering::Relaxed); }
+            // what the server says it got of our voice, to compare with what it says of our streams' video
+            if rtcp[1] == 201 && rr_logged.elapsed() > Duration::from_secs(10) {
+                diag(sh, &format!("voice feedback: {}", receiver_report(&rtcp, (rtcp[0] & 0x1f) as usize)));
+                rr_logged = Instant::now();
+            }
             continue;
         }
         if n >= 12 && pkt[1] & 0x7f == H264 { let _ = cameras.send(pkt.to_vec()); continue; }
@@ -691,7 +697,9 @@ fn video_rtp(frame: &[u8], seq: &mut u16, ts: u32, ssrc: u32, tr: &Transport) ->
         header.extend(ts.to_be_bytes());
         header.extend(ssrc.to_be_bytes());
         header.extend([0xBE, 0xDE, 0, 1]); // one-byte extensions, one word long
-        let mut body = vec![0x52, 0, 0, 0]; // id 5 (playout-delay), 3 bytes: zero delay
+        // id 5 (playout delay) marked 2 bytes long (0x51), zeros, one byte of padding: byte for byte what Discord-video-stream
+        // sent over UDP, which Discord took. We had marked it 3 bytes (0x52, as the RFC sizes it); Discord's reports on our video stayed at zero.
+        let mut body = vec![0x51, 0, 0, 0];
         body.extend(p);
         *seq = seq.wrapping_add(1);
         tr.seal(&header, &body)
@@ -789,18 +797,58 @@ fn video_send_loop(sock: UdpSocket, tr: &Transport, ssrc: u32, sh: &Shared, ctx:
 /// alone or inside a compound RTCP packet, whose parts after the first 8 bytes are encrypted.
 fn keyframe_requests(sock: UdpSocket, tr: &Transport, sh: &Shared, wants: &AtomicBool) {
     let _ = sock.set_read_timeout(Some(Duration::from_millis(300)));
-    let (mut buf, mut asked, mut logged, mut next_log) = ([0u8; 1500], 0u64, 0u64, Instant::now() + Duration::from_secs(5));
+    let (mut buf, mut next_log) = ([0u8; 1500], Instant::now() + Duration::from_secs(5));
+    // for the call log, everything that comes back while we stream: RTCP packets by (type, format), and anything else
+    // by RTP payload type, so we can see what Discord tells a sender (receiver reports, lost-packet requests, …)
+    let (mut rtcp_kinds, mut other, mut undecryptable, mut changed) = (std::collections::BTreeMap::<(u8, u8), u64>::new(), std::collections::BTreeMap::<u8, u64>::new(), 0u64, false);
+    // what the latest of each says, decoded: receiver reports (what got through), REMB (bitrate), APP packets (Discord's own)
+    let (mut seen, mut report, mut remb, mut apps) = (std::collections::BTreeSet::<(u8, u8)>::new(), String::new(), 0u64, std::collections::BTreeSet::<String>::new());
     while !sh.stop.load(Ordering::Relaxed) {
-        if Instant::now() >= next_log && asked != logged {
-            diag(sh, &format!("stream tx: viewers asked for {} keyframes", asked - logged));
-            (logged, next_log) = (asked, Instant::now() + Duration::from_secs(5));
+        if Instant::now() >= next_log {
+            next_log = Instant::now() + Duration::from_secs(5);
+            if changed {
+                diag(sh, &format!("stream tx feedback: rtcp (type, fmt)={rtcp_kinds:?} undecryptable={undecryptable} other_pt={other:?} | {report} | remb {remb} bps"));
+            }
+            changed = false;
         }
         let Ok(n) = sock.recv(&mut buf) else { continue };
-        if n < 8 || !(200..=206).contains(&buf[1]) { continue; } // RTP, not RTCP
+        changed = true;
+        if n < 8 || !(200..=206).contains(&buf[1]) { *other.entry(buf.get(1).map_or(0, |b| b & 0x7f)).or_default() += 1; continue; } // RTP, not RTCP
         let mut rtcp = buf[..8].to_vec();
-        if let Some(rest) = tr.open(&buf[..n], 8) { rtcp.extend(rest); }
-        if rtcp_asks_for_keyframe(&rtcp) { wants.store(true, Ordering::Relaxed); asked += 1; }
+        match tr.open(&buf[..n], 8) { Some(rest) => rtcp.extend(rest), None => undecryptable += 1 }
+        let mut rest = rtcp.as_slice();
+        while rest.len() >= 4 { // every packet in a compound one
+            let (kind, len) = ((rest[1], rest[0] & 0x1f), 4 * (u16::from_be_bytes([rest[2], rest[3]]) as usize + 1));
+            let p = &rest[..len.min(rest.len())];
+            *rtcp_kinds.entry(kind).or_default() += 1;
+            if seen.insert(kind) { diag(sh, &format!("stream tx feedback, first {kind:?}: {:02x?}", &p[..p.len().min(64)])); }
+            let be32 = |at: usize| p.get(at..at + 4).map(|b| u32::from_be_bytes(b.try_into().unwrap()));
+            match kind.0 {
+                201 => report = receiver_report(p, kind.1 as usize),
+                206 if kind.1 == 15 && p.get(12..16) == Some(b"REMB") => { // bitrate: 6-bit exponent, 18-bit mantissa
+                    if let Some(v) = be32(16) { remb = ((v & 0x3_ffff) as u64) << ((v >> 18) & 0x3f); }
+                }
+                204 => { // Discord's own: its 4-letter name and contents, each new one logged
+                    let what = format!("{} {:02x?}", String::from_utf8_lossy(p.get(8..12).unwrap_or_default()), &p[12.min(p.len())..p.len().min(40)]);
+                    if apps.len() < 20 && apps.insert(what.clone()) { diag(sh, &format!("stream tx feedback, app packet: {what}")); }
+                }
+                _ => {}
+            }
+            let Some(r) = rest.get(len..) else { break };
+            rest = r;
+        }
+        if rtcp_asks_for_keyframe(&rtcp) { wants.store(true, Ordering::Relaxed); }
     }
+}
+
+/// A receiver report (RTCP 201, `blocks` sources) in words: per source, how much was lost and the highest sequence
+/// number received, i.e. how far the server got with what we send it.
+fn receiver_report(p: &[u8], blocks: usize) -> String {
+    let be32 = |at: usize| p.get(at..at + 4).map(|b| u32::from_be_bytes(b.try_into().unwrap()));
+    (0..blocks).filter_map(|i| {
+        let b = 8 + 24 * i;
+        Some(format!("rr ssrc {} lost {}/256 total {} up to seq {}", be32(b)?, p.get(b + 4)?, be32(b + 4)? & 0xff_ffff, be32(b + 8)?))
+    }).collect::<Vec<_>>().join(", ")
 }
 
 /// True if any packet in this (decrypted) compound RTCP packet is a PLI or FIR.
@@ -881,6 +929,10 @@ impl VideoIn {
         let header_len = 12 + 4 * cc + if ext { 4 } else { 0 };
         let plain = tr.open(pkt, header_len)?;
         let skip = if ext { 4 * u16::from_be_bytes([pkt[header_len - 2], pkt[header_len - 1]]) as usize } else { 0 };
+        if self.c[0] == 1 { // the first packet from this sender, byte for byte where it counts, to compare with what we send
+            diag(sh, &format!("video from {ssrc}: rtp header {:02x?} extension {:02x?} payload starts {:02x?}",
+                &pkt[..header_len], &plain[..skip.min(plain.len())], &plain[skip.min(plain.len())..(skip + 4).min(plain.len())]));
+        }
         depacketize(plain.get(skip..)?, &mut self.frame);
         if pkt[1] & 0x80 == 0 { return None; } // more of this frame to come
         let whole = std::mem::take(&mut self.frame);
