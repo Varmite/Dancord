@@ -169,9 +169,9 @@ pub enum Ev {
 
 pub type Ws = tungstenite::WebSocket<MaybeTlsStream<std::net::TcpStream>>;
 
-/// Short read timeout so one thread can both read and heartbeat.
+/// Short read timeout so one thread can both read, heartbeat, and react promptly to outgoing commands / exit.
 pub fn set_read_timeout(ws: &mut Ws) -> std::io::Result<()> {
-    let t = Some(Duration::from_secs(1));
+    let t = Some(Duration::from_millis(100));
     match ws.get_mut() {
         MaybeTlsStream::Plain(s) => s.set_read_timeout(t),
         MaybeTlsStream::Rustls(s) => s.sock.set_read_timeout(t),
@@ -603,7 +603,9 @@ pub fn run_gateway(token: String, tx: Sender<Ev>, ctx: Context, cmds: std::sync:
         }
         tries = if up { 1 } else { tries + 1 };
         // back quickly (a call outlives only a short gap), slower while it keeps failing (offline): 1, 2, 4 … 30 s
-        std::thread::sleep(Duration::from_secs((1u64 << (tries - 1).min(5)).min(30)));
+        if matches!(cmds.recv_timeout(Duration::from_secs((1u64 << (tries - 1).min(5)).min(30))), Err(std::sync::mpsc::RecvTimeoutError::Disconnected)) {
+            return;
+        }
     }
 }
 
@@ -662,7 +664,7 @@ fn session(token: &str, tx: &Sender<Ev>, ctx: &Context, cmds: &std::sync::mpsc::
             match cmds.try_recv() {
                 Ok(cmd) => ws.send(Message::text(cmd))?,
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => { let _ = ws.close(None); return Ok(()); } // the app logged out
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => { let _ = ws.close(None); let _ = ws.flush(); return Ok(()); } // the app logged out or quit
             }
         }
         let text = match ws.read() {

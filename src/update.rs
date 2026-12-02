@@ -5,10 +5,11 @@ use eframe::egui::{Context, ViewportCommand};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::error::Error;
-use std::io::{Read, Write};
+use std::io::{BufWriter, Read, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::Sender;
+use std::time::{Duration, Instant};
 
 const LATEST: &str = "https://api.github.com/repos/Varmite/Dancord/releases/latest";
 const DOWNLOADS: &str = "https://github.com/Varmite/Dancord/releases/download/"; // installers only ever come from here
@@ -72,25 +73,38 @@ pub fn install(r: Release, progress: Arc<AtomicU32>, tx: Sender<Ev>, ctx: Contex
         let result = (|| -> Result<(), Box<dyn Error>> {
             let path = std::env::temp_dir().join(format!("dancord-v{}-setup.exe", r.version));
             let mut body = ureq::get(&r.url).header("User-Agent", "dancord").call()?.into_body().into_reader().take(r.size + 1);
-            let (mut file, mut hash, mut got, mut buf) = (std::fs::File::create(&path)?, Sha256::new(), 0u64, vec![0u8; 64 * 1024]);
+            let mut file = BufWriter::with_capacity(256 * 1024, std::fs::File::create(&path)?);
+            let (mut hash, mut got, mut buf) = (Sha256::new(), 0u64, vec![0u8; 64 * 1024]);
+            let (mut last_pct, mut last_paint) = (u32::MAX, Instant::now() - Duration::from_secs(1));
             loop {
                 let n = body.read(&mut buf)?;
                 if n == 0 { break; }
                 file.write_all(&buf[..n])?;
                 hash.update(&buf[..n]);
                 got += n as u64;
-                progress.store((got * 100 / r.size.max(1)).min(100) as u32, Ordering::Relaxed);
-                ctx.request_repaint();
+                // Only repaint when the displayed percentage changes (and throttled): calling request_repaint
+                // on every socket read floods the Windows/winit event queue with thousands of wakeups.
+                let pct = (got * 100 / r.size.max(1)).min(100) as u32;
+                if pct != last_pct && (pct == 100 || last_paint.elapsed() >= Duration::from_millis(50)) {
+                    last_pct = pct;
+                    last_paint = Instant::now();
+                    progress.store(pct, Ordering::Relaxed);
+                    ctx.request_repaint();
+                }
             }
+            file.flush()?;
             drop(file);
+            drop(body);
+            drop(buf);
             let hex: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
             if got != r.size || r.sha256.as_ref().is_some_and(|h| *h != hex) {
                 let _ = std::fs::remove_file(&path);
                 return Err("the download was damaged, try again".into());
             }
             std::process::Command::new(&path).args(["/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CLOSEAPPLICATIONS"]).spawn()?;
-            crate::QUITTING.store(true, std::sync::atomic::Ordering::Relaxed); // really quit, not to the tray
+            crate::QUITTING.store(true, Ordering::Relaxed); // really quit, not to the tray
             ctx.send_viewport_cmd(ViewportCommand::Close); // let go of dancord.exe so it can be replaced
+            ctx.request_repaint();
             Ok(())
         })();
         if let Err(e) = result {

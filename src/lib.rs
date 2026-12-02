@@ -110,6 +110,7 @@ struct App {
     viewer: Option<(String, String)>, // in-app image viewer: (picture URL, link for "open in browser")
     // calls
     gw: Option<Sender<String>>,                // raw payloads for the main gateway
+    gw_done: Option<Receiver<()>>,             // closes when the gateway thread finishes shutting down
     users: HashMap<String, (String, String)>,  // user id -> (name, avatar), to show people in calls
     in_voice: HashMap<String, Vec<String>>,    // channel id -> user ids in its call
     joining: Option<(Option<String>, String)>, // (guild, channel) of the call we are in or joining
@@ -157,6 +158,10 @@ struct App {
     gifs: Vec<discord::Gif>,
     playing: Option<voice::Playing>,
     video: Option<video::Video>, // the one video playing in place
+    video_volume: f32,           // remembered volume for inline/fullscreen video playback (0.0–1.0)
+    video_prev_volume: f32,      // volume before muting
+    video_fullscreen: Option<bool>, // Some(was_os_fullscreen) while the video player is fullscreen
+    video_vol_drag: bool,        // keep inline controls visible while dragging the volume slider
     sounds: sound::Sounds,
     last_channel: HashMap<String, String>, // guild id -> the channel last open there, reopened when you come back
     unread: HashSet<String>,         // channels with messages you haven't seen (since launch)
@@ -186,11 +191,11 @@ impl App {
             .map(|t| t.trim().to_owned()).filter(|t| !t.is_empty());
         let mut app = App { ctx: ctx.clone(), tx, rx, token: None, token_input: String::new(), me: String::new(), me_avatar: String::new(), me_id: String::new(), presence: HashMap::new(), nitro: false,
             settings: plugins::Settings::load(settings_path()), show_settings: false, show_members: true, collapsed: HashSet::new(), pane: Pane::List, touch: Touch::default(), member_lists: HashMap::new(), relationships: HashMap::new(), friends_tab: 0, friend_name: String::new(), friend_result: None, unfriend: None, update: None, updating: None, update_note: None, camera_sent: false, tile_tex: HashMap::new(), go_live: None, share: Default::default(), viewer: None, status: String::new(),
-            gw: None, users: HashMap::new(), in_voice: HashMap::new(), joining: None, voice_session: None, voice_server: None,
+            gw: None, gw_done: None, users: HashMap::new(), in_voice: HashMap::new(), joining: None, voice_session: None, voice_server: None,
             ring_on_join: false, call: None, incoming: None, voice_flags: HashMap::new(), sharing: None, watching: None, pending_watch: None,
             stream_frame: Arc::default(), stream_tex: None, reply_to: None, editing: None, typing: HashMap::new(),
             typing_sent: std::time::Instant::now() - Duration::from_secs(60), history_done: Default::default(), scrolled_back: HashSet::new(), loading_older: None, menu: None, profile: None, settings_tab: 0, devices: None, zoom_draft: None, dm_filter: String::new(),
-            guilds: Vec::new(), guild: 0, channel: None, msgs: HashMap::new(), input: String::new(), picker: None, pins: None, invites: HashMap::new(), joining_invites: HashSet::new(), join_box: None, go_to: None, tray: None, rang: false, emoji_pick: 0, gif_query: String::new(), gifs: Vec::new(), playing: None, video: None, sounds: Default::default(), last_channel: HashMap::new(), unread: HashSet::new(), mentions: HashMap::new(), ctx_menu: None, invite_box: None, server_settings: None,
+            guilds: Vec::new(), guild: 0, channel: None, msgs: HashMap::new(), input: String::new(), picker: None, pins: None, invites: HashMap::new(), joining_invites: HashSet::new(), join_box: None, go_to: None, tray: None, rang: false, emoji_pick: 0, gif_query: String::new(), gifs: Vec::new(), playing: None, video: None, video_volume: 1.0, video_prev_volume: 1.0, video_fullscreen: None, video_vol_drag: false, sounds: Default::default(), last_channel: HashMap::new(), unread: HashSet::new(), mentions: HashMap::new(), ctx_menu: None, invite_box: None, server_settings: None,
             email: String::new(), password: String::new(), mfa_ticket: None, mfa_code: String::new(),
             qr: None, qr_user: String::new(), qr_stop: Arc::default(),
             logo: ctx.load_texture("logo", egui::ColorImage::from_rgba_unmultiplied([128, 128], &logo::logo_rgba(128)), Default::default()) };
@@ -219,8 +224,13 @@ impl App {
         self.password.clear();
         let (tx, ctx, t) = (self.tx.clone(), self.ctx.clone(), token.clone());
         let (cmd_tx, cmd_rx) = channel();
+        let (done_tx, done_rx) = channel();
         self.gw = Some(cmd_tx);
-        std::thread::spawn(move || discord::run_gateway(t, tx, ctx, cmd_rx, ready_path()));
+        self.gw_done = Some(done_rx);
+        std::thread::spawn(move || {
+            let _done = done_tx; // dropped on exit so on_exit knows the gateway flushed and closed
+            discord::run_gateway(t, tx, ctx, cmd_rx, ready_path());
+        });
         self.token = Some(token);
         self.status = "Connecting…".into();
     }
@@ -1511,6 +1521,9 @@ impl App {
             };
             let playing = self.playing.as_ref().filter(|p| !p.done.load(Ordering::Relaxed));
             let video = self.video.as_ref().filter(|v| !v.done.load(Ordering::Relaxed));
+            let mut vid_vol = (self.video_volume, self.video_prev_volume);
+            let vid_drag = self.video_vol_drag;
+            let mut vid_drag_now = false;
             let set = self.settings.clone();
             let mut action = None;
             let mut need: Vec<String> = Vec::new(); // invites shown but not looked up yet
@@ -1606,7 +1619,15 @@ impl App {
                                     if let Some(a) = invite_card(ui, &code, inv, joined, self.joining_invites.contains(&code)) { action = Some(a); }
                                 }
                                 for media in &m.media {
-                                    if let Some(a) = media_ui(ui, media, playing, video) { action = Some(a); }
+                                    match media_ui(ui, media, playing, video, &mut vid_vol, vid_drag, &mut vid_drag_now) {
+                                        Some(Action::VideoMenu(link)) => {
+                                            let pos = ui.input(|i| i.pointer.interact_pos()).unwrap_or_default();
+                                            action = Some(Action::Menu(MsgMenu { id: m.id.clone(), own: m.author_id == self.me_id, content: m.content.clone(),
+                                                raw: m.raw.clone(), author: m.author.clone(), pos, video_link: Some(link) }));
+                                        }
+                                        Some(a) => action = Some(a),
+                                        None => {}
+                                    }
                                 }
                                 if !m.reactions.is_empty() {
                                     ui.horizontal_wrapped(|ui| for r in &m.reactions {
@@ -1651,7 +1672,7 @@ impl App {
                                     let more = ui.add(egui::Button::new(RichText::new("⋯").size(16.0)).frame(false)).on_hover_text("More");
                                     if more.clicked() {
                                         action = Some(Action::Menu(MsgMenu { id: m.id.clone(), own: m.author_id == self.me_id, content: m.content.clone(), raw: m.raw.clone(),
-                                            author: m.author.clone(), pos: more.rect.left_bottom() }));
+                                            author: m.author.clone(), pos: more.rect.left_bottom(), video_link: None }));
                                     }
                                 }));
                             });
@@ -1659,7 +1680,7 @@ impl App {
                         // right-click a message for its menu
                         if action.is_none() && ui.input(|i| i.pointer.secondary_clicked()) && ui.rect_contains_pointer(row.response.rect) { // the author has their own menu
                             let pos = ui.input(|i| i.pointer.interact_pos()).unwrap_or_default();
-                            action = Some(Action::Menu(MsgMenu { id: m.id.clone(), own: m.author_id == self.me_id, content: m.content.clone(), raw: m.raw.clone(), author: m.author.clone(), pos }));
+                            action = Some(Action::Menu(MsgMenu { id: m.id.clone(), own: m.author_id == self.me_id, content: m.content.clone(), raw: m.raw.clone(), author: m.author.clone(), pos, video_link: None }));
                         }
                     }
                 });
@@ -1668,10 +1689,18 @@ impl App {
                 self.invites.insert(code.clone(), None);
                 discord::fetch_invite(self.token.clone().unwrap_or_default(), code, self.tx.clone(), self.ctx.clone());
             }
+            (self.video_volume, self.video_prev_volume, self.video_vol_drag) = (vid_vol.0, vid_vol.1, vid_drag_now);
             let token = self.token.clone().unwrap();
             match action {
                 Some(Action::Voice(url)) => self.toggle_voice(url),
                 Some(Action::Video(src)) => self.toggle_video(src),
+                Some(Action::VideoFullscreen(src)) => {
+                    if !self.video.as_ref().is_some_and(|v| v.url == src && !v.done.load(Ordering::Relaxed)) {
+                        self.toggle_video(src);
+                    }
+                    self.set_video_fullscreen(true);
+                }
+                Some(Action::VideoMenu(_)) => {}
                 Some(Action::View(full, link)) => self.viewer = Some((full, link)),
                 Some(Action::Join(code)) => self.join(code),
                 Some(Action::GoTo(id)) => { self.open_guild(&id); }
@@ -1694,6 +1723,7 @@ impl App {
         self.ctx_menu_ui();
         self.profile_ui();
         self.viewer_ui(); // after the profile, so a picture opened from it sits on top
+        self.video_fullscreen_ui();
         self.settings_ui();
         self.join_box_ui();
         self.invite_box_ui();
@@ -1722,6 +1752,7 @@ impl App {
         let Some(m) = &self.menu else { return };
         let (ctx, channel) = (self.ctx.clone(), self.channel.clone().unwrap_or_default());
         let own = m.own;
+        let has_video = m.video_link.as_ref().is_some_and(|u| !u.is_empty());
         let mut pick = None;
         let card = menu_card(&ctx, "msg-menu", m.pos, |ui| {
             ui.horizontal(|ui| for e in ["👍", "❤️", "😂", "😮", "😢", "🔥"] {
@@ -1730,6 +1761,11 @@ impl App {
             });
             menu_sep(ui);
             let mut item = |ui: &mut egui::Ui, label: &str, key: &'static str, danger: bool| if menu_item(ui, label, danger) { pick = Some((key, "")); };
+            if has_video {
+                item(ui, "Open / Download in Browser", "open_video", false);
+                item(ui, "Copy Video Link", "copy_video", false);
+                menu_sep(ui);
+            }
             if own { item(ui, "Edit Message", "edit", false); }
             item(ui, "Reply", "reply", false);
             item(ui, "Pin Message", "pin", false);
@@ -1745,6 +1781,8 @@ impl App {
             let m = self.menu.take().unwrap();
             match what {
                 "react" => discord::react(token, channel, m.id, emoji, true, tx, c),
+                "open_video" => if let Some(u) = m.video_link { ctx.open_url(egui::OpenUrl::new_tab(u)); }
+                "copy_video" => if let Some(u) = m.video_link { ctx.copy_text(u); }
                 "reply" => { self.reply_to = Some((m.id, m.author)); self.editing = None; ctx.memory_mut(|mem| mem.request_focus(composer_id())); }
                 "pin" => discord::pin(token, channel, m.id, tx, c),
                 "copy" => ctx.copy_text(m.content),
@@ -2388,7 +2426,60 @@ impl App {
             return;
         }
         if let Some(v) = self.video.take() { v.done.store(true, Ordering::Relaxed); }
-        self.video = Some(video::play(src, self.tx.clone(), self.ctx.clone()));
+        self.video = Some(video::play(src, self.video_volume, self.tx.clone(), self.ctx.clone()));
+    }
+
+    fn set_video_fullscreen(&mut self, on: bool) {
+        if on {
+            if self.video_fullscreen.is_none() {
+                let was_fs = self.ctx.input(|i| i.viewport().fullscreen) == Some(true);
+                self.video_fullscreen = Some(was_fs);
+                if !was_fs { self.ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true)); }
+            }
+        } else if let Some(was_fs) = self.video_fullscreen.take() {
+            if !was_fs { self.ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false)); }
+        }
+    }
+
+    /// Fullscreen overlay for the active video: fills the screen keeping aspect ratio, with play/pause, volume, and exit.
+    fn video_fullscreen_ui(&mut self) {
+        if self.video_fullscreen.is_none() { return; }
+        let Some(v) = self.video.as_ref().filter(|v| !v.done.load(Ordering::Relaxed)) else {
+            self.set_video_fullscreen(false);
+            return;
+        };
+        let ctx = self.ctx.clone();
+        let screen = ctx.content_rect();
+        let mut exit = ctx.input(|i| i.key_pressed(Key::Escape) || i.key_pressed(Key::F));
+        if ctx.input(|i| i.key_pressed(Key::Space)) { v.paused.fetch_xor(true, Ordering::Relaxed); }
+        let mut vol = (self.video_volume, self.video_prev_volume);
+        egui::Area::new(egui::Id::unique("video-fullscreen")).fixed_pos(screen.min).order(egui::Order::Foreground).show(&ctx, |ui| {
+            let (full, _) = ui.allocate_exact_size(screen.size(), Sense::hover());
+            ui.painter().rect_filled(full, 0.0, Color32::BLACK);
+            const BAR_H: f32 = 46.0;
+            let bar_rect = Rect::from_min_max(egui::pos2(full.left(), full.bottom() - BAR_H), full.max);
+            let view_rect = Rect::from_min_max(full.min, egui::pos2(full.right(), bar_rect.top()));
+            if v.started.load(Ordering::Relaxed) {
+                let ts = v.tex.size_vec2();
+                let k = (view_rect.width() / ts.x.max(1.0)).min(view_rect.height() / ts.y.max(1.0));
+                let draw = Rect::from_center_size(view_rect.center(), ts * k);
+                egui::Image::new(&v.tex).fit_to_exact_size(draw.size()).paint_at(ui, draw);
+            } else {
+                egui::Spinner::new().size(48.0).paint_at(ui, Rect::from_center_size(view_rect.center(), Vec2::splat(48.0)));
+            }
+            if v.paused.load(Ordering::Relaxed) && v.started.load(Ordering::Relaxed) {
+                let (c, p) = (view_rect.center(), ui.painter());
+                p.circle_filled(c, 34.0, Color32::from_black_alpha(170));
+                p.add(egui::Shape::convex_polygon(vec![c + vec2(-10.0, -15.0), c + vec2(17.0, 0.0), c + vec2(-10.0, 15.0)], Color32::WHITE, Stroke::NONE));
+            }
+            let body = ui.interact(view_rect, egui::Id::unique("video-fs-body"), Sense::click());
+            if body.double_clicked() { exit = true; }
+            else if body.clicked() { v.paused.fetch_xor(true, Ordering::Relaxed); }
+            let (toggle_fs, _) = video_controls_bar(ui, bar_rect, v, &mut vol, true);
+            if toggle_fs { exit = true; }
+        });
+        (self.video_volume, self.video_prev_volume) = vol;
+        if exit { self.set_video_fullscreen(false); }
     }
 
     /// Emoji and GIF picker, floating above the message box.
@@ -2954,6 +3045,7 @@ struct MsgMenu {
     raw: String,     // as sent: what Edit starts from
     author: String,
     pos: egui::Pos2,
+    video_link: Option<String>, // set when right-clicking a video attachment/embed
 }
 
 /// What was right-clicked, for its menu.
@@ -3009,6 +3101,8 @@ fn menu_sep(ui: &mut egui::Ui) {
 enum Action {
     Voice(String),        // play / stop a voice message
     Video(String),        // play / pause this video file in place
+    VideoFullscreen(String), // open this video in fullscreen
+    VideoMenu(String),    // right-clicked a video: open the message menu with video options
     View(String, String), // open (picture, link) in the in-app viewer
     React(String, String, bool), // (message, emoji key, add)
     Older(String),               // load messages before this id
@@ -3074,8 +3168,107 @@ fn invite_card(ui: &mut egui::Ui, code: &str, state: Option<&Result<discord::Inv
     act
 }
 
+/// Video player bottom control bar (inline or fullscreen): progress bar, play/pause, time, mute + volume slider, fullscreen toggle.
+fn video_controls_bar(ui: &mut egui::Ui, bar_rect: Rect, v: &video::Video, vol: &mut (f32, f32), fullscreen: bool) -> (bool, bool) {
+    let p = ui.painter();
+    let r = if fullscreen { 0 } else { 6 };
+    p.rect_filled(bar_rect, CornerRadius { nw: 0, ne: 0, sw: r, se: r }, Color32::from_black_alpha(195));
+    let (pos, dur) = (v.pos_ms.load(Ordering::Relaxed) as f32, v.dur_ms.load(Ordering::Relaxed).max(1) as f32);
+    let prog = Rect::from_min_max(bar_rect.min, egui::pos2(bar_rect.right(), bar_rect.top() + 3.0));
+    p.rect_filled(prog, 0.0, Color32::from_white_alpha(45));
+    p.rect_filled(Rect::from_min_size(prog.min, vec2(prog.width() * (pos / dur).min(1.0), 3.0)), 0.0, ACCENT);
+
+    let row_rect = Rect::from_min_max(egui::pos2(bar_rect.left() + 8.0, bar_rect.top() + 4.0), egui::pos2(bar_rect.right() - 8.0, bar_rect.bottom() - 2.0));
+    let (mut toggle_fs, mut dragging) = (false, false);
+    let mut child = ui.new_child(UiBuilder::new().max_rect(row_rect).layout(egui::Layout::left_to_right(egui::Align::Center)));
+    child.spacing_mut().item_spacing.x = 6.0;
+    // Play / pause
+    let paused = v.paused.load(Ordering::Relaxed);
+    let (pr, presp) = child.allocate_exact_size(Vec2::splat(24.0), Sense::click());
+    let (pc, pcol) = (pr.center(), if presp.hovered() { Color32::WHITE } else { TEXT });
+    if paused {
+        child.painter().add(egui::Shape::convex_polygon(vec![pc + vec2(-4.0, -6.0), pc + vec2(6.0, 0.0), pc + vec2(-4.0, 6.0)], pcol, Stroke::NONE));
+    } else {
+        for dx in [-3.5, 3.5] { child.painter().rect_filled(Rect::from_center_size(pc + vec2(dx, 0.0), vec2(3.0, 11.0)), 1.0, pcol); }
+    }
+    if presp.on_hover_text(if paused { "Play" } else { "Pause" }).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+        v.paused.fetch_xor(true, Ordering::Relaxed);
+    }
+    // Timestamp (when there's room)
+    if bar_rect.width() >= 230.0 {
+        let time = format!("{} / {}", fmt_secs(pos / 1000.0), fmt_secs(dur / 1000.0));
+        child.label(RichText::new(time).size(if fullscreen { 13.0 } else { 11.5 }).color(TEXT));
+    }
+    // Right side (right-to-left): fullscreen toggle, volume slider, mute/speaker toggle
+    child.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let (fr, fresp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
+        let (c, st) = (fr.center(), Stroke::new(1.8, if fresp.hovered() { Color32::WHITE } else { TEXT }));
+        let fp = ui.painter();
+        for (sx, sy) in [(-1.0f32, -1.0f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+            if fullscreen {
+                let corner = c + vec2(sx * 2.5, sy * 2.5);
+                fp.line_segment([corner, corner + vec2(sx * 4.5, 0.0)], st);
+                fp.line_segment([corner, corner + vec2(0.0, sy * 4.5)], st);
+            } else {
+                let corner = c + vec2(sx * 6.5, sy * 6.5);
+                fp.line_segment([corner, corner + vec2(-sx * 4.0, 0.0)], st);
+                fp.line_segment([corner, corner + vec2(0.0, -sy * 4.0)], st);
+            }
+        }
+        if fresp.on_hover_text(if fullscreen { "Exit fullscreen (Esc)" } else { "Fullscreen" }).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            toggle_fs = true;
+        }
+        // Volume slider
+        let sw = if fullscreen { 100.0 } else if bar_rect.width() >= 280.0 { 64.0 } else { 44.0 };
+        let (sr, sresp) = ui.allocate_exact_size(vec2(sw, 20.0), Sense::click_and_drag());
+        if sresp.clicked() || sresp.dragged() {
+            if let Some(pos) = sresp.interact_pointer_pos() {
+                let t = ((pos.x - (sr.left() + 4.0)) / (sr.width() - 8.0).max(1.0)).clamp(0.0, 1.0);
+                vol.0 = t;
+                if t > 0.01 { vol.1 = t; }
+                v.volume.store(vol.0.to_bits(), Ordering::Relaxed);
+            }
+        }
+        dragging = sresp.dragged();
+        let sp = ui.painter();
+        let track = Rect::from_min_max(egui::pos2(sr.left() + 4.0, sr.center().y - 2.0), egui::pos2(sr.right() - 4.0, sr.center().y + 2.0));
+        sp.rect_filled(track, 2.0, Color32::from_white_alpha(70));
+        let fill_w = track.width() * vol.0.clamp(0.0, 1.0);
+        sp.rect_filled(Rect::from_min_size(track.min, vec2(fill_w, 4.0)), 2.0, Color32::WHITE);
+        let knob = egui::pos2(track.left() + fill_w, track.center().y);
+        sp.circle_filled(knob, if sresp.hovered() || dragging { 5.5 } else { 4.5 }, Color32::WHITE);
+        sresp.on_hover_text(format!("Volume {}%", (vol.0 * 100.0).round() as u32)).on_hover_cursor(egui::CursorIcon::PointingHand);
+        // Mute / speaker toggle
+        let (mr, mresp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
+        let muted = vol.0 <= 0.001;
+        let (mc, mcol) = (mr.center(), if mresp.hovered() { Color32::WHITE } else { TEXT });
+        let mp = ui.painter();
+        mp.rect_filled(Rect::from_center_size(mc + vec2(-5.0, 0.0), vec2(4.0, 6.0)), 1.0, mcol);
+        mp.add(egui::Shape::convex_polygon(vec![mc + vec2(-3.0, -3.0), mc + vec2(2.0, -7.0), mc + vec2(2.0, 7.0), mc + vec2(-3.0, 3.0)], mcol, Stroke::NONE));
+        if muted {
+            mp.line_segment([mc + vec2(4.0, -3.5), mc + vec2(9.0, 3.5)], Stroke::new(1.8, DELETED));
+            mp.line_segment([mc + vec2(9.0, -3.5), mc + vec2(4.0, 3.5)], Stroke::new(1.8, DELETED));
+        } else {
+            mp.line_segment([mc + vec2(4.5, -2.5), mc + vec2(5.5, 0.0)], Stroke::new(1.5, mcol));
+            mp.line_segment([mc + vec2(5.5, 0.0), mc + vec2(4.5, 2.5)], Stroke::new(1.5, mcol));
+            if vol.0 > 0.45 {
+                mp.line_segment([mc + vec2(7.0, -4.5), mc + vec2(8.5, 0.0)], Stroke::new(1.5, mcol));
+                mp.line_segment([mc + vec2(8.5, 0.0), mc + vec2(7.0, 4.5)], Stroke::new(1.5, mcol));
+            }
+        }
+        if mresp.on_hover_text(if muted { "Unmute" } else { "Mute" }).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            if muted { vol.0 = if vol.1 > 0.05 { vol.1 } else { 1.0 }; }
+            else { vol.1 = vol.0; vol.0 = 0.0; }
+            v.volume.store(vol.0.to_bits(), Ordering::Relaxed);
+        }
+    });
+    (toggle_fs, dragging)
+}
+
 /// One attachment or embed. Returns what was clicked, if anything.
-fn media_ui(ui: &mut egui::Ui, media: &Media, playing: Option<&voice::Playing>, video: Option<&video::Video>) -> Option<Action> {
+fn media_ui(ui: &mut egui::Ui, media: &Media, playing: Option<&voice::Playing>, video: Option<&video::Video>,
+    vid_vol: &mut (f32, f32), vid_drag: bool, vid_drag_now: &mut bool) -> Option<Action> {
     let open = |ui: &egui::Ui, link: &str| ui.ctx().open_url(egui::OpenUrl::new_tab(link));
     match media {
         Media::Image { url, full, w, h, link } => {
@@ -3085,8 +3278,8 @@ fn media_ui(ui: &mut egui::Ui, media: &Media, playing: Option<&voice::Playing>, 
         }
         Media::Video { thumb, src, w, h, link } => {
             let (dw, dh) = discord::fit(*w, *h);
-            let (rect, r) = ui.allocate_exact_size(vec2(dw, dh), Sense::click());
-            let me = video.filter(|v| !src.is_empty() && &v.url == src);
+            let (rect, _) = ui.allocate_exact_size(vec2(dw, dh), Sense::hover());
+            let me = video.filter(|v| !src.is_empty() && &v.url == src && !v.done.load(Ordering::Relaxed));
             ui.painter().rect_filled(rect, 6.0, if me.is_some() { Color32::BLACK } else { INPUT });
             match me {
                 Some(v) if v.started.load(Ordering::Relaxed) => { egui::Image::new(&v.tex).fit_to_exact_size(rect.size()).paint_at(ui, rect); }
@@ -3101,14 +3294,28 @@ fn media_ui(ui: &mut egui::Ui, media: &Media, playing: Option<&voice::Playing>, 
                     p.add(egui::Shape::convex_polygon(vec![c + vec2(-8.0, -12.0), c + vec2(13.0, 0.0), c + vec2(-8.0, 12.0)], Color32::WHITE, Stroke::NONE));
                 }
             }
-            if let Some(v) = me { // progress along the bottom edge
-                let (pos, dur) = (v.pos_ms.load(Ordering::Relaxed) as f32, v.dur_ms.load(Ordering::Relaxed).max(1) as f32);
-                let bar = Rect::from_min_max(egui::pos2(rect.left(), rect.bottom() - 4.0), rect.max);
-                p.rect_filled(bar, 0.0, Color32::from_black_alpha(140));
-                p.rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * (pos / dur).min(1.0), 4.0)), 0.0, ACCENT);
+            let show_bar = me.is_some_and(|v| ui.rect_contains_pointer(rect) || v.paused.load(Ordering::Relaxed) || vid_drag);
+            let bar_h = 34.0_f32.min(rect.height());
+            let bar_rect = Rect::from_min_max(egui::pos2(rect.left(), rect.bottom() - bar_h), rect.max);
+            let body_rect = if show_bar { Rect::from_min_max(rect.min, egui::pos2(rect.right(), bar_rect.top())) } else { rect };
+            if let Some(v) = me {
+                if show_bar {
+                    let (toggle_fs, dragging) = video_controls_bar(ui, bar_rect, v, vid_vol, false);
+                    if dragging { *vid_drag_now = true; }
+                    if toggle_fs { return Some(Action::VideoFullscreen(src.clone())); }
+                } else { // thin progress bar along the bottom edge while controls are hidden
+                    let (pos, dur) = (v.pos_ms.load(Ordering::Relaxed) as f32, v.dur_ms.load(Ordering::Relaxed).max(1) as f32);
+                    let bar = Rect::from_min_max(egui::pos2(rect.left(), rect.bottom() - 4.0), rect.max);
+                    p.rect_filled(bar, 0.0, Color32::from_black_alpha(140));
+                    p.rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * (pos / dur).min(1.0), 4.0)), 0.0, ACCENT);
+                }
             }
-            let r = r.on_hover_text(if src.is_empty() { "Open video" } else { "Play here · right-click to open in browser" }).on_hover_cursor(egui::CursorIcon::PointingHand);
-            if r.secondary_clicked() || (r.clicked() && src.is_empty()) { open(ui, link); }
+            let shift = ui.input(|i| i.modifiers.shift);
+            let r = ui.interact(body_rect, ui.scope_id().with(("vid", src, link)), Sense::click())
+                .on_hover_text(if src.is_empty() { "Open video · right-click for more" } else { "Play here · Shift-click to download · right-click for more" })
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if r.secondary_clicked() { return Some(Action::VideoMenu(link.clone())); }
+            if r.clicked() && (src.is_empty() || shift) { open(ui, link); }
             else if r.clicked() { return Some(Action::Video(src.clone())); }
         }
         Media::Voice { url, secs, wave } => {
@@ -3170,7 +3377,7 @@ fn media_ui(ui: &mut egui::Ui, media: &Media, playing: Option<&voice::Playing>, 
                     });
                     if !thumb.is_empty() { ui.add_space(16.0); ui.add(egui::Image::new(thumb.as_str()).fit_to_exact_size(Vec2::splat(80.0)).corner_radius(4)); }
                 });
-                if let Some(b) = big { ui.add_space(10.0); act = media_ui(ui, b, playing, video); }
+                if let Some(b) = big { ui.add_space(10.0); act = media_ui(ui, b, playing, video, vid_vol, vid_drag, vid_drag_now); }
             });
             let r = card.response.rect;
             ui.painter().rect_filled(Rect::from_min_size(r.min, vec2(4.0, r.height())), CornerRadius { nw: 4, sw: 4, ne: 0, se: 0 }, edge);
@@ -3410,6 +3617,11 @@ impl eframe::App for App {
     /// Runs even while the window is closed to the tray (`ui` doesn't): Discord's events, ringing, the tray's requests.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         while let Ok(ev) = self.rx.try_recv() { self.handle(ev); }
+        if self.video.as_ref().is_some_and(|v| v.done.load(Ordering::Relaxed)) {
+            self.video = None;
+            self.set_video_fullscreen(false);
+        }
+        if self.playing.as_ref().is_some_and(|p| p.done.load(Ordering::Relaxed)) { self.playing = None; }
         // ringing: a call coming in, or ours going out with nobody there yet (DM calls)
         let alone = self.joining.as_ref().is_some_and(|(g, c)| g.is_none() && self.in_voice.get(c).is_none_or(|p| p.iter().all(|u| *u == self.me_id)));
         self.sounds.ring(if self.incoming.is_some() { Some(true) } else if alone { Some(false) } else { None });
@@ -3424,9 +3636,26 @@ impl eframe::App for App {
         #[cfg(windows)]
         match tray::take() {
             tray::SHOW => show(ctx),
-            tray::QUIT => { QUITTING.store(true, Ordering::Relaxed); ctx.send_viewport_cmd(egui::ViewportCommand::Close); }
+            tray::QUIT => { self.leave_call(); QUITTING.store(true, Ordering::Relaxed); ctx.send_viewport_cmd(egui::ViewportCommand::Close); }
             _ => {}
         }
+        if QUITTING.load(Ordering::Relaxed) {
+            self.leave_call();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    /// Runs whenever Dancord actually exits (closing the window, Quit in tray, or updating): leave any active call
+    /// and wait briefly for the gateway thread to send VOICE_STATE_UPDATE (channel_id: null) and close cleanly.
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let Some(v) = self.video.take() { v.done.store(true, Ordering::Relaxed); }
+        if let Some(p) = self.playing.take() { p.done.store(true, Ordering::Relaxed); }
+        self.leave_call();
+        self.gw = None; // tells the gateway thread to flush pending commands and close the websocket
+        if let Some(done) = self.gw_done.take() {
+            let _ = done.recv_timeout(Duration::from_millis(600));
+        }
+        self.tray = None;
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
