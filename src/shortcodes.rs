@@ -6,7 +6,7 @@ pub type Custom<'a> = (&'a str, &'a str);
 
 /// Every `:name:` in `text` that names an emoji, swapped for it. Anything else is left exactly as typed: unknown names,
 /// times like 12:30:45, custom-emoji codes already written out (`<:pog:123>`), and code (between backticks: `x` or
-/// ``` blocks), as Discord leaves it.
+/// triple-backtick blocks), as Discord leaves it.
 pub fn expand(text: &str, customs: &[Custom]) -> String {
     // the stretches between backticks alternate: text, code, text, … (a ``` fence is three toggles, so it works too)
     text.split('`').enumerate().map(|(i, part)| if i % 2 == 0 { expand_text(part, customs) } else { part.to_owned() })

@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- dark from the first frame (no white flash while the .so loads), bars in the app's frame colour -->
+    <style name="Dancord" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#ff2c2d32</item>
+        <item name="android:statusBarColor">#ff2c2d32</item>
+        <item name="android:navigationBarColor">#ff2c2d32</item>
+    </style>
+</resources>

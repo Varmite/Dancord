@@ -157,11 +157,33 @@ fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
+/// Opens the voice connection again and resumes the session on it (op 7, with the last sequence number we got), as
+/// Discord's client does when the voice server restarts or the line drops: the media (UDP), keys and end-to-end
+/// encryption carry on as they were. A few tries, a second apart. The new connection and its heartbeat interval.
+fn resume_voice(host: &str, t: &Target, seq_ack: i64) -> Result<(crate::discord::Ws, Duration), Box<dyn Error>> {
+    let mut last = None;
+    for attempt in 0..3 {
+        if attempt > 0 { std::thread::sleep(Duration::from_secs(1)); }
+        let tried = (|| -> Result<(crate::discord::Ws, Duration), Box<dyn Error>> {
+            let (mut ws, _) = tungstenite::connect(format!("wss://{host}/?v=8"))?;
+            let hello: Value = serde_json::from_str(ws.read()?.to_text()?)?;
+            let interval = Duration::from_millis(hello["d"]["heartbeat_interval"].as_f64().unwrap_or(13_750.0) as u64);
+            set_read_timeout(&mut ws)?;
+            let resume = json!({"op": 7, "d": {"server_id": t.server_id, "session_id": t.session_id, "token": t.token, "seq_ack": seq_ack}});
+            ws.send(Message::text(resume.to_string()))?;
+            Ok((ws, interval))
+        })();
+        match tried { Ok(done) => return Ok(done), Err(e) => last = Some(e) }
+    }
+    Err(last.unwrap_or_else(|| "couldn't reconnect".into()))
+}
+
 fn run(t: &Target, sh: Shared, connected: &AtomicBool, ctx: &Context) -> Result<(), Box<dyn Error>> {
     let host = t.endpoint.trim_start_matches("wss://").trim_end_matches('/');
     let (mut ws, _) = tungstenite::connect(format!("wss://{host}/?v=8"))?;
     let hello: Value = serde_json::from_str(ws.read()?.to_text()?)?;
-    let interval = Duration::from_millis(hello["d"]["heartbeat_interval"].as_f64().unwrap_or(13_750.0) as u64);
+    let mut interval = Duration::from_millis(hello["d"]["heartbeat_interval"].as_f64().unwrap_or(13_750.0) as u64);
+    let mut resumes = 0; // in a row without the server saying it worked (op 9): give up after a few
     set_read_timeout(&mut ws)?;
     let mut identify = json!({"server_id": t.server_id, "user_id": t.user_id, "session_id": t.session_id,
         "token": t.token, "max_dave_protocol_version": 1});
@@ -181,7 +203,8 @@ fn run(t: &Target, sh: Shared, connected: &AtomicBool, ctx: &Context) -> Result<
     diag(&sh, &format!("connecting to {host} (video: {})", t.video.is_some()));
     while !sh.stop.load(Ordering::Relaxed) {
         if Instant::now() >= next_beat {
-            ws.send(Message::text(json!({"op": 3, "d": {"t": now_ms(), "seq_ack": seq_ack}}).to_string()))?;
+            // a failed send means a dropped line: the read below notices too, and resumes
+            let _ = ws.send(Message::text(json!({"op": 3, "d": {"t": now_ms(), "seq_ack": seq_ack}}).to_string()));
             next_beat = Instant::now() + interval;
         }
         // our camera turned on or off: tell the voice server about the video stream, and start or stop sending it
@@ -305,6 +328,7 @@ fn run(t: &Target, sh: Shared, connected: &AtomicBool, ctx: &Context) -> Result<
                             if let Some(n) = ssrc.as_u64().filter(|&n| n != 0) { users.insert(n as u32, user); }
                         }
                     },
+                    Some(9) => { resumes = 0; diag(&sh, "voice: resumed"); } // the server took us back: the call carries on
                     Some(21) => out = sh.dave.lock().unwrap().prepare_transition(d["transition_id"].as_u64().unwrap_or(0) as u16,
                         d["protocol_version"].as_u64().unwrap_or(0) as u8),
                     Some(22) => { sh.dave.lock().unwrap().execute(); diag(&sh, &format!("op 22 execute transition {}", d["transition_id"])); }
@@ -318,10 +342,28 @@ fn run(t: &Target, sh: Shared, connected: &AtomicBool, ctx: &Context) -> Result<
                 diag(&sh, &format!("voice op {} ({} bytes)", b[2], b.len()));
                 out = sh.dave.lock().unwrap().handle_binary(&b).map_err(|e| format!("encryption setup: {e}"))?;
             }
-            Ok(Message::Close(f)) => return Err(format!("voice server closed the connection ({})", f.map_or("no reason".into(), |f| format!("{} {}", f.code, f.reason))).into()),
+            Ok(Message::Close(f)) => {
+                let code = f.as_ref().map_or(0, |f| u16::from(f.code));
+                let why = format!("voice server closed the connection ({})", f.map_or("no reason".into(), |f| format!("{} {}", f.code, f.reason)));
+                // going away (1001: a restart), gone abnormally (1006), voice server crashed (4015): resumable, as
+                // Discord's client does; anything else (disconnected, kicked, session gone, call over) really ends it
+                if !matches!(code, 1001 | 1006 | 4015) || resumes >= 3 { return Err(why.into()); }
+                resumes += 1;
+                diag(&sh, &format!("{why}: resuming"));
+                (ws, interval) = resume_voice(host, t, seq_ack).map_err(|e| format!("{why}, and resuming failed: {e}"))?;
+                next_beat = Instant::now() + interval;
+                continue;
+            }
             Ok(_) => {}
             Err(e) if is_timeout(&e) => {}
-            Err(e) => return Err(e.into()),
+            Err(e) => { // the line dropped: resume on a new connection
+                if resumes >= 3 { return Err(e.into()); }
+                resumes += 1;
+                diag(&sh, &format!("voice connection lost ({e}): resuming"));
+                (ws, interval) = resume_voice(host, t, seq_ack).map_err(|r| format!("voice connection lost ({e}), and resuming failed: {r}"))?;
+                next_beat = Instant::now() + interval;
+                continue;
+            }
         }
         if let Some(note) = sh.dave.lock().unwrap().note.take() { diag(&sh, &note); }
         if Instant::now() >= next_stats {
@@ -774,6 +816,7 @@ type Grab = Box<dyn FnMut() -> Result<Option<(Vec<u8>, usize, usize)>, Box<dyn E
 
 /// A display: the DXGI recorder (Windows' desktop duplication), which hands over frames as the screen changes, far
 /// cheaper than a screenshot each time. A window: a capture of that window each time (it can be behind others).
+#[cfg(not(target_os = "android"))]
 fn screen_grabber(share: &Share) -> Result<Grab, Box<dyn Error>> {
     match &share.source {
         Source::Display(id) => {
@@ -812,6 +855,7 @@ fn screen_grabber(share: &Share) -> Result<Grab, Box<dyn Error>> {
 }
 
 /// The camera, as a grabber: each call waits for its next frame.
+#[cfg(not(target_os = "android"))]
 fn camera_grabber() -> Result<Grab, Box<dyn Error>> {
     let mut cam = open_camera()?; // made on this thread: cameras belong to the thread that opens them
     Ok(Box::new(move || {
@@ -822,6 +866,7 @@ fn camera_grabber() -> Result<Grab, Box<dyn Error>> {
 }
 
 /// The first camera: at 1280×720 if it offers that, else the biggest picture it does at 30 fps, else its fastest.
+#[cfg(not(target_os = "android"))]
 fn open_camera() -> Result<nokhwa::Camera, Box<dyn Error>> {
     use nokhwa::utils::{CameraIndex, RequestedFormat, RequestedFormatType as Want, Resolution};
     if nokhwa::query(nokhwa::utils::ApiBackend::Auto).is_ok_and(|cams| cams.is_empty()) { return Err("no camera found".into()); }
@@ -865,6 +910,12 @@ fn paced_sender(sock: UdpSocket, bps: Arc<AtomicU64>) -> std::sync::mpsc::Sender
     });
     tx
 }
+
+// shortcut: Android has no screen sharing or camera yet (MediaProjection and Camera2 need Java glue): add them next.
+#[cfg(target_os = "android")]
+fn screen_grabber(_: &Share) -> Result<Grab, Box<dyn Error>> { Err("screen sharing isn't in the Android app yet".into()) }
+#[cfg(target_os = "android")]
+fn camera_grabber() -> Result<Grab, Box<dyn Error>> { Err("the camera isn't in the Android app yet".into()) }
 
 /// Screen or camera -> scaled to fit -> YUV -> H.264 (graphics card, else openh264) -> DAVE -> RTP (with Discord's
 /// playout-delay extension) -> UDP, until `stop` or the call ends. A screen share goes at its quality (up to 1080p60);
@@ -1081,6 +1132,7 @@ struct VideoIn {
     top: Option<(u64, u16)>,          // the highest sequence number so far, extended and as sent
     missing: std::collections::BTreeMap<u64, (Instant, Option<Instant>)>, // gaps: when noticed, when last asked for
     need_key: bool,                   // before the first picture, and after a frame was lost: only a keyframe can follow
+    turns: u8,                        // quarter turns clockwise to show it upright (phones send their camera sideways)
     last_pli: Instant,
     heard: Instant, // the last packet: a sender gone quiet (camera off) is forgotten
     // for the call log: packets, frames, frames lost, bad DAVE, decoder errors, skipped for a keyframe, shown, PLIs,
@@ -1091,7 +1143,7 @@ struct VideoIn {
 impl VideoIn {
     fn new() -> Result<Self, Box<dyn Error>> {
         Ok(VideoIn { dec: crate::encode::H264Decoder::new()?, ssrc: 0, pending: Default::default(), next: None, top: None,
-            missing: Default::default(), need_key: true, last_pli: Instant::now() - Duration::from_secs(9), heard: Instant::now(), c: [0; 10] })
+            missing: Default::default(), need_key: true, turns: 0, last_pli: Instant::now() - Duration::from_secs(9), heard: Instant::now(), c: [0; 10] })
     }
 
     fn counts(&self) -> String {
@@ -1168,6 +1220,8 @@ impl VideoIn {
         let header_len = 12 + 4 * cc + if ext { 4 } else { 0 };
         let plain = tr.open(pkt, header_len)?;
         let skip = if ext { 4 * u16::from_be_bytes([pkt[header_len - 2], pkt[header_len - 1]]) as usize } else { 0 };
+        // the camera's orientation, when the packet says (phones: on each frame's last packet, or on keyframes)
+        if ext && pkt[header_len - 4..header_len - 2] == [0xBE, 0xDE] && let Some(t) = video_orientation(plain.get(..skip).unwrap_or_default()) { self.turns = t; }
         if !rtx && self.c[0] == 0 { // the first packet from this sender, byte for byte where it counts, to compare with what we send
             diag(sh, &format!("video from {}: rtp header {:02x?} extension {:02x?} payload starts {:02x?}", u32::from_be_bytes(pkt[8..12].try_into().ok()?),
                 &pkt[..header_len], &plain[..skip.min(plain.len())], &plain[skip.min(plain.len())..(skip + 4).min(plain.len())]));
@@ -1259,8 +1313,42 @@ impl VideoIn {
             }
         };
         self.c[6] += 1;
-        Some(eframe::egui::ColorImage::from_rgba_unmultiplied([w, h], &self.dec.rgba))
+        let (pixels, w, h) = rotate_rgba(&self.dec.rgba, w, h, self.turns);
+        Some(eframe::egui::ColorImage::from_rgba_unmultiplied([w, h], pixels.as_ref()))
     }
+}
+
+/// Discord's id for the camera-orientation header extension (urn:3gpp:video-orientation, "CVO").
+const VIDEO_ORIENTATION: u8 = 4;
+
+/// The quarter turns (clockwise) a picture needs to show upright, from a packet's one-byte header extensions (RFC 8285)
+/// if they hold the orientation: its low two bits, as WebRTC reads them (0°, 90°, 180°, 270°). Its flip bit is ignored,
+/// as WebRTC ignores it.
+fn video_orientation(ext: &[u8]) -> Option<u8> {
+    let mut i = 0;
+    while i < ext.len() {
+        let (id, len) = (ext[i] >> 4, (ext[i] & 0x0f) as usize + 1);
+        if ext[i] == 0 { i += 1; continue; } // padding
+        if id == 15 { return None; } // reserved: stop
+        if id == VIDEO_ORIENTATION && len == 1 { return ext.get(i + 1).map(|v| v & 0x03); }
+        i += 1 + len;
+    }
+    None
+}
+
+/// An RGBA picture turned `turns` quarter turns clockwise, and its new size (the picture as it was for no turn).
+fn rotate_rgba(src: &[u8], w: usize, h: usize, turns: u8) -> (std::borrow::Cow<'_, [u8]>, usize, usize) {
+    let turns = turns % 4;
+    if turns == 0 { return (std::borrow::Cow::Borrowed(src), w, h); }
+    let (nw, nh) = if turns == 2 { (w, h) } else { (h, w) };
+    let mut out = vec![0u8; w * h * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let (nx, ny) = match turns { 1 => (h - 1 - y, x), 2 => (w - 1 - x, h - 1 - y), _ => (y, w - 1 - x) };
+            out[(ny * nw + nx) * 4..][..4].copy_from_slice(&src[(y * w + x) * 4..][..4]);
+        }
+    }
+    (std::borrow::Cow::Owned(out), nw, nh)
 }
 
 /// For the call log: each NAL unit of an Annex B frame: its type, and for an SPS the profile and level, for a slice
@@ -1538,6 +1626,23 @@ mod tests {
             if dec.decode(&f).unwrap_or_else(|e| panic!("frame {i}: {e}")).is_some() { shown += 1; }
         }
         assert!(shown >= 85, "{shown} of 90 shown");
+    }
+
+    #[test]
+    fn phone_cameras_turn_upright() {
+        // the official client's extensions as logged (ids 3, 2, 5), and the same with an orientation of 90° (id 4, one byte)
+        let logged = [0x32, 0x5d, 0x0a, 0x28, 0x22, 0x00, 0x41, 0xbe, 0x51, 0x00, 0x00, 0x00];
+        assert_eq!(video_orientation(&logged), None);
+        assert_eq!(video_orientation(&[0x22, 0, 0x41, 0xbe, 0x40, 0x01, 0, 0]), Some(1));
+        assert_eq!(video_orientation(&[0x40, 0x07]), Some(3)); // the flip bit (4) left out
+        // a 3×2 picture of numbered pixels: 1 2 3 / 4 5 6
+        let px = |v: &[u8]| v.iter().flat_map(|&n| [n, 0, 0, 255]).collect::<Vec<u8>>();
+        let pic = px(&[1, 2, 3, 4, 5, 6]);
+        let firsts = |(p, w, h): (std::borrow::Cow<[u8]>, usize, usize)| (p.chunks(4).map(|c| c[0]).collect::<Vec<_>>(), w, h);
+        assert_eq!(firsts(rotate_rgba(&pic, 3, 2, 0)), (vec![1, 2, 3, 4, 5, 6], 3, 2));
+        assert_eq!(firsts(rotate_rgba(&pic, 3, 2, 1)), (vec![4, 1, 5, 2, 6, 3], 2, 3)); // clockwise: 4 1 / 5 2 / 6 3
+        assert_eq!(firsts(rotate_rgba(&pic, 3, 2, 2)), (vec![6, 5, 4, 3, 2, 1], 3, 2));
+        assert_eq!(firsts(rotate_rgba(&pic, 3, 2, 3)), (vec![3, 6, 2, 5, 1, 4], 2, 3)); // counter-clockwise: 3 6 / 2 5 / 1 4
     }
 
     #[test]

@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Dancord for Android: Android's NativeActivity loads libdancord.so (src/lib.rs, android_main). Built by
+     build-android.ps1 without Gradle. versionCode and versionName are filled in from Cargo.toml when building. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="io.github.varmite.dancord">
+    <uses-permission android:name="android.permission.INTERNET" />
+    <!-- hasCode false: no Java (yet); extractNativeLibs false: the .so is used straight from the APK, nothing to unpack at install or start -->
+    <application android:label="Dancord" android:icon="@mipmap/ic_launcher" android:hasCode="false"
+        android:extractNativeLibs="false" android:theme="@style/Dancord" android:allowBackup="false">
+        <!-- every configuration change listed: Android must never recreate it (the app redraws for any of them anyway, and
+             a recreated NativeActivity starts a second copy of the app beside the first, which winit can't run: it froze) -->
+        <activity android:name="android.app.NativeActivity" android:exported="true" android:launchMode="singleTask"
+            android:configChanges="mcc|mnc|locale|touchscreen|keyboard|keyboardHidden|navigation|screenLayout|fontScale|uiMode|orientation|density|screenSize|smallestScreenSize|layoutDirection|colorMode|fontWeightAdjustment|grammaticalGender"
+            android:windowSoftInputMode="adjustResize">
+            <meta-data android:name="android.app.lib_name" android:value="dancord" />
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

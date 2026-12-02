@@ -591,36 +591,69 @@ pub fn run_gateway(token: String, tx: Sender<Ev>, ctx: Context, cmds: std::sync:
         ctx.request_repaint();
     }
     let cache = cache.as_deref();
+    let (mut resume, mut tries) = (None, 0u32);
     loop {
-        match session(&token, &tx, &ctx, &cmds, cache) {
+        let mut up = false; // READY or RESUMED came: the connection worked, so the next one starts quickly again
+        match session(&token, &tx, &ctx, &cmds, cache, &mut resume, &mut up) {
             Ok(()) => return,
             Err(e) => { let _ = tx.send(Ev::Status(format!("Disconnected ({e}), reconnecting…"))); ctx.request_repaint(); }
         }
-        std::thread::sleep(Duration::from_secs(5));
+        tries = if up { 1 } else { tries + 1 };
+        // back quickly (a call outlives only a short gap), slower while it keeps failing (offline): 1, 2, 4 … 30 s
+        std::thread::sleep(Duration::from_secs((1u64 << (tries - 1).min(5)).min(30)));
     }
 }
 
-fn session(token: &str, tx: &Sender<Ev>, ctx: &Context, cmds: &std::sync::mpsc::Receiver<String>, cache: Option<&std::path::Path>) -> Result<(), Box<dyn std::error::Error>> {
+/// What it takes to pick a gateway session up again after the connection drops (op 6, RESUME) instead of starting a
+/// new one: Discord ends a call when its session ends, so logging in afresh after every hiccup (or every time Discord
+/// asks clients to reconnect) cut calls off. `seq`: the last event we got, so Discord replays only what we missed.
+struct Resume { session_id: String, url: String, seq: Value }
+
+/// Where to connect: a resumable session's own server (from READY), with the usual options; else the main gateway.
+fn gateway_url(resume: Option<&Resume>) -> String {
+    match resume.filter(|r| r.url.starts_with("wss://")) {
+        Some(r) => format!("{}/{}", r.url.trim_end_matches('/'), &GATEWAY[GATEWAY.find('?').unwrap_or(GATEWAY.len())..]),
+        None => GATEWAY.to_owned(),
+    }
+}
+
+/// One gateway connection, until it drops (Err) or the app logs out (Ok). Resumes `resume`'s session if there is one,
+/// else identifies; keeps `resume` up to date, and empties it when Discord says the session can't be resumed.
+fn session(token: &str, tx: &Sender<Ev>, ctx: &Context, cmds: &std::sync::mpsc::Receiver<String>, cache: Option<&std::path::Path>,
+    resume: &mut Option<Resume>, up: &mut bool) -> Result<(), Box<dyn std::error::Error>> {
     let send = |ev| { let _ = tx.send(ev); ctx.request_repaint(); };
     // READY lists every guild and can exceed tungstenite's 16 MiB frame default on big accounts.
     let limits = tungstenite::protocol::WebSocketConfig::default()
         .max_frame_size(Some(256 << 20)).max_message_size(Some(256 << 20));
-    let (mut ws, _) = tungstenite::client::connect_with_config(GATEWAY, Some(limits), 3)?;
+    let url = gateway_url(resume.as_ref());
+    let (mut ws, _) = tungstenite::client::connect_with_config(url.as_str(), Some(limits), 3)?;
     let mut z = flate2::write::ZlibDecoder::new(Vec::new()); // one inflater for the whole connection
     let hello: Value = serde_json::from_str(&inflate(&mut z, &ws.read()?.into_data())?.ok_or("HELLO split across messages")?)?;
     let interval = Duration::from_millis(hello["d"]["heartbeat_interval"].as_u64().unwrap_or(41_250));
     set_read_timeout(&mut ws)?;
-    let identify = json!({"op": 2, "d": {"token": token, "intents": INTENTS,
-        "properties": {"os": std::env::consts::OS, "browser": "dancord", "device": "dancord"}}});
-    ws.send(Message::text(identify.to_string()))?;
-    send(Ev::Status("Connecting…".into()));
-
     let mut seq = Value::Null;
+    match resume.as_ref() {
+        Some(r) => {
+            seq = r.seq.clone();
+            ws.send(Message::text(json!({"op": 6, "d": {"token": token, "session_id": r.session_id, "seq": r.seq}}).to_string()))?;
+            send(Ev::Status("Reconnecting…".into()));
+        }
+        None => {
+            let identify = json!({"op": 2, "d": {"token": token, "intents": INTENTS,
+                "properties": {"os": std::env::consts::OS, "browser": "dancord", "device": "dancord"}}});
+            ws.send(Message::text(identify.to_string()))?;
+            send(Ev::Status("Connecting…".into()));
+        }
+    }
+
     let mut next_beat = Instant::now() + interval;
+    let mut acked = true; // the last heartbeat was answered (op 11)
     loop {
         if Instant::now() >= next_beat {
+            // no answer to the last one: the connection is dead without having said so; resume on a fresh one
+            if !acked { let _ = ws.close(None); return Err("no reply to the heartbeat".into()); }
             ws.send(Message::text(json!({"op": 1, "d": seq}).to_string()))?;
-            next_beat = Instant::now() + interval;
+            (next_beat, acked) = (Instant::now() + interval, false);
         }
         loop {
             match cmds.try_recv() {
@@ -633,10 +666,13 @@ fn session(token: &str, tx: &Sender<Ev>, ctx: &Context, cmds: &std::sync::mpsc::
             Ok(Message::Binary(b)) => match inflate(&mut z, &b)? { Some(t) => t, None => continue }, // rest of the payload to come
             Ok(Message::Text(t)) => t.to_string(),
             Ok(Message::Close(f)) => {
-                if f.as_ref().is_some_and(|f| u16::from(f.code) == 4004) {
+                let code = f.as_ref().map_or(0, |f| u16::from(f.code));
+                if code == 4004 {
                     send(Ev::AuthFailed);
                     return Ok(());
                 }
+                // these mean the session can't be picked up again (bad sequence, timed out, or settings it refused)
+                if matches!(code, 4007 | 4009 | 4010..=4014) { *resume = None; }
                 return Err(format!("closed: {f:?}").into());
             }
             Ok(_) => continue,
@@ -644,12 +680,22 @@ fn session(token: &str, tx: &Sender<Ev>, ctx: &Context, cmds: &std::sync::mpsc::
             Err(e) => return Err(e.into()),
         };
         let v: Value = serde_json::from_str(&text)?;
-        if !v["s"].is_null() { seq = v["s"].clone(); }
+        if !v["s"].is_null() {
+            seq = v["s"].clone();
+            if let Some(r) = resume.as_mut() { r.seq = seq.clone(); }
+        }
         match v["op"].as_u64() {
             Some(0) => {
                 let d = &v["d"];
                 match v["t"].as_str() {
+                    Some("RESUMED") => { // the same session again: calls carry on, and what we missed has been replayed
+                        *up = true;
+                        send(Ev::Log("gateway: resumed".into()));
+                        send(Ev::Status(String::new()));
+                    }
                     Some("READY") => {
+                        *up = true;
+                        *resume = Some(Resume { session_id: s(&d["session_id"]), url: s(&d["resume_gateway_url"]), seq: seq.clone() });
                         // Discord only tells us about running DM calls when asked (op 13, as its own client does per DM)
                         let evs = ready_events(d);
                         if let Ev::Ready { guilds, .. } = &evs[0] {
@@ -700,8 +746,13 @@ fn session(token: &str, tx: &Sender<Ev>, ctx: &Context, cmds: &std::sync::mpsc::
                     _ => {}
                 }
             }
-            Some(1) => next_beat = Instant::now(),
-            Some(7 | 9) => return Err("server asked to reconnect".into()),
+            Some(1) => ws.send(Message::text(json!({"op": 1, "d": seq}).to_string()))?, // Discord asks for one now
+            Some(11) => acked = true,
+            Some(7) => return Err("server asked to reconnect".into()), // routine: resume on a fresh connection
+            Some(9) => { // invalid session: `d` says whether it can still be resumed
+                if v["d"].as_bool() != Some(true) { *resume = None; }
+                return Err("session no longer valid".into());
+            }
             _ => {}
         }
     }
@@ -1025,6 +1076,15 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn resumes_on_the_sessions_own_server() {
+        let r = Resume { session_id: "s".into(), url: "wss://gateway-us-east1-b.discord.gg".into(), seq: json!(42) };
+        assert_eq!(gateway_url(Some(&r)), "wss://gateway-us-east1-b.discord.gg/?v=10&encoding=json&compress=zlib-stream");
+        assert_eq!(gateway_url(None), GATEWAY);
+        let odd = Resume { url: String::new(), ..r }; // READY without one: the main gateway still works for a resume
+        assert_eq!(gateway_url(Some(&odd)), GATEWAY);
+    }
 
     #[test]
     fn parses_guild_dms_and_msgs() {
