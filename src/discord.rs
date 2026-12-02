@@ -162,6 +162,8 @@ pub enum Ev {
     React { channel_id: String, message_id: String, user_id: String, reaction: Reaction, add: bool },
     Pins(String, Result<Vec<Msg>, String>), // a channel's pinned messages, newest first, or why they couldn't load
     GuildGone(String), // we left a server, or were kicked or banned from it (not: it went down for a while)
+    Invite(String, Result<Invite, String>), // an invite looked up: (code, what it leads to, or why not)
+    Joined(String, Result<String, String>), // joining by invite went: (code, the server's id, or why not)
 }
 
 pub type Ws = tungstenite::WebSocket<MaybeTlsStream<std::net::TcpStream>>;
@@ -772,6 +774,61 @@ fn get(token: &str, path: &str) -> Result<Value, ureq::Error> {
     ureq::get(format!("{API}{path}")).header("Authorization", token).call()?.body_mut().read_json()
 }
 
+/// The invite codes in `text`, in order and once each: discord.gg/CODE and discord(app).com/invite/CODE links (with or
+/// without https://, ptb./canary. too).
+pub fn invite_codes(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for word in text.split(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '(' | ')' | '"' | '\'')) {
+        let w = word.trim_start_matches("https://").trim_start_matches("http://").trim_start_matches("www.");
+        let w = w.trim_start_matches("ptb.").trim_start_matches("canary.");
+        let rest = ["discord.gg/", "discord.com/invite/", "discordapp.com/invite/"].iter().find_map(|p| w.strip_prefix(p));
+        let Some(code) = rest.map(|r| r.split(['?', '#', '/']).next().unwrap_or_default()) else { continue };
+        let ok = (2..=32).contains(&code.len()) && code.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+        if ok && !out.iter().any(|c| c == code) { out.push(code.to_owned()); }
+    }
+    out
+}
+
+/// What an invite leads to, for its card: a server (or a group DM), its picture, and how many are in it.
+#[derive(Clone)]
+pub struct Invite {
+    pub guild_id: String, // empty for a group DM's invite
+    pub name: String,
+    pub icon: String,     // CDN URL; empty: initials
+    pub online: u64,
+    pub members: u64,
+}
+
+fn parse_invite(v: &Value) -> Option<Invite> {
+    let (g, c) = (&v["guild"], &v["channel"]);
+    let name = g["name"].as_str().or(c["name"].as_str()).map(str::to_owned)
+        .or_else(|| c["recipients"].as_array().map(|r| r.iter().map(user_name).collect::<Vec<_>>().join(", ")))?;
+    let icon = match (g["icon"].as_str(), c["icon"].as_str()) {
+        (Some(h), _) => format!("https://cdn.discordapp.com/icons/{}/{h}.png?size=96", s(&g["id"])),
+        (None, Some(h)) => format!("https://cdn.discordapp.com/channel-icons/{}/{h}.png?size=96", s(&c["id"])),
+        _ => String::new(),
+    };
+    Some(Invite { guild_id: s(&g["id"]), name, icon, online: v["approximate_presence_count"].as_u64().unwrap_or(0),
+        members: v["approximate_member_count"].as_u64().unwrap_or(0) })
+}
+
+/// Looks an invite up (with member counts): Ev::Invite with what it leads to, or why it can't be used.
+pub fn fetch_invite(token: String, code: String, tx: Sender<Ev>, ctx: Context) {
+    std::thread::spawn(move || {
+        let got = match ureq::get(format!("{API}/invites/{code}?with_counts=true")).header("Authorization", &token)
+            .config().http_status_as_error(false).build().call() {
+            Ok(mut r) => {
+                let v: Value = r.body_mut().read_json().unwrap_or_default();
+                parse_invite(&v).ok_or_else(|| if v["code"].as_u64() == Some(10006) { "Invalid or expired invite".to_owned() }
+                    else { v["message"].as_str().unwrap_or("Couldn't load the invite").to_owned() })
+            }
+            Err(e) => Err(format!("Couldn't load the invite: {e}")),
+        };
+        let _ = tx.send(Ev::Invite(code, got));
+        ctx.request_repaint();
+    });
+}
+
 pub fn fetch_history(token: String, channel: String, tx: Sender<Ev>, ctx: Context) {
     std::thread::spawn(move || {
         let ev = match get(&token, &format!("/channels/{channel}/messages?limit=50")) {
@@ -1076,6 +1133,20 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn finds_and_reads_invites() {
+        let text = "join https://discord.gg/Abc-12 or <https://discord.com/invite/xyz99?event=1> also discord.gg/Abc-12 \
+            and ptb.discordapp.com/invite/q1 but not discord.gg/ or notdiscord.gg/abc or https://discord.com/channels/1/2";
+        assert_eq!(invite_codes(text), ["Abc-12", "xyz99", "q1"]);
+        let inv = parse_invite(&json!({"code": "Abc-12", "guild": {"id": "5", "name": "Cats", "icon": "ff"},
+            "approximate_presence_count": 1200, "approximate_member_count": 34567})).unwrap();
+        assert_eq!((inv.guild_id.as_str(), inv.name.as_str(), inv.online, inv.members), ("5", "Cats", 1200, 34567));
+        assert_eq!(inv.icon, "https://cdn.discordapp.com/icons/5/ff.png?size=96");
+        let group = parse_invite(&json!({"channel": {"id": "9", "type": 3, "recipients": [{"username": "a"}, {"global_name": "B"}]}})).unwrap();
+        assert_eq!((group.guild_id.as_str(), group.name.as_str(), group.icon.as_str()), ("", "a, B", ""));
+        assert!(parse_invite(&json!({"message": "Unknown Invite", "code": 10006})).is_none());
+    }
 
     #[test]
     fn resumes_on_the_sessions_own_server() {

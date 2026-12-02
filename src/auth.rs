@@ -22,12 +22,14 @@ use tungstenite::http::HeaderValue;
 const AUTH_API: &str = "https://discord.com/api/v9";
 const REMOTE_AUTH: &str = "wss://remote-auth-gateway.discord.gg/?v=2";
 
-/// POSTs to Discord; if it asks for a captcha, shows it in the browser and retries once with the answer.
-fn post(path: &str, body: Value, ctx: &Context) -> Result<Value, String> {
+/// POSTs to Discord (as `token`'s account, if not empty); if it asks for a captcha, shows it in the browser and retries
+/// once with the answer.
+fn post(path: &str, body: Value, token: &str, ctx: &Context) -> Result<Value, String> {
     let call = |headers: &[(&str, String)]| -> Result<Value, String> {
         let mut req = ureq::post(format!("{AUTH_API}{path}"))
             .config().http_status_as_error(false).build(); // error bodies say what went wrong
         for (k, v) in headers.iter().filter(|(_, v)| !v.is_empty()) { req = req.header(*k, v); }
+        if !token.is_empty() { req = req.header("Authorization", token); }
         req.send_json(&body).map_err(|e| e.to_string())?.body_mut().read_json().map_err(|e| e.to_string())
     };
     let v = call(&[])?;
@@ -65,7 +67,7 @@ fn serve_captcha(srv: TcpListener, page: &str) -> std::io::Result<String> {
 
 const CAPTCHA_PAGE: &str = r#"<!DOCTYPE html><html><head><title>Dancord captcha</title></head>
 <body style="font-family:sans-serif;display:grid;place-items:center;height:90vh">
-<div><p>Discord wants a captcha before logging you in.</p><div id="c"></div></div>
+<div><p>Discord wants a captcha first.</p><div id="c"></div></div>
 <script>
 function go() {
   const id = hcaptcha.render("c", {sitekey: SITEKEY, callback: t => location = "/done?t=" + encodeURIComponent(t)});
@@ -107,9 +109,24 @@ fn bg(tx: Sender<Ev>, ctx: Context, f: impl FnOnce() -> Ev + Send + 'static) {
     });
 }
 
+/// Joins the server (or group) an invite leads to: Ev::Joined with its id, or why not. Discord may want a captcha
+/// first (shown in the browser, as for logging in).
+pub fn join_invite(token: String, code: String, tx: Sender<Ev>, ctx: Context) {
+    let c = ctx.clone();
+    bg(tx, ctx, move || {
+        let got = match post(&format!("/invites/{code}"), json!({}), &token, &c) {
+            Ok(v) if v["guild"]["id"].is_string() || v["channel"]["id"].is_string() => Ok(s(&v["guild"]["id"])),
+            Ok(v) if !v["captcha_key"].is_null() => Err("Discord didn't accept the captcha. Try again.".into()),
+            Ok(v) => Err(first_message(&v).unwrap_or_else(|| "Couldn't join.".into())),
+            Err(e) => Err(e),
+        };
+        Ev::Joined(code, got)
+    });
+}
+
 pub fn login_email(email: String, password: String, tx: Sender<Ev>, ctx: Context) {
     let c = ctx.clone();
-    bg(tx, ctx, move || match post("/auth/login", json!({"login": email, "password": password, "undelete": false}), &c) {
+    bg(tx, ctx, move || match post("/auth/login", json!({"login": email, "password": password, "undelete": false}), "", &c) {
         Ok(v) => outcome(v),
         Err(e) => Ev::Status(format!("Login failed: {e}")),
     });
@@ -117,7 +134,7 @@ pub fn login_email(email: String, password: String, tx: Sender<Ev>, ctx: Context
 
 pub fn login_mfa(ticket: String, code: String, tx: Sender<Ev>, ctx: Context) {
     let c = ctx.clone();
-    bg(tx, ctx, move || match post("/auth/mfa/totp", json!({"code": code, "ticket": ticket}), &c) {
+    bg(tx, ctx, move || match post("/auth/mfa/totp", json!({"code": code, "ticket": ticket}), "", &c) {
         Ok(v) => outcome(v),
         Err(e) => Ev::Status(format!("2FA failed: {e}")),
     });
@@ -180,7 +197,7 @@ fn qr_session(stop: &AtomicBool, tx: &Sender<Ev>, ctx: &Context) -> Result<(), B
                 send(Ev::QrUser(payload.split(':').nth(3).unwrap_or("you").to_owned()));
             }
             Some("pending_login") => {
-                let r = post("/users/@me/remote-auth/login", json!({"ticket": v["ticket"]}), ctx)?;
+                let r = post("/users/@me/remote-auth/login", json!({"ticket": v["ticket"]}), "", ctx)?;
                 send(match r.get("encrypted_token") {
                     Some(enc) => Ev::Token(String::from_utf8(decrypt(enc)?)?),
                     None => outcome(r),

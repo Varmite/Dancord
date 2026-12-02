@@ -409,6 +409,7 @@ fn discover(sock: &UdpSocket, ssrc: u32) -> Result<(String, u16), Box<dyn Error>
 struct Transport {
     cipher: Cipher,
     next: AtomicU32,
+    twcc: std::sync::atomic::AtomicU16, // the next transport-wide sequence number our packets carry (extension 5)
 }
 
 enum Cipher {
@@ -423,7 +424,7 @@ impl Transport {
             "aead_xchacha20_poly1305_rtpsize" => Cipher::XChaCha(Box::new(XChaCha20Poly1305::new_from_slice(key).map_err(|_| "bad key")?)),
             m => return Err(format!("unsupported encryption mode {m}").into()),
         };
-        Ok(Transport { cipher, next: AtomicU32::new(0) })
+        Ok(Transport { cipher, next: AtomicU32::new(0), twcc: Default::default() })
     }
 
     fn nonce(&self, counter: [u8; 4]) -> Vec<u8> {
@@ -772,9 +773,11 @@ fn video_rtp(frame: &[u8], seq: &mut u16, ts: u32, ssrc: u32, tr: &Transport) ->
         header.extend(ts.to_be_bytes());
         header.extend(ssrc.to_be_bytes());
         header.extend([0xBE, 0xDE, 0, 1]); // one-byte extensions, one word long
-        // id 5 (playout delay) marked 2 bytes long (0x51), zeros, one byte of padding: byte for byte what Discord-video-stream
-        // sent over UDP, which Discord took. We had marked it 3 bytes (0x52, as the RFC sizes it); Discord's reports on our video stayed at zero.
-        let mut body = vec![0x51, 0, 0, 0];
+        // id 5, two bytes (0x51): the transport-wide sequence number, so the server can measure what our upload carries
+        // (it was always 0 here, read as "playout delay"; Discord's docs give 5 as transport-wide-cc). One byte of padding.
+        let mut body = vec![0x51];
+        body.extend(tr.twcc.fetch_add(1, Ordering::Relaxed).to_be_bytes());
+        body.push(0);
         body.extend(p);
         *seq = seq.wrapping_add(1);
         tr.seal(&header, &body)
@@ -1320,20 +1323,110 @@ impl VideoIn {
 
 /// Discord's id for the camera-orientation header extension (urn:3gpp:video-orientation, "CVO").
 const VIDEO_ORIENTATION: u8 = 4;
+/// Discord's id for the transport-wide sequence number (transport-wide-cc): what bandwidth feedback refers to.
+const TRANSPORT_SEQ: u8 = 5;
+
+/// The value of one-byte header extension `want` in a packet's (decrypted) extension body, if it's there.
+fn header_extension(ext: &[u8], want: u8) -> Option<&[u8]> {
+    let mut i = 0;
+    while i < ext.len() {
+        if ext[i] == 0 { i += 1; continue; } // padding
+        let (id, len) = (ext[i] >> 4, (ext[i] & 0x0f) as usize + 1);
+        if id == 15 { return None; } // reserved: stop
+        if id == want { return ext.get(i + 1..i + 1 + len); }
+        i += 1 + len;
+    }
+    None
+}
+
+/// A packet's transport-wide sequence number: its RTP header checked, the transport opened (the extension body is
+/// encrypted), one-byte extension 5 read. Every packet with one counts, video, audio or padding alike.
+fn transport_seq(pkt: &[u8], tr: &Transport) -> Option<u16> {
+    if pkt.len() < 12 || pkt[0] & 0x10 == 0 { return None; }
+    let header_len = 12 + 4 * (pkt[0] & 0x0f) as usize + 4;
+    if pkt.get(header_len - 4..header_len - 2) != Some(&[0xBE, 0xDE][..]) { return None; }
+    let skip = 4 * u16::from_be_bytes([pkt[header_len - 2], pkt[header_len - 1]]) as usize;
+    let plain = tr.open(pkt, header_len)?;
+    header_extension(plain.get(..skip)?, TRANSPORT_SEQ).filter(|v| v.len() == 2).map(|v| u16::from_be_bytes([v[0], v[1]]))
+}
+
+/// Transport-wide congestion-control feedback (RTCP 205 format 15, draft-holmer-rmcat-transport-wide-cc-extensions):
+/// which packets arrived and when, so Discord's server can tell how much this connection carries. Without it, it
+/// assumes little and sends a viewer a low-bitrate, low-frame-rate stream.
+struct Twcc {
+    start: Instant,
+    arrived: std::collections::BTreeMap<u64, i64>, // extended transport sequence number -> arrival (µs since start)
+    top: Option<(u64, u16)>,                       // the highest so far, extended and as sent
+    next: Option<u64>,                             // the first not reported yet
+    count: u8,                                     // feedback packets sent (it wraps)
+}
+
+impl Twcc {
+    fn new() -> Self { Twcc { start: Instant::now(), arrived: Default::default(), top: None, next: None, count: 0 } }
+
+    fn arrived(&mut self, seq: u16, at: Instant) {
+        let ext = match self.top {
+            None => (1 << 32) + seq as u64,
+            Some((t, s)) => t.wrapping_add_signed(seq.wrapping_sub(s) as i16 as i64),
+        };
+        if self.top.is_none_or(|(t, _)| ext > t) { self.top = Some((ext, seq)); }
+        if self.next.is_none() { self.next = Some(ext); }
+        if self.next.is_some_and(|n| ext >= n) { self.arrived.insert(ext, at.duration_since(self.start).as_micros() as i64); }
+    }
+
+    /// The feedback for everything since the last one (its RTCP header and sender ssrc, then the rest: what
+    /// `Transport::seal` wants apart), or None if nothing arrived since.
+    fn feedback(&mut self, mine: u32, media: u32) -> Option<(Vec<u8>, Vec<u8>)> {
+        let (base, (last, _)) = (self.next?, self.top?);
+        let first_at = *self.arrived.range(base..).next()?.1;
+        let count = ((last - base + 1) as usize).min(8191 * 8); // statuses covered; anything further waits for the next one
+        let reference = first_at.div_euclid(64_000); // 64 ms units, 24 bits
+        let mut prev = reference * 64_000;
+        let (mut chunks, mut deltas) = (Vec::new(), Vec::new());
+        let mut run: Option<(u8, u16)> = None; // (status symbol, run length): run-length chunks only
+        let flush = |run: (u8, u16), chunks: &mut Vec<u8>| chunks.extend((((run.0 as u16) << 13) | run.1).to_be_bytes());
+        for seq in base..base + count as u64 {
+            let symbol = match self.arrived.get(&seq) {
+                None => 0, // not received
+                Some(&at) => {
+                    let d = (at - prev).div_euclid(250); // 250 µs units
+                    prev += d * 250;
+                    if (0..=255).contains(&d) { deltas.push(d as u8); 1 } // small delta: one byte
+                    else { deltas.extend((d.clamp(i16::MIN as i64, i16::MAX as i64) as i16).to_be_bytes()); 2 } // large or negative: two
+                }
+            };
+            run = match run {
+                Some((s, n)) if s == symbol && n < 8191 => Some((s, n + 1)),
+                Some(r) => { flush(r, &mut chunks); Some((symbol, 1)) }
+                None => Some((symbol, 1)),
+            };
+        }
+        if let Some(r) = run { flush(r, &mut chunks); }
+        let mut rest = media.to_be_bytes().to_vec();
+        rest.extend((base as u16).to_be_bytes());
+        rest.extend((count as u16).to_be_bytes());
+        rest.extend(&((reference as i32) << 8 | self.count as i32).to_be_bytes()); // 24-bit reference time, then the count
+        rest.extend(chunks);
+        rest.extend(deltas);
+        let pad = (4 - rest.len() % 4) % 4;
+        let padded = pad > 0;
+        rest.extend(std::iter::repeat_n(0u8, pad.saturating_sub(1)));
+        if padded { rest.push(pad as u8); } // RTCP padding: its last byte says how much
+        let mut header = vec![if padded { 0xAF } else { 0x8F }, 205];
+        header.extend((((8 + rest.len()) / 4 - 1) as u16).to_be_bytes());
+        header.extend(mine.to_be_bytes());
+        self.count = self.count.wrapping_add(1);
+        self.next = Some(base + count as u64);
+        self.arrived.retain(|&s, _| s >= base + count as u64);
+        Some((header, rest))
+    }
+}
 
 /// The quarter turns (clockwise) a picture needs to show upright, from a packet's one-byte header extensions (RFC 8285)
 /// if they hold the orientation: its low two bits, as WebRTC reads them (0°, 90°, 180°, 270°). Its flip bit is ignored,
 /// as WebRTC ignores it.
 fn video_orientation(ext: &[u8]) -> Option<u8> {
-    let mut i = 0;
-    while i < ext.len() {
-        let (id, len) = (ext[i] >> 4, (ext[i] & 0x0f) as usize + 1);
-        if ext[i] == 0 { i += 1; continue; } // padding
-        if id == 15 { return None; } // reserved: stop
-        if id == VIDEO_ORIENTATION && len == 1 { return ext.get(i + 1).map(|v| v & 0x03); }
-        i += 1 + len;
-    }
-    None
+    header_extension(ext, VIDEO_ORIENTATION).filter(|v| v.len() == 1).map(|v| v[0] & 0x03)
 }
 
 /// An RGBA picture turned `turns` quarter turns clockwise, and its new size (the picture as it was for no turn).
@@ -1412,16 +1505,22 @@ fn video_recv_loop(sock: UdpSocket, tr: &Transport, mine: u32, sh: &Shared, slot
     let mut next_log = Instant::now() + Duration::from_secs(5);
     let mut other_types = std::collections::BTreeSet::new(); // payload types we skip, to spot a codec we don't speak
     let show = |img: Option<eframe::egui::ColorImage>| if let Some(img) = img { *slot.lock().unwrap() = Some(img); ctx.request_repaint(); };
+    let (mut twcc, mut next_feedback, mut feedbacks) = (Twcc::new(), Instant::now(), 0u64);
     while !sh.stop.load(Ordering::Relaxed) {
         if Instant::now() >= next_log {
             next_log = Instant::now() + Duration::from_secs(5);
-            diag(sh, &format!("stream rx: udp={udp} {} other_pt={other_types:?} | {}", video.counts(), sh.dave.lock().unwrap().summary()));
+            diag(sh, &format!("stream rx: udp={udp} {} bandwidth_feedback={feedbacks} other_pt={other_types:?} | {}", video.counts(), sh.dave.lock().unwrap().summary()));
         }
         show(video.tick(Instant::now(), &sock, tr, sh, mine));
+        if Instant::now() >= next_feedback { // what arrived since the last one, ten times a second, as WebRTC reports it
+            next_feedback = Instant::now() + Duration::from_millis(100);
+            if let Some((header, rest)) = twcc.feedback(mine, video.ssrc) && let Some(p) = tr.seal(&header, &rest) { let _ = sock.send(&p); feedbacks += 1; }
+        }
         let Ok(n) = sock.recv(&mut buf) else { continue };
         let pkt = &buf[..n];
         udp += 1;
         if n < 12 || (200..=206).contains(&pkt[1]) { continue; } // RTCP
+        if let Some(seq) = transport_seq(pkt, tr) { twcc.arrived(seq, Instant::now()); } // every packet, whatever it carries
         match pkt[1] & 0x7f {
             H264 => show(video.packet(pkt, false, tr, sh)),
             RTX => show(video.packet(pkt, true, tr, sh)),
@@ -1789,6 +1888,34 @@ mod tests {
     }
 
     /// A keyframe's packets leave spread out at the rate, not all at once; a small frame isn't held back at all.
+    #[test]
+    fn bandwidth_feedback_says_what_arrived_when() {
+        let mut t = Twcc::new();
+        let t0 = t.start;
+        // across the sequence wrap: 65534, 65535, 0 arrive (1 ms apart), 1 is lost, 2 comes 30 ms later
+        for (seq, ms) in [(65534u16, 70u64), (65535, 71), (0, 72), (2, 102)] { t.arrived(seq, t0 + Duration::from_millis(ms)); }
+        let (header, rest) = t.feedback(7, 9).unwrap();
+        let p = [header, rest].concat();
+        assert_eq!(p.len() % 4, 0);
+        assert_eq!((p[0] & 0x1f, p[1]), (15, 205)); // transport-wide cc feedback
+        assert_eq!(u16::from_be_bytes([p[2], p[3]]) as usize, p.len() / 4 - 1); // RTCP length
+        assert_eq!((u32::from_be_bytes(p[4..8].try_into().unwrap()), u32::from_be_bytes(p[8..12].try_into().unwrap())), (7, 9));
+        let (base, count) = (u16::from_be_bytes([p[12], p[13]]), u16::from_be_bytes([p[14], p[15]]));
+        assert_eq!((base, count), (65534, 5));
+        let reference = i32::from_be_bytes(p[16..20].try_into().unwrap()) >> 8; // 64 ms units
+        assert_eq!((reference, p[19]), (1, 0)); // 70 ms -> 64 ms; the first feedback
+        // run-length chunks: 3 received (small), 1 lost, 1 received (small); then a byte of 250 µs per arrival
+        let chunk = |i: usize| u16::from_be_bytes([p[20 + 2 * i], p[21 + 2 * i]]);
+        assert_eq!([chunk(0), chunk(1), chunk(2)], [1 << 13 | 3, 1, 1 << 13 | 1]);
+        assert_eq!(&p[26..30], &[24, 4, 4, 120]); // 70-64 = 6 ms = 24; then 1, 1 and 30 ms
+        assert!(t.feedback(7, 9).is_none()); // all reported
+        t.arrived(3, t0 + Duration::from_millis(110));
+        let (_, rest) = t.feedback(7, 9).unwrap();
+        assert_eq!((u16::from_be_bytes([rest[4], rest[5]]), u16::from_be_bytes([rest[6], rest[7]]), rest[11]), (3, 1, 1)); // from 3 on; the second
+        // a packet's number, read from what Discord sends: the logged extensions (3, 2, then 5 with 0x1234)
+        assert_eq!(header_extension(&[0x32, 0x5d, 0x0a, 0x28, 0x22, 0x00, 0x41, 0xbe, 0x51, 0x12, 0x34, 0x00], TRANSPORT_SEQ), Some(&[0x12, 0x34][..]));
+    }
+
     #[test]
     fn pacer_spreads_keyframes() {
         let t0 = Instant::now();

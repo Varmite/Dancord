@@ -38,19 +38,35 @@ fn ring_notes(incoming: bool) -> (&'static [(f32, f32)], f32) {
     if incoming { (&[(784.0, 0.12), (988.0, 0.12), (784.0, 0.12), (988.0, 0.16)], 1.2) } else { (&[(523.0, 0.35), (659.0, 0.45)], 1.6) }
 }
 
-/// Mono samples: each note a soft bell (sine plus a little octave), quick attack, gentle decay.
+/// How long each note rings on after it's struck, overlapping the next (seconds).
+const RING: f32 = 0.5;
+
+/// Mono samples: each note struck like a soft mallet on glass: its pitch with a few higher partials that die away
+/// faster (the "ding" at the start, warm after), a 3 ms attack and a natural exponential ring. Notes start `secs`
+/// apart and ring on into each other; two quiet echoes give it a little room. Peak at a quiet, unclipped level.
 fn render(notes: &[(f32, f32)], pause: f32) -> Vec<f32> {
-    let mut out = Vec::new();
+    // (multiple of the note's pitch, level, decay per second)
+    const PARTIALS: [(f32, f32, f32); 4] = [(1.0, 1.0, 6.5), (2.0, 0.30, 11.0), (3.0, 0.10, 17.0), (5.4, 0.06, 32.0)];
+    let len = notes.iter().map(|n| n.1).sum::<f32>() + RING + 0.08;
+    let mut out = vec![0f32; (len * RATE as f32) as usize];
+    let mut start = 0.0;
     for &(f, secs) in notes {
-        let n = (secs * RATE as f32) as usize;
-        for i in 0..n {
+        let at = (start * RATE as f32) as usize;
+        for (i, s) in out[at..].iter_mut().take((RING * RATE as f32) as usize).enumerate() {
             let t = i as f32 / RATE as f32;
-            let env = (t / 0.005).min(1.0) * (1.0 - i as f32 / n as f32).powf(1.5);
-            let w = std::f32::consts::TAU * f * t;
-            out.push(0.22 * env * (w.sin() + 0.25 * (2.0 * w).sin()));
+            let strike = (t / 0.003).min(1.0);
+            *s += strike * PARTIALS.iter().filter(|p| f * p.0 < 16_000.0)
+                .map(|&(r, a, d)| a * (-d * t).exp() * (std::f32::consts::TAU * f * r * t).sin()).sum::<f32>();
         }
-        out.extend(std::iter::repeat_n(0.0, (0.015 * RATE as f32) as usize)); // a breath between notes
+        start += secs;
     }
+    let dry = out.clone();
+    for (delay, gain) in [(0.041, 0.16), (0.067, 0.10)] { // the room
+        let d = (delay * RATE as f32) as usize;
+        for i in d..out.len() { out[i] += gain * dry[i - d]; }
+    }
+    let peak = out.iter().fold(0f32, |m, s| m.max(s.abs())).max(1e-6);
+    out.iter_mut().for_each(|s| *s *= 0.22 / peak);
     out.extend(std::iter::repeat_n(0.0, (pause * RATE as f32) as usize));
     out
 }
@@ -82,10 +98,15 @@ impl rodio::Source for Clip {
 pub struct Sounds {
     sink: Option<MixerDeviceSink>,
     ring: Option<(bool, Arc<AtomicBool>)>, // (incoming, stop)
+    last: Option<(Sfx, std::time::Instant)>, // the last sound and when: bursts play once
 }
 
 impl Sounds {
     pub fn play(&mut self, s: Sfx) {
+        // a burst (ten messages at once, a crowd joining) is one sound, not a rattle of them
+        let now = std::time::Instant::now();
+        if self.last.is_some_and(|(was, at)| was == s && now.duration_since(at) < Duration::from_millis(600)) { return; }
+        self.last = Some((s, now));
         let samples: Arc<[f32]> = render(notes(s), 0.0).into();
         self.add(Clip { samples, at: 0, stop: None });
     }

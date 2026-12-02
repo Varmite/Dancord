@@ -146,6 +146,10 @@ struct App {
     input: String,
     picker: Option<Picker>,
     pins: Option<(String, Option<Result<Vec<discord::Msg>, String>>)>, // the pins popup: (channel, its pins or the error; None while loading)
+    invites: HashMap<String, Option<Result<discord::Invite, String>>>, // invite cards by code: None while it loads
+    joining_invites: HashSet<String>, // invites being joined right now (their button says so)
+    join_box: Option<String>, // the Join a Server dialog, with what's typed into it
+    go_to: Option<String>, // a server just joined: opened as soon as Discord sends it
     tray: Option<Box<dyn std::any::Any>>, // the tray icon (Windows), kept alive while the app runs
     rang: bool, // an incoming call was ringing last pass: one appearing brings a hidden window back
     emoji_pick: usize, // which :name: suggestion is highlighted (up and down change it)
@@ -184,7 +188,7 @@ impl App {
             ring_on_join: false, call: None, incoming: None, voice_flags: HashMap::new(), sharing: None, watching: None, pending_watch: None,
             stream_frame: Arc::default(), stream_tex: None, reply_to: None, editing: None, typing: HashMap::new(),
             typing_sent: std::time::Instant::now() - Duration::from_secs(60), history_done: Default::default(), scrolled_back: HashSet::new(), loading_older: None, menu: None, profile: None, settings_tab: 0, devices: None, zoom_draft: None, dm_filter: String::new(),
-            guilds: Vec::new(), guild: 0, channel: None, msgs: HashMap::new(), input: String::new(), picker: None, pins: None, tray: None, rang: false, emoji_pick: 0, gif_query: String::new(), gifs: Vec::new(), playing: None, video: None, sounds: Default::default(), last_channel: HashMap::new(), unread: HashSet::new(), mentions: HashMap::new(), ctx_menu: None,
+            guilds: Vec::new(), guild: 0, channel: None, msgs: HashMap::new(), input: String::new(), picker: None, pins: None, invites: HashMap::new(), joining_invites: HashSet::new(), join_box: None, go_to: None, tray: None, rang: false, emoji_pick: 0, gif_query: String::new(), gifs: Vec::new(), playing: None, video: None, sounds: Default::default(), last_channel: HashMap::new(), unread: HashSet::new(), mentions: HashMap::new(), ctx_menu: None,
             email: String::new(), password: String::new(), mfa_ticket: None, mfa_code: String::new(),
             qr: None, qr_user: String::new(), qr_stop: Arc::default(),
             logo: ctx.load_texture("logo", egui::ColorImage::from_rgba_unmultiplied([128, 128], &logo::logo_rgba(128)), Default::default()) };
@@ -253,10 +257,26 @@ impl App {
                     list.retain(|m| m.id != id);
                 }
             },
-            Ev::Guild(g) => match self.guilds.iter_mut().find(|x| x.id == g.id) {
-                Some(x) => *x = g,
-                None => self.guilds.push(g),
-            },
+            Ev::Guild(g) => {
+                let id = g.id.clone();
+                match self.guilds.iter_mut().find(|x| x.id == g.id) {
+                    Some(x) => *x = g,
+                    None => self.guilds.push(g),
+                }
+                if self.go_to.as_ref() == Some(&id) { self.go_to = None; self.open_guild(&id); } // the one just joined
+            }
+            Ev::Invite(code, got) => { self.invites.insert(code, Some(got)); }
+            Ev::Joined(code, got) => {
+                self.joining_invites.remove(&code);
+                match got {
+                    Ok(id) => {
+                        self.join_box = None;
+                        // a server: open it once it's here (now, if it already is); a group DM turns up in the DMs
+                        if !id.is_empty() && !self.open_guild(&id) { self.go_to = Some(id); }
+                    }
+                    Err(e) => self.status = format!("Couldn't join: {e}"),
+                }
+            }
             Ev::GuildGone(id) => if let Some(j) = self.guilds.iter().position(|g| g.id == id && g.id != "@me") {
                 self.guilds.remove(j);
                 self.ctx_menu = None; // it may point at a server by its place in the list
@@ -331,7 +351,7 @@ impl App {
                 if m.author_id != self.me_id && !looking && !self.is_muted(&m.channel_id) {
                     self.unread.insert(m.channel_id.clone());
                     if for_me {
-                        self.sounds.play(if m.dm { Sfx::Message } else { Sfx::Mention }); // a server @mention gets its own sound
+                        if self.settings.message_sounds { self.sounds.play(if m.dm { Sfx::Message } else { Sfx::Mention }); } // a server @mention gets its own sound
                         *self.mentions.entry(m.channel_id.clone()).or_default() += 1;
                     }
                 }
@@ -786,6 +806,61 @@ impl App {
 
     /// Opens a server (or the DMs, slot 0) at the channel you last had open there, else its first text
     /// channel, like Discord. DMs with nothing opened yet show no chat.
+    /// Join a Server: paste an invite (a link, or just its code) and see where it leads before joining, as in Discord.
+    fn join_box_ui(&mut self) {
+        let Some(mut text) = self.join_box.take() else { return };
+        let mut open = true;
+        let mut act = None;
+        let ctx = self.ctx.clone();
+        egui::Modal::new(egui::Id::unique("join-server")).frame(Frame::new().fill(MAIN).corner_radius(12).inner_margin(20)).show(&ctx, |ui| {
+            ui.set_width(440.0_f32.min(ctx.content_rect().width() - 40.0));
+            ui.label(RichText::new("Join a Server").size(20.0).strong().color(TEXT));
+            ui.label(RichText::new("Enter an invite below to join an existing server.").color(MUTED));
+            ui.add_space(12.0);
+            field_label(ui, "INVITE LINK");
+            let r = ui.add(input(&mut text, ui.available_width()).hint_text("discord.gg/abc123, or just abc123"));
+            if !r.has_focus() && text.is_empty() { r.request_focus(); }
+            // a link, or a bare code (letters, digits and dashes)
+            let t = text.trim();
+            let code = discord::invite_codes(t).into_iter().next()
+                .or_else(|| ((2..=32).contains(&t.len()) && t.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')).then(|| t.to_owned()));
+            if let Some(code) = code {
+                ui.add_space(12.0);
+                let state = self.invites.get(&code);
+                if state.is_none() {
+                    self.invites.insert(code.clone(), None);
+                    discord::fetch_invite(self.token.clone().unwrap_or_default(), code.clone(), self.tx.clone(), self.ctx.clone());
+                }
+                let inv = self.invites.get(&code).and_then(|s| s.as_ref());
+                let joined = inv.and_then(|r| r.as_ref().ok()).is_some_and(|i| !i.guild_id.is_empty() && self.guilds.iter().any(|g| g.id == i.guild_id));
+                act = invite_card(ui, &code, inv, joined, self.joining_invites.contains(&code));
+            }
+            ui.add_space(14.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| { if ui.button("Cancel").clicked() { open = false; } });
+            if ui.input(|i| i.key_pressed(Key::Escape)) { open = false; }
+        });
+        if open { self.join_box = Some(text); }
+        match act {
+            Some(Action::Join(code)) => self.join(code),
+            Some(Action::GoTo(id)) => { self.join_box = None; self.open_guild(&id); }
+            _ => {}
+        }
+    }
+
+    /// Opens the server with this id, if we're in it (false if not, or not yet).
+    fn open_guild(&mut self, id: &str) -> bool {
+        let Some(i) = self.guilds.iter().position(|g| g.id == id) else { return false };
+        self.switch_guild(i);
+        self.pane = Pane::List; // the phone layout: its channel list
+        true
+    }
+
+    /// Joins by an invite code (its card's button says "Joining…" meanwhile).
+    fn join(&mut self, code: String) {
+        let Some(token) = self.token.clone() else { return };
+        if self.joining_invites.insert(code.clone()) { auth::join_invite(token, code, self.tx.clone(), self.ctx.clone()); }
+    }
+
     fn switch_guild(&mut self, i: usize) {
         if i == self.guild { return; }
         self.guild = i;
@@ -921,6 +996,7 @@ impl App {
                         ui.painter().hline(r.x_range().shrink(4.0), r.center().y, Stroke::new(2.0, BORDER));
                     }
                 }
+                if add_server_button(ui).clicked() { self.join_box = Some(String::new()); } // Discord's "+": join by an invite
             });
         }).response.rect };
         if list { ui.painter().vline(rail.right() - 0.5, rail.y_range(), Stroke::new(1.0, BORDER)); }
@@ -1328,6 +1404,7 @@ impl App {
             let video = self.video.as_ref().filter(|v| !v.done.load(Ordering::Relaxed));
             let set = self.settings.clone();
             let mut action = None;
+            let mut need: Vec<String> = Vec::new(); // invites shown but not looked up yet
             let channel = self.channel.clone().unwrap_or_default();
             ScrollArea::vertical().stick_to_bottom(true).auto_shrink(false).show(ui, |ui| {
                 Frame::new().inner_margin(Margin { left: 16, right: 16, top: 4, bottom: 12 }).show(ui, |ui| {
@@ -1411,6 +1488,14 @@ impl App {
                                         else if m.edited { ui.label(RichText::new("(edited)").small().color(MUTED)); }
                                     });
                                 }
+                                for code in discord::invite_codes(&m.content) { // invite links: a card each, as in Discord
+                                    let state = self.invites.get(&code);
+                                    if state.is_none() { need.push(code.clone()); }
+                                    let inv = state.and_then(|s| s.as_ref());
+                                    let joined = inv.and_then(|r| r.as_ref().ok()).is_some_and(|i| !i.guild_id.is_empty() && self.guilds.iter().any(|g| g.id == i.guild_id));
+                                    ui.add_space(4.0);
+                                    if let Some(a) = invite_card(ui, &code, inv, joined, self.joining_invites.contains(&code)) { action = Some(a); }
+                                }
                                 for media in &m.media {
                                     if let Some(a) = media_ui(ui, media, playing, video) { action = Some(a); }
                                 }
@@ -1470,11 +1555,17 @@ impl App {
                     }
                 });
             });
+            for code in need { // each looked up once; its card shows "Loading" meanwhile
+                self.invites.insert(code.clone(), None);
+                discord::fetch_invite(self.token.clone().unwrap_or_default(), code, self.tx.clone(), self.ctx.clone());
+            }
             let token = self.token.clone().unwrap();
             match action {
                 Some(Action::Voice(url)) => self.toggle_voice(url),
                 Some(Action::Video(src)) => self.toggle_video(src),
                 Some(Action::View(full, link)) => self.viewer = Some((full, link)),
+                Some(Action::Join(code)) => self.join(code),
+                Some(Action::GoTo(id)) => { self.open_guild(&id); }
                 Some(Action::React(id, key, add)) => discord::react(token, channel, id, &key, add, self.tx.clone(), self.ctx.clone()),
                 Some(Action::Older(before)) => {
                     self.loading_older = Some(channel.clone());
@@ -1495,6 +1586,7 @@ impl App {
         self.profile_ui();
         self.viewer_ui(); // after the profile, so a picture opened from it sits on top
         self.settings_ui();
+        self.join_box_ui();
         self.stream_ui();
         self.video_ui();
         self.go_live_ui();
@@ -2113,7 +2205,10 @@ impl App {
                     if let Some(c) = &self.call { c.volumes.lock().unwrap().clear(); }
                 }
             }
-            3 => switch_row(ui, &mut s.flash, "Flash the Taskbar", "For DMs and messages that @mention you, while Dancord is in the background."),
+            3 => {
+                switch_row(ui, &mut s.message_sounds, "Message Sounds", "A sound for DMs and messages that @mention you (not in chats you're looking at, or muted ones).");
+                switch_row(ui, &mut s.flash, "Flash the Taskbar", "For DMs and messages that @mention you, while Dancord is in the background.");
+            }
             6 => switch_row(ui, &mut s.close_to_tray, "Close to the Tray",
                 "Closing the window keeps Dancord running by the clock, so calls carry on and it still rings. Quit from the tray icon."),
             4 => {
@@ -2785,6 +2880,62 @@ enum Action {
     Profile(String),             // open this user's profile card
     Reply(String, String),       // (message, author): answer it
     UserMenu(String),            // right-clicked an author: their menu
+    Join(String),                // join by this invite code
+    GoTo(String),                // open this server (an invite to one already joined)
+}
+
+/// 1234567 as "1,234,567", as Discord writes member counts.
+fn fmt_count(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(','); }
+        out.push(c);
+    }
+    out
+}
+
+/// Discord's invite card, under a message with an invite link (and in Join a Server): where it leads (picture, name,
+/// how many are online and in it) and Join, or Joined for a server you're already in (which opens it). `state`: None
+/// while it loads.
+fn invite_card(ui: &mut egui::Ui, code: &str, state: Option<&Result<discord::Invite, String>>, joined: bool, joining: bool) -> Option<Action> {
+    let mut act = None;
+    Frame::new().fill(INPUT).stroke(Stroke::new(1.0, CARD_EDGE)).corner_radius(8).inner_margin(14).show(ui, |ui| {
+        ui.set_max_width(420.0);
+        ui.label(RichText::new("YOU'VE BEEN INVITED TO JOIN").size(12.0).strong().color(MUTED));
+        ui.add_space(8.0);
+        match state {
+            None => { ui.horizontal(|ui| { ui.spinner(); ui.label(RichText::new("Loading invite…").color(MUTED)); }); }
+            Some(Err(e)) => {
+                ui.label(RichText::new("Invalid Invite").size(16.0).strong().color(TEXT));
+                ui.label(RichText::new(e).color(MUTED));
+            }
+            Some(Ok(inv)) => { ui.horizontal(|ui| {
+                avatar(ui, &inv.name, &inv.icon, 50.0, None, INPUT);
+                ui.vertical(|ui| {
+                    rich_text(ui, &inv.name, 16.0, false, |t| RichText::new(t).strong().size(16.0).color(TEXT));
+                    if inv.members > 0 {
+                        ui.horizontal(|ui| {
+                            let dot = |ui: &mut egui::Ui, color| { let (r, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover()); ui.painter().circle_filled(r.center(), 4.0, color); };
+                            dot(ui, ONLINE);
+                            ui.label(RichText::new(format!("{} Online", fmt_count(inv.online))).size(13.0).color(MUTED));
+                            ui.add_space(6.0);
+                            dot(ui, MUTED);
+                            ui.label(RichText::new(format!("{} Members", fmt_count(inv.members))).size(13.0).color(MUTED));
+                        });
+                    }
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let text = if joined { "Joined" } else if joining { "Joining…" } else { "Join" };
+                    let b = egui::Button::new(RichText::new(text).strong().color(Color32::WHITE)).fill(ONLINE).min_size(vec2(76.0, 38.0));
+                    if ui.add_enabled(!joining, b).clicked() {
+                        act = Some(if joined { Action::GoTo(inv.guild_id.clone()) } else { Action::Join(code.to_owned()) });
+                    }
+                });
+            }); }
+        }
+    });
+    act
 }
 
 /// One attachment or embed. Returns what was clicked, if anything.
@@ -2907,6 +3058,16 @@ fn date_divider(ui: &mut egui::Ui, day: chrono::NaiveDate) {
 }
 
 /// A 32×32 icon button like Discord's toolbar ones: grey glyph, a soft square on hover; `off` draws it red and struck through (muted).
+/// The rail's "+" under the servers (Discord's Add a Server): a green plus that fills in on hover.
+fn add_server_button(ui: &mut egui::Ui) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::click());
+    let (fill, fg) = if resp.hovered() { (ONLINE, Color32::WHITE) } else { (INPUT, ONLINE) };
+    ui.painter().rect_filled(rect, 12, fill);
+    let c = rect.center();
+    for d in [vec2(7.0, 0.0), vec2(0.0, 7.0)] { ui.painter().line_segment([c - d, c + d], Stroke::new(2.2, fg)); }
+    resp.on_hover_text("Join a Server")
+}
+
 /// The phone layout's back arrow (a chevron, drawn: the fonts have none that looks right), a finger-sized target.
 fn back_button(ui: &mut egui::Ui) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::click());
@@ -3263,6 +3424,7 @@ mod tests {
         assert_eq!(capitalise("steam"), "Steam");
         assert_eq!(fmt_size(1_174_405), "1.12 MB");
         assert_eq!(fmt_size(2048), "2.0 KB");
+        assert_eq!((fmt_count(0), fmt_count(999), fmt_count(1000), fmt_count(1234567)), ("0".into(), "999".into(), "1,000".into(), "1,234,567".into()));
         assert_eq!(split_links("see https://a.b/c now"), [(false, "see "), (true, "https://a.b/c"), (false, " now")]);
         assert_eq!(split_links("http://x"), [(true, "http://x")]);
         assert_eq!(split_links("no links"), [(false, "no links")]);
