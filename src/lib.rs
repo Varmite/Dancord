@@ -1802,7 +1802,8 @@ impl App {
                                 }
                             });
                         });
-                        let rect = row.response.rect;
+                        let mut rect = row.response.rect;
+                        rect.max.x = rect.max.x.max(ui.clip_rect().right() - 16.0); // the whole line counts, out to the member list
                         // hovered: highlight + quick actions. The toolbar is its own layer above the message, so being on it
                         // counts too; otherwise reaching for it un-hovers the message and it flickers away under the mouse.
                         let tools = ui.scope_id().with(("tools", &m.id));
@@ -1836,7 +1837,7 @@ impl App {
                             });
                         }
                         // right-click a message for its menu
-                        if action.is_none() && ui.input(|i| i.pointer.secondary_clicked()) && ui.rect_contains_pointer(row.response.rect) { // the author has their own menu
+                        if action.is_none() && ui.input(|i| i.pointer.secondary_clicked()) && ui.rect_contains_pointer(rect) { // the author has their own menu
                             let pos = ui.input(|i| i.pointer.interact_pos()).unwrap_or_default();
                             action = Some(Action::Menu(MsgMenu { id: m.id.clone(), own: m.author_id == self.me_id, content: m.content.clone(), raw: m.raw.clone(), author: m.author.clone(), pos, video_link: None }));
                         }
