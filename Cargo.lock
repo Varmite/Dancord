@@ -1373,7 +1373,7 @@ dependencies = [
 
 [[package]]
 name = "dancord"
-version = "1.11.0"
+version = "1.11.1"
 dependencies = [
  "aes-gcm",
  "base64",
