@@ -164,6 +164,7 @@ pub enum Ev {
     GuildGone(String), // we left a server, or were kicked or banned from it (not: it went down for a while)
     Invite(String, Result<Invite, String>), // an invite looked up: (code, what it leads to, or why not)
     Joined(String, Result<String, String>), // joining by invite went: (code, the server's id, or why not)
+    InviteMade(String, Result<String, String>), // Invite People: (server id, the invite link, or why not)
 }
 
 pub type Ws = tungstenite::WebSocket<MaybeTlsStream<std::net::TcpStream>>;
@@ -863,6 +864,38 @@ pub fn close_channel(token: String, channel: String, tx: Sender<Ev>, ctx: Contex
 /// Leaves a server. Discord answers with GUILD_DELETE, which takes it out of the list.
 pub fn leave_guild(token: String, guild: String, tx: Sender<Ev>, ctx: Context) {
     rest(token, "DELETE", format!("/users/@me/guilds/{guild}"), None, "Couldn't leave the server", tx, ctx);
+}
+
+/// Invite People: a 7-day, unlimited-use invite to `channel`, as Discord's dialog makes by default. Ev::InviteMade.
+pub fn create_invite(token: String, guild: String, channel: String, tx: Sender<Ev>, ctx: Context) {
+    std::thread::spawn(move || {
+        let body = json!({"max_age": 604800, "max_uses": 0, "temporary": false});
+        let got = match ureq::post(format!("{API}/channels/{channel}/invites")).header("Authorization", &token)
+            .config().http_status_as_error(false).build().send_json(body) {
+            Ok(mut r) => {
+                let ok = r.status().is_success();
+                let v: Value = r.body_mut().read_json().unwrap_or_default();
+                match v["code"].as_str() {
+                    Some(code) if ok => Ok(format!("https://discord.gg/{code}")),
+                    _ if v["code"].as_u64() == Some(50013) => Err("You don't have permission to create invites here".to_owned()),
+                    _ => Err(v["message"].as_str().unwrap_or("Couldn't create an invite").to_owned()),
+                }
+            }
+            Err(e) => Err(format!("Couldn't create an invite: {e}")),
+        };
+        let _ = tx.send(Ev::InviteMade(guild, got));
+        ctx.request_repaint();
+    });
+}
+
+/// Server Settings: renames a server (needs Manage Server).
+pub fn rename_guild(token: String, guild: String, name: String, tx: Sender<Ev>, ctx: Context) {
+    rest(token, "PATCH", format!("/guilds/{guild}"), Some(json!({"name": name})), "Couldn't rename the server", tx, ctx);
+}
+
+/// Our nickname in a server; empty resets it to our display name.
+pub fn set_nick(token: String, guild: String, nick: String, tx: Sender<Ev>, ctx: Context) {
+    rest(token, "PATCH", format!("/guilds/{guild}/members/@me"), Some(json!({"nick": nick})), "Couldn't change your nickname", tx, ctx);
 }
 
 /// Pins a message to its channel.

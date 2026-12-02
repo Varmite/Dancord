@@ -162,6 +162,8 @@ struct App {
     unread: HashSet<String>,         // channels with messages you haven't seen (since launch)
     mentions: HashMap<String, u32>,  // channel id -> DMs and @mentions waiting there: the red badges
     ctx_menu: Option<CtxMenu>,       // the right-click menu open on a server, channel, DM or person
+    invite_box: Option<(String, Option<Result<String, String>>)>, // Invite People: (server id, its link; None while it's made)
+    server_settings: Option<ServerSettings>, // the Server Settings dialog
     // login screen
     email: String,
     password: String,
@@ -188,7 +190,7 @@ impl App {
             ring_on_join: false, call: None, incoming: None, voice_flags: HashMap::new(), sharing: None, watching: None, pending_watch: None,
             stream_frame: Arc::default(), stream_tex: None, reply_to: None, editing: None, typing: HashMap::new(),
             typing_sent: std::time::Instant::now() - Duration::from_secs(60), history_done: Default::default(), scrolled_back: HashSet::new(), loading_older: None, menu: None, profile: None, settings_tab: 0, devices: None, zoom_draft: None, dm_filter: String::new(),
-            guilds: Vec::new(), guild: 0, channel: None, msgs: HashMap::new(), input: String::new(), picker: None, pins: None, invites: HashMap::new(), joining_invites: HashSet::new(), join_box: None, go_to: None, tray: None, rang: false, emoji_pick: 0, gif_query: String::new(), gifs: Vec::new(), playing: None, video: None, sounds: Default::default(), last_channel: HashMap::new(), unread: HashSet::new(), mentions: HashMap::new(), ctx_menu: None,
+            guilds: Vec::new(), guild: 0, channel: None, msgs: HashMap::new(), input: String::new(), picker: None, pins: None, invites: HashMap::new(), joining_invites: HashSet::new(), join_box: None, go_to: None, tray: None, rang: false, emoji_pick: 0, gif_query: String::new(), gifs: Vec::new(), playing: None, video: None, sounds: Default::default(), last_channel: HashMap::new(), unread: HashSet::new(), mentions: HashMap::new(), ctx_menu: None, invite_box: None, server_settings: None,
             email: String::new(), password: String::new(), mfa_ticket: None, mfa_code: String::new(),
             qr: None, qr_user: String::new(), qr_stop: Arc::default(),
             logo: ctx.load_texture("logo", egui::ColorImage::from_rgba_unmultiplied([128, 128], &logo::logo_rgba(128)), Default::default()) };
@@ -266,6 +268,7 @@ impl App {
                 if self.go_to.as_ref() == Some(&id) { self.go_to = None; self.open_guild(&id); } // the one just joined
             }
             Ev::Invite(code, got) => { self.invites.insert(code, Some(got)); }
+            Ev::InviteMade(guild, got) => if let Some((g, link)) = &mut self.invite_box { if *g == guild { *link = Some(got); } },
             Ev::Joined(code, got) => {
                 self.joining_invites.remove(&code);
                 match got {
@@ -847,6 +850,104 @@ impl App {
         }
     }
 
+    /// Invite People: the invite link made for a server, with a Copy button, as in Discord.
+    fn invite_box_ui(&mut self) {
+        let Some((guild, link)) = &self.invite_box else { return };
+        let name = self.guilds.iter().find(|g| g.id == *guild).map_or_else(String::new, |g| g.name.clone());
+        let (link, ctx) = (link.clone(), self.ctx.clone());
+        let mut open = true;
+        egui::Modal::new(egui::Id::unique("invite-people")).frame(Frame::new().fill(MAIN).corner_radius(12).inner_margin(20)).show(&ctx, |ui| {
+            ui.set_width(440.0_f32.min(ctx.content_rect().width() - 40.0));
+            ui.label(RichText::new(format!("Invite friends to {name}")).size(20.0).strong().color(TEXT));
+            ui.add_space(12.0);
+            field_label(ui, "SEND A SERVER INVITE LINK TO A FRIEND");
+            match &link {
+                None => { ui.horizontal(|ui| { ui.spinner(); ui.label(RichText::new("Creating an invite…").color(MUTED)); }); }
+                Some(Err(e)) => { ui.label(RichText::new(e).color(DELETED)); }
+                Some(Ok(url)) => {
+                    ui.horizontal(|ui| {
+                        let mut shown = url.clone();
+                        ui.add(input(&mut shown, (ui.available_width() - 90.0).max(100.0)).interactive(true));
+                        let copied = ui.ctx().data(|d| d.get_temp::<String>(egui::Id::unique("invite-copied"))).as_ref() == Some(url);
+                        if ui.add(primary(if copied { "Copied" } else { "Copy" }, 80.0)).clicked() {
+                            ui.ctx().copy_text(url.clone());
+                            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("invite-copied"), url.clone()));
+                        }
+                    });
+                    ui.label(RichText::new("Your invite link expires in 7 days.").size(12.0).color(MUTED));
+                }
+            }
+            ui.add_space(14.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| { if ui.button("Close").clicked() { open = false; } });
+            if ui.input(|i| i.key_pressed(Key::Escape)) { open = false; }
+        });
+        if !open { self.invite_box = None; }
+    }
+
+    /// Server Settings: the server's name (for its owner) and our nickname in it.
+    fn server_settings_ui(&mut self) {
+        let Some(mut s) = self.server_settings.take() else { return };
+        let Some(g) = self.guilds.iter().find(|g| g.id == s.guild) else { return }; // left it meanwhile
+        let (owner, old_name, ctx) = (g.owner == self.me_id, g.name.clone(), self.ctx.clone());
+        let muted = self.settings.muted.contains(&s.guild);
+        let (mut open, mut save, mut reset_nick, mut toggle_mute) = (true, false, false, false);
+        egui::Modal::new(egui::Id::unique("server-settings")).frame(Frame::new().fill(MAIN).corner_radius(12).inner_margin(20)).show(&ctx, |ui| {
+            ui.set_width(460.0_f32.min(ctx.content_rect().width() - 40.0));
+            ui.label(RichText::new("Server Settings").size(20.0).strong().color(TEXT));
+            ui.label(RichText::new(&old_name).color(MUTED));
+            ui.add_space(14.0);
+            field_label(ui, "SERVER NAME");
+            if owner {
+                if ui.add(input(&mut s.name, ui.available_width())).changed() { s.saved = false; }
+            } else {
+                ui.label(RichText::new(&old_name).size(15.0).color(TEXT));
+                ui.label(RichText::new("Only the server's owner can rename it here.").size(12.0).color(MUTED));
+            }
+            ui.add_space(12.0);
+            field_label(ui, "YOUR NICKNAME IN THIS SERVER");
+            ui.horizontal(|ui| {
+                if ui.add(input(&mut s.nick, (ui.available_width() - 70.0).max(100.0)).hint_text("Unchanged")).changed() { s.saved = false; }
+                if ui.button("Reset").on_hover_text("Go back to your display name").clicked() { reset_nick = true; }
+            });
+            ui.add_space(16.0);
+            divider(ui);
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Mute Server").size(16.0).color(TEXT));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| if switch(ui, muted).clicked() { toggle_mute = true; });
+            });
+            ui.label(RichText::new("No unread dots or sounds from this server.").size(14.0).color(MUTED));
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                field_label(ui, "SERVER ID");
+                ui.label(RichText::new(&s.guild).color(TEXT));
+                if ui.small_button("Copy").clicked() { ctx.copy_text(s.guild.clone()); }
+            });
+            ui.add_space(16.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let dirty = (owner && !s.name.trim().is_empty() && s.name.trim() != old_name) || !s.nick.trim().is_empty();
+                if ui.add_enabled(dirty, primary("Save Changes", 120.0)).clicked() { save = true; }
+                if ui.button("Close").clicked() { open = false; }
+                if s.saved { ui.label(RichText::new("Saved").color(Color32::from_rgb(0x23, 0xa5, 0x5a))); }
+            });
+            if ui.input(|i| i.key_pressed(Key::Escape)) { open = false; }
+        });
+        let (token, tx) = (self.token.clone().unwrap_or_default(), self.tx.clone());
+        if toggle_mute { self.toggle_mute(s.guild.clone()); }
+        if reset_nick { discord::set_nick(token.clone(), s.guild.clone(), String::new(), tx.clone(), ctx.clone()); s.nick.clear(); s.saved = true; }
+        if save {
+            let name = s.name.trim().to_owned();
+            if owner && !name.is_empty() && name != old_name {
+                discord::rename_guild(token.clone(), s.guild.clone(), name.clone(), tx.clone(), ctx.clone());
+                if let Some(g) = self.guilds.iter_mut().find(|g| g.id == s.guild) { g.name = name; } // Discord confirms with GUILD_UPDATE
+            }
+            let nick = s.nick.trim().to_owned();
+            if !nick.is_empty() { discord::set_nick(token, s.guild.clone(), nick, tx, ctx); s.nick.clear(); }
+            s.saved = true;
+        }
+        if open { self.server_settings = Some(s); }
+    }
+
     /// Opens the server with this id, if we're in it (false if not, or not yet).
     fn open_guild(&mut self, id: &str) -> bool {
         let Some(i) = self.guilds.iter().position(|g| g.id == id) else { return false };
@@ -1024,6 +1125,8 @@ impl App {
             }
             let Some(g) = self.guilds.get(self.guild) else { return };
             let dm = g.id == "@me";
+            let head_area = Rect::from_min_size(ui.max_rect().min, vec2(ui.max_rect().width(), HEAD));
+            if !dm && ui.rect_contains_pointer(head_area) { ui.painter().rect_filled(head_area.shrink2(vec2(4.0, 6.0)), 4.0, HOVER); } // under the name
             let head = Panel::top("side-head").exact_size(HEAD).frame(Frame::new().inner_margin(Margin::symmetric(10, 0))).show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
                     if dm { // Discord's "Find or start a conversation", as a filter
@@ -1040,6 +1143,12 @@ impl App {
                 });
             }).response.rect;
             ui.painter().hline(head.x_range(), head.bottom() - 0.5, Stroke::new(1.0, LINE));
+            if !dm { // the server's name: a click (either button) opens its menu, as in Discord
+                let r = ui.interact(head, egui::Id::unique("side-head-menu"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                if r.clicked() || r.secondary_clicked() {
+                    menu_open = Some(CtxMenu { target: Target::Guild(self.guild), pos: egui::pos2(head.left() + 8.0, head.bottom() + 4.0), confirm: false });
+                }
+            }
             ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                 Frame::new().inner_margin(Margin { left: 8, right: 8, top: 8, bottom: 8 }).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
@@ -1587,6 +1696,8 @@ impl App {
         self.viewer_ui(); // after the profile, so a picture opened from it sits on top
         self.settings_ui();
         self.join_box_ui();
+        self.invite_box_ui();
+        self.server_settings_ui();
         self.stream_ui();
         self.video_ui();
         self.go_live_ui();
@@ -1689,6 +1800,9 @@ impl App {
                     item(ui, "Copy Channel ID", "copy_id", false);
                 }
                 Target::Guild(_) => {
+                    item(ui, "Invite People", "invite", false);
+                    item(ui, "Server Settings", "server_settings", false);
+                    menu_sep(ui);
                     item(ui, "Mark as Read", "read", false);
                     item(ui, if muted { "Unmute Server" } else { "Mute Server" }, "mute", false);
                     menu_sep(ui);
@@ -1759,6 +1873,20 @@ impl App {
             ("copy_id", Target::Dm { id, .. } | Target::Channel { id, .. }) => ctx.copy_text(id),
             ("leave", Target::Guild(i)) => if let Some(g) = self.guilds.get(i) { discord::leave_guild(token, g.id.clone(), tx, ctx) },
             ("copy_id", Target::Guild(i)) => if let Some(g) = self.guilds.get(i) { ctx.copy_text(g.id.clone()) },
+            ("invite", Target::Guild(i)) => if let Some(g) = self.guilds.get(i) {
+                // to the channel open now if it's in this server, else its first text channel, as Discord does
+                let here = self.channel.as_ref().filter(|c| g.channels.iter().any(|x| &x.id == *c && !x.voice)).cloned();
+                match here.or_else(|| g.channels.iter().find(|c| !c.voice && !c.name.contains("__hidden__")).map(|c| c.id.clone())) {
+                    Some(ch) => {
+                        self.invite_box = Some((g.id.clone(), None));
+                        discord::create_invite(token, g.id.clone(), ch, tx, ctx);
+                    }
+                    None => self.invite_box = Some((g.id.clone(), Some(Err("This server has no text channel to invite to".to_owned())))),
+                }
+            },
+            ("server_settings", Target::Guild(i)) => if let Some(g) = self.guilds.get(i) {
+                self.server_settings = Some(ServerSettings { guild: g.id.clone(), name: g.name.clone(), nick: String::new(), saved: false });
+            },
             ("copy_link", Target::Channel { id, guild, .. }) => ctx.copy_text(format!("https://discord.com/channels/{guild}/{id}")),
             ("message", Target::User { id }) => discord::open_dm(token, id, tx, ctx),
             ("mention", Target::User { id }) => {
@@ -2835,6 +2963,14 @@ enum Target {
     Channel { id: String, guild: String, voice: bool },
     Guild(usize),
     User { id: String },
+}
+
+/// The Server Settings dialog: what's typed into it.
+struct ServerSettings {
+    guild: String, // the server's id
+    name: String,
+    nick: String,  // our nickname there; left empty: unchanged
+    saved: bool,   // Save was just clicked: says so until something changes
 }
 
 struct CtxMenu {
