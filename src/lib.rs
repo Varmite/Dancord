@@ -54,9 +54,36 @@ fn ready_path() -> Option<PathBuf> {
     Some(data_dir()?.join("ready.json"))
 }
 
+/// The call we were in before updating or restarting, so we can offer to reconnect if it's still ongoing.
+fn last_call_path() -> Option<PathBuf> {
+    Some(data_dir()?.join("last_call.json"))
+}
+
+fn save_last_call(path: Option<PathBuf>, guild: Option<&str>, channel: &str) {
+    let Some(p) = path else { return };
+    if let Some(dir) = p.parent() { let _ = std::fs::create_dir_all(dir); }
+    let body = serde_json::json!({"guild": guild, "channel": channel}).to_string();
+    let _ = std::fs::write(p, body);
+}
+
+fn clear_last_call(path: Option<PathBuf>) {
+    if let Some(p) = path { let _ = std::fs::remove_file(p); }
+}
+
+/// Reads and consumes the saved call from disk so it is only offered once on the next launch.
+fn take_last_call(path: Option<PathBuf>) -> Option<(Option<String>, String)> {
+    let p = path?;
+    let raw = std::fs::read_to_string(&p).ok()?;
+    let _ = std::fs::remove_file(&p);
+    let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let channel = v["channel"].as_str().filter(|s| !s.is_empty())?.to_owned();
+    let guild = v["guild"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+    Some((guild, channel))
+}
+
 /// Forgets this login on disk: the token and the cached account data.
 fn forget_login() {
-    for p in [token_path(), ready_path()].into_iter().flatten() { let _ = std::fs::remove_file(p); }
+    for p in [token_path(), ready_path(), last_call_path()].into_iter().flatten() { let _ = std::fs::remove_file(p); }
 }
 
 fn token_path() -> Option<PathBuf> {
@@ -112,8 +139,10 @@ struct App {
     gw: Option<Sender<String>>,                // raw payloads for the main gateway
     gw_done: Option<Receiver<()>>,             // closes when the gateway thread finishes shutting down
     users: HashMap<String, (String, String)>,  // user id -> (name, avatar), to show people in calls
+    usernames: HashMap<String, String>,        // user id -> Discord @username handle, for @username mentions
     in_voice: HashMap<String, Vec<String>>,    // channel id -> user ids in its call
     joining: Option<(Option<String>, String)>, // (guild, channel) of the call we are in or joining
+    reconnect: Option<(Option<String>, String)>, // call left by an update or PC restart, offered if still ongoing
     voice_session: Option<String>,
     voice_server: Option<(String, String, String)>, // (token, endpoint, server id)
     ring_on_join: bool,
@@ -154,6 +183,7 @@ struct App {
     tray: Option<Box<dyn std::any::Any>>, // the tray icon (Windows), kept alive while the app runs
     rang: bool, // an incoming call was ringing last pass: one appearing brings a hidden window back
     emoji_pick: usize, // which :name: suggestion is highlighted (up and down change it)
+    mention_pick: usize, // which @user suggestion is highlighted (up and down change it)
     gif_query: String,
     gifs: Vec<discord::Gif>,
     playing: Option<voice::Playing>,
@@ -191,16 +221,22 @@ impl App {
             .map(|t| t.trim().to_owned()).filter(|t| !t.is_empty());
         let mut app = App { ctx: ctx.clone(), tx, rx, token: None, token_input: String::new(), me: String::new(), me_avatar: String::new(), me_id: String::new(), presence: HashMap::new(), nitro: false,
             settings: plugins::Settings::load(settings_path()), show_settings: false, show_members: true, collapsed: HashSet::new(), pane: Pane::List, touch: Touch::default(), member_lists: HashMap::new(), relationships: HashMap::new(), friends_tab: 0, friend_name: String::new(), friend_result: None, unfriend: None, update: None, updating: None, update_note: None, camera_sent: false, tile_tex: HashMap::new(), go_live: None, share: Default::default(), viewer: None, status: String::new(),
-            gw: None, gw_done: None, users: HashMap::new(), in_voice: HashMap::new(), joining: None, voice_session: None, voice_server: None,
+            gw: None, gw_done: None, users: HashMap::new(), usernames: HashMap::new(), in_voice: HashMap::new(), joining: None, reconnect: None, voice_session: None, voice_server: None,
             ring_on_join: false, call: None, incoming: None, voice_flags: HashMap::new(), sharing: None, watching: None, pending_watch: None,
             stream_frame: Arc::default(), stream_tex: None, reply_to: None, editing: None, typing: HashMap::new(),
             typing_sent: std::time::Instant::now() - Duration::from_secs(60), history_done: Default::default(), scrolled_back: HashSet::new(), loading_older: None, menu: None, profile: None, settings_tab: 0, devices: None, zoom_draft: None, dm_filter: String::new(),
-            guilds: Vec::new(), guild: 0, channel: None, msgs: HashMap::new(), input: String::new(), picker: None, pins: None, invites: HashMap::new(), joining_invites: HashSet::new(), join_box: None, go_to: None, tray: None, rang: false, emoji_pick: 0, gif_query: String::new(), gifs: Vec::new(), playing: None, video: None, video_volume: 1.0, video_prev_volume: 1.0, video_fullscreen: None, video_vol_drag: false, sounds: Default::default(), last_channel: HashMap::new(), unread: HashSet::new(), mentions: HashMap::new(), ctx_menu: None, invite_box: None, server_settings: None,
+            guilds: Vec::new(), guild: 0, channel: None, msgs: HashMap::new(), input: String::new(), picker: None, pins: None, invites: HashMap::new(), joining_invites: HashSet::new(), join_box: None, go_to: None, tray: None, rang: false, emoji_pick: 0, mention_pick: 0, gif_query: String::new(), gifs: Vec::new(), playing: None, video: None, video_volume: 1.0, video_prev_volume: 1.0, video_fullscreen: None, video_vol_drag: false, sounds: Default::default(), last_channel: HashMap::new(), unread: HashSet::new(), mentions: HashMap::new(), ctx_menu: None, invite_box: None, server_settings: None,
             email: String::new(), password: String::new(), mfa_ticket: None, mfa_code: String::new(),
             qr: None, qr_user: String::new(), qr_stop: Arc::default(),
             logo: ctx.load_texture("logo", egui::ColorImage::from_rgba_unmultiplied([128, 128], &logo::logo_rgba(128)), Default::default()) };
         ctx.set_zoom_factor(app.settings.zoom);
-        match token { Some(t) => app.login(t), None => app.start_qr() }
+        match token {
+            Some(t) => {
+                app.reconnect = take_last_call(last_call_path());
+                app.login(t);
+            }
+            None => app.start_qr(),
+        }
         #[cfg(windows)]
         { app.tray = tray::install(&ctx).map(|t| Box::new(t) as Box<dyn std::any::Any>); }
         if cfg!(windows) && !cfg!(debug_assertions) { update::check(false, app.tx.clone(), ctx.clone()); } // installers are Windows-only; dev builds stay put
@@ -248,6 +284,8 @@ impl App {
                 // Our own call stays, so its people don't all "join" again with a sound.
                 let ours = self.joining.as_ref().map(|(_, c)| c.clone());
                 self.in_voice.retain(|c, _| Some(c) == ours.as_ref());
+                // If we were in a DM call before an update/restart, ask Discord for its current state even if it's past the top 20 DMs.
+                if let Some((None, ch)) = self.reconnect.clone() { self.gateway(discord::call_connect_cmd(&ch)); }
             }
             Ev::Presence(id, p) => { self.presence.insert(id, p); }
             Ev::Edit { channel_id, id, content, media } => {
@@ -296,7 +334,10 @@ impl App {
                 if self.guild == j { self.guild = 0; self.channel = None; } // we were in it: back to DMs
                 else if self.guild > j { self.guild -= 1; } // the same server, one place up
             },
-            Ev::Users(list) => for (id, name, avatar) in list { self.users.insert(id, (name, avatar)); },
+            Ev::Users(list) => for (id, name, username, avatar) in list {
+                if !username.is_empty() { self.usernames.insert(id.clone(), username); }
+                self.users.insert(id, (name, avatar));
+            },
             Ev::Relationships(list) => self.relationships = list.into_iter().collect(),
             Ev::Relationship { id, kind } => match kind {
                 Some(k) => { self.relationships.insert(id, k); }
@@ -325,7 +366,10 @@ impl App {
                             self.try_connect();
                             if let Some(key) = self.pending_watch.take() { self.start_watch(key); } // we joined to watch someone
                         }
-                        None => self.end_call(), // left (or got moved out / disconnected)
+                        None => {
+                            if self.joining.is_some() && !QUITTING.load(Ordering::Relaxed) { clear_last_call(last_call_path()); }
+                            self.end_call();
+                        } // left (or got moved out / disconnected)
                     }
                 }
             }
@@ -349,9 +393,11 @@ impl App {
             }
             Ev::CallEnd(ch) => {
                 if self.incoming.as_ref() == Some(&ch) { self.incoming = None; }
+                if self.reconnect.as_ref().is_some_and(|(_, c)| c == &ch) { self.reconnect = None; }
                 self.in_voice.remove(&ch);
             }
             Ev::Message(mut m) => {
+                if !m.username.is_empty() { self.usernames.insert(m.author_id.clone(), m.username.clone()); }
                 self.users.insert(m.author_id.clone(), (m.author.clone(), m.avatar.clone()));
                 if let Some(t) = self.typing.get_mut(&m.channel_id) { t.remove(&m.author_id); } // they sent it
                 self.name_channels(&mut m.content);
@@ -375,6 +421,7 @@ impl App {
                 }
             }
             Ev::History(ch, mut list) => {
+                self.remember_authors(&list);
                 self.name_all(&mut list);
                 self.msgs.insert(ch, list);
             }
@@ -382,13 +429,17 @@ impl App {
                 self.loading_older = None;
                 self.scrolled_back.insert(ch.clone());
                 if list.len() < 50 { self.history_done.insert(ch.clone()); } // reached the channel's first message
+                self.remember_authors(&list);
                 self.name_all(&mut list);
                 if let Some(cur) = self.msgs.get_mut(&ch) {
                     list.append(cur);
                     *cur = list;
                 }
             }
-            Ev::Profile(p) => if self.profile.as_ref().is_some_and(|(id, _)| *id == p.id) { self.profile = Some((p.id.clone(), Some(p))); },
+            Ev::Profile(p) => {
+                if !p.username.is_empty() { self.usernames.insert(p.id.clone(), p.username.clone()); }
+                if self.profile.as_ref().is_some_and(|(id, _)| *id == p.id) { self.profile = Some((p.id.clone(), Some(p))); }
+            }
             Ev::DmOpened(c) => {
                 let id = c.id.clone();
                 if let Some(dms) = self.guilds.first_mut() { if !dms.channels.iter().any(|x| x.id == id) { dms.channels.insert(0, c); } }
@@ -415,7 +466,16 @@ impl App {
             Ev::Update(r) => self.update = Some(r),
             Ev::UpdateNote(n) => self.update_note = Some(n),
             Ev::Sound(s) => self.sounds.play(s),
-            Ev::MemberList { guild_id, ops } => discord::apply_list_ops(self.member_lists.entry(guild_id).or_default(), ops),
+            Ev::MemberList { guild_id, ops } => {
+                let list = self.member_lists.entry(guild_id).or_default();
+                discord::apply_list_ops(list, ops);
+                for item in list.iter() {
+                    if let discord::ListItem::Member { id, name, username, avatar, .. } = item {
+                        if !username.is_empty() { self.usernames.insert(id.clone(), username.clone()); }
+                        self.users.entry(id.clone()).or_insert_with(|| (name.clone(), avatar.clone()));
+                    }
+                }
+            }
             Ev::Status(s) => { if !s.is_empty() { log(&s); } self.status = s; }
             Ev::Log(s) => log(&s),
             Ev::AuthFailed => {
@@ -443,16 +503,35 @@ impl App {
     /// Joins a DM call (`guild` None) or a server voice channel. Rings the others if nobody's in it yet.
     fn join_call(&mut self, guild: Option<String>, channel: String) {
         self.leave_call();
+        self.reconnect = None;
         self.ring_on_join = guild.is_none() && self.in_voice.get(&channel).is_none_or(|p| p.is_empty());
         self.gateway(discord::voice_state_cmd(guild.as_deref(), Some(&channel), false, false, false));
         (self.voice_session, self.voice_server, self.incoming) = (None, None, None);
+        save_last_call(last_call_path(), guild.as_deref(), &channel);
         self.joining = Some((guild, channel));
     }
 
     fn leave_call(&mut self) {
+        clear_last_call(last_call_path());
+        self.disconnect_for_exit();
+    }
+
+    /// Leaves the active call on Discord without erasing `last_call.json`, so an update or PC restart can offer Reconnect.
+    fn disconnect_for_exit(&mut self) {
         let Some((guild, _)) = self.joining.clone() else { return };
         self.gateway(discord::voice_state_cmd(guild.as_deref(), None, false, false, false));
         self.end_call();
+    }
+
+    /// The previous call to offer Reconnect for, only if at least one other person is still in it.
+    fn reconnect_target(&self) -> Option<(Option<String>, String)> {
+        let (guild, ch) = self.reconnect.as_ref()?;
+        let ongoing = self.in_voice.get(ch).is_some_and(|p| p.iter().any(|u| u != &self.me_id));
+        let exists = match guild {
+            Some(gid) => self.guilds.iter().any(|g| g.id == *gid && g.channels.iter().any(|c| c.id == *ch)),
+            None => self.guilds.first().is_some_and(|dms| dms.channels.iter().any(|c| c.id == *ch)),
+        };
+        (ongoing && exists).then(|| (guild.clone(), ch.clone()))
     }
 
     fn end_call(&mut self) {
@@ -1126,12 +1205,37 @@ impl App {
         let mut menu_open = None; // a channel or DM right-clicked in the list
         let mut friends_click = false;
         let mut fold: Option<String> = None; // a category header clicked: fold it shut or open
+        let mut dismiss_reconnect = false;
         // the phone layout's list screen: the channel list takes the rest of the width
         let side_panel = if mobile { Panel::left("channels").resizable(false).exact_size(ui.available_width()) } else { Panel::left("channels").resizable(true).default_size(294.0) };
         let side = if !list { Rect::NOTHING } else { side_panel.frame(Frame::new().fill(SIDEBAR)).show(ui, |ui| {
             Panel::bottom("me-pad").exact_size(ME_SPACE).frame(Frame::NONE).show(ui, |_| {});
             if self.joining.is_some() {
                 Panel::bottom("call").frame(Frame::NONE).show(ui, |ui| call_clicks = self.call_panel(ui));
+            } else if let Some((guild, ch)) = self.reconnect_target() {
+                Panel::bottom("reconnect").frame(Frame::NONE).show(ui, |ui| {
+                    Frame::new().fill(PANEL).corner_radius(8).stroke(Stroke::new(1.0, CARD_EDGE)).outer_margin(Margin { left: 8, right: 8, top: 0, bottom: 0 }).inner_margin(10).show(ui, |ui| {
+                        ui.label(RichText::new("Call ongoing").strong().color(ONLINE));
+                        rich_text(ui, &self.channel_name(&ch), 13.0, false, |t| RichText::new(t).small().color(MUTED));
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                            for id in self.in_voice.get(&ch).cloned().unwrap_or_default() {
+                                if id == self.me_id { continue; }
+                                let (name, pic) = self.person(&id);
+                                avatar(ui, &name, &pic, 24.0, None, SIDEBAR).on_hover_text(name);
+                            }
+                        });
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            if ui.add(egui::Button::new(RichText::new("Reconnect").strong().color(Color32::WHITE)).fill(ONLINE)).clicked() {
+                                join = Some((guild.clone(), ch.clone()));
+                            }
+                            if ui.add(egui::Button::new(RichText::new("Dismiss").color(MUTED)).fill(INPUT)).clicked() {
+                                dismiss_reconnect = true;
+                            }
+                        });
+                    });
+                });
             }
             let Some(g) = self.guilds.get(self.guild) else { return };
             let dm = g.id == "@me";
@@ -1354,7 +1458,7 @@ impl App {
                                 ui.add_space(2.0);
                             }
                             discord::ListItem::Group { .. } => {} // a row not sent yet
-                            discord::ListItem::Member { id, name, avatar: pic, status } => {
+                            discord::ListItem::Member { id, name, avatar: pic, status, .. } => {
                                 let r = ui.horizontal(|ui| {
                                     ui.set_min_height(42.0);
                                     avatar(ui, name, pic, 32.0, Some(status), SIDEBAR);
@@ -1404,6 +1508,7 @@ impl App {
         if let Some(id) = profile_click { self.open_profile(id); }
         self.apply_call_clicks(call_clicks);
         if let Some((g, c, user)) = watch { self.watch(g, c, &user); }
+        if dismiss_reconnect { self.reconnect = None; }
         if let Some((g, c)) = join { self.join_call(g, c); }
         if let Some(id) = open { self.open_channel(id); self.pane = Pane::Chat; }
         if let (Some(ch), Some(name), true) = (self.channel.clone(), &channel_name, chat) {
@@ -1424,19 +1529,37 @@ impl App {
                         }
                     });
                 }
-                // typing `:smi`: the emoji whose names start that way, above the box (Tab or Enter picks, up and down move)
+                // typing `@user` or `:smi`: autocomplete popup above the box (Tab or Enter picks, up and down move)
                 let id = composer_id();
                 let customs: Vec<(&str, &str)> = self.guilds.get(self.guild).filter(|_| self.guild != 0).map_or_else(Vec::new,
                     |g| g.emojis.iter().map(|e| (e.name.as_str(), e.code.as_str())).collect());
-                let suggest = shortcodes::suggest(&self.input, &customs, 8);
+                let people = self.mention_candidates(&ch);
+                let mention_suggest = suggest_mentions(&self.input, &people, 8);
+                let suggest = if mention_suggest.is_some() { None } else { shortcodes::suggest(&self.input, &customs, 8) };
+                let mut chosen_mention = None;
                 let mut chosen = None;
-                if let Some((_, list)) = &suggest {
+                if let Some((_, list)) = &mention_suggest {
+                    let focused = ui.memory(|m| m.has_focus(id));
+                    if focused && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown)) { self.mention_pick = (self.mention_pick + 1) % list.len(); }
+                    if focused && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp)) { self.mention_pick = (self.mention_pick + list.len() - 1) % list.len(); }
+                    self.mention_pick = self.mention_pick.min(list.len() - 1);
+                    if focused && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Tab) || i.consume_key(Modifiers::NONE, Key::Enter)) { chosen_mention = Some(self.mention_pick); }
+                    self.emoji_pick = 0;
+                } else if let Some((_, list)) = &suggest {
                     let focused = ui.memory(|m| m.has_focus(id));
                     if focused && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown)) { self.emoji_pick = (self.emoji_pick + 1) % list.len(); }
                     if focused && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp)) { self.emoji_pick = (self.emoji_pick + list.len() - 1) % list.len(); }
                     self.emoji_pick = self.emoji_pick.min(list.len() - 1);
                     if focused && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Tab) || i.consume_key(Modifiers::NONE, Key::Enter)) { chosen = Some(self.emoji_pick); }
-                } else { self.emoji_pick = 0; }
+                    self.mention_pick = 0;
+                } else {
+                    (self.emoji_pick, self.mention_pick) = (0, 0);
+                }
+                if let (Some(i), Some((at, list))) = (chosen_mention, &mention_suggest) {
+                    let m = &people[list[i]];
+                    let insert = if !m.username.is_empty() { format!("@{} ", m.username) } else { format!("<@{}> ", m.id) };
+                    complete_emoji(&mut self.input, &mut self.mention_pick, ui.ctx(), *at, &insert);
+                }
                 if let (Some(i), Some((at, list))) = (chosen, &suggest) { complete_emoji(&mut self.input, &mut self.emoji_pick, ui.ctx(), *at, &list[i].insert); } // before the box draws
                 let composer = Frame::new().fill(INPUT).stroke(Stroke::new(1.0, CARD_EDGE)).corner_radius(8).inner_margin(Margin::symmetric(14, 15)).show(ui, |ui| ui.horizontal(|ui| {
                     #[cfg(not(target_os = "android"))] // shortcut: Android's file picker (an Intent) comes with the Java glue
@@ -1464,7 +1587,9 @@ impl App {
                         }
                     }
                     if send {
-                        let mut text = shortcodes::expand(std::mem::take(&mut self.input).trim_end(), &customs); // :smile: -> 😄
+                        let raw = std::mem::take(&mut self.input);
+                        let mut text = shortcodes::expand(raw.trim_end(), &customs); // :smile: -> 😄
+                        text = expand_mentions(&text, &mention_lookup(&people, &self.usernames, &self.users)); // @username -> <@id>
                         if self.settings.clear_urls { text = plugins::clear_urls(&text); }
                         let (token, tx, ctx) = (self.token.clone().unwrap(), self.tx.clone(), self.ctx.clone());
                         if let Some(msg) = self.editing.take() {
@@ -1475,6 +1600,37 @@ impl App {
                     }
                 })).response.rect;
                 // the suggestions float just above the box, over the messages (as Discord's do): nothing shifts or jumps
+                if let Some((at, list)) = &mention_suggest {
+                    let mut clicked = None;
+                    let q = &self.input[*at + 1..];
+                    egui::Area::new(egui::Id::unique("mention-suggest")).order(egui::Order::Foreground)
+                        .fixed_pos(composer.left_top() - vec2(0.0, 6.0)).pivot(Align2::LEFT_BOTTOM).show(ui.ctx(), |ui| {
+                            Frame::new().fill(MENU).stroke(Stroke::new(1.0, BORDER)).corner_radius(8).inner_margin(6).show(ui, |ui| {
+                                ui.set_width(composer.width() - 12.0);
+                                field_label(ui, &if q.is_empty() { "MEMBERS".into() } else { format!("MEMBERS MATCHING @{q}") });
+                                for (i, &idx) in list.iter().enumerate() {
+                                    let m = &people[idx];
+                                    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
+                                    if i == self.mention_pick || resp.hovered() { ui.painter().rect_filled(rect, 4.0, SELECTED); }
+                                    let mut row_ui = ui.new_child(UiBuilder::new().max_rect(rect.shrink2(vec2(6.0, 0.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
+                                    avatar(&mut row_ui, &m.name, &m.avatar, 24.0, None, MENU);
+                                    row_ui.add_space(2.0);
+                                    row_ui.label(RichText::new(&m.name).size(14.5).color(TEXT));
+                                    if !m.username.is_empty() && m.username != m.name {
+                                        row_ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                            ui.label(RichText::new(format!("@{}", m.username)).size(13.0).color(MUTED));
+                                        });
+                                    }
+                                    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() { clicked = Some(i); }
+                                }
+                            });
+                        });
+                    if let Some(i) = clicked {
+                        let m = &people[list[i]];
+                        let insert = if !m.username.is_empty() { format!("@{} ", m.username) } else { format!("<@{}> ", m.id) };
+                        complete_emoji(&mut self.input, &mut self.mention_pick, ui.ctx(), *at, &insert);
+                    }
+                }
                 if let Some((at, list)) = &suggest {
                     let mut clicked = None;
                     egui::Area::new(egui::Id::unique("emoji-suggest")).order(egui::Order::Foreground)
@@ -1505,7 +1661,9 @@ impl App {
             if !files.is_empty() {
                 let customs: Vec<(&str, &str)> = self.guilds.get(self.guild).filter(|_| self.guild != 0).map_or_else(Vec::new,
                     |g| g.emojis.iter().map(|e| (e.name.as_str(), e.code.as_str())).collect());
+                let people = self.mention_candidates(&ch);
                 let mut text = shortcodes::expand(&std::mem::take(&mut self.input), &customs);
+                text = expand_mentions(&text, &mention_lookup(&people, &self.usernames, &self.users));
                 if self.settings.clear_urls { text = plugins::clear_urls(&text); }
                 discord::upload(self.token.clone().unwrap(), ch.clone(), text, files, self.tx.clone(), self.ctx.clone());
             }
@@ -1788,7 +1946,12 @@ impl App {
                 "copy" => ctx.copy_text(m.content),
                 "link" => ctx.copy_text(format!("https://discord.com/channels/{guild}/{channel}/{}", m.id)),
                 "id" => ctx.copy_text(m.id),
-                "edit" => { self.input = m.raw; self.editing = Some(m.id); self.reply_to = None; ctx.memory_mut(|mem| mem.request_focus(composer_id())); }
+                "edit" => {
+                    self.input = self.raw_to_editable(&m.raw);
+                    self.editing = Some(m.id);
+                    self.reply_to = None;
+                    ctx.memory_mut(|mem| mem.request_focus(composer_id()));
+                }
                 _ => discord::delete_message(token, channel, m.id, tx, c),
             }
         } else if ctx.input(|i| i.pointer.any_pressed() || i.key_pressed(Key::Escape)) && !card.response.contains_pointer() { self.menu = None; }
@@ -1928,8 +2091,9 @@ impl App {
             ("copy_link", Target::Channel { id, guild, .. }) => ctx.copy_text(format!("https://discord.com/channels/{guild}/{id}")),
             ("message", Target::User { id }) => discord::open_dm(token, id, tx, ctx),
             ("mention", Target::User { id }) => {
-                self.input.push_str(&format!("<@{id}> "));
-                ctx.memory_mut(|m| m.request_focus(composer_id()));
+                let tag = self.mention_tag(&id);
+                let at = self.input.len();
+                complete_emoji(&mut self.input, &mut self.mention_pick, &ctx, at, &format!("{tag} "));
             }
             ("friend_add", Target::User { id }) => discord::set_friend(token, id, true, tx, ctx), // sends a request, or accepts theirs
             ("friend_drop", Target::User { id }) => discord::set_friend(token, id, false, tx, ctx),
@@ -1940,6 +2104,92 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    fn remember_authors(&mut self, list: &[Msg]) {
+        for m in list {
+            if !m.username.is_empty() { self.usernames.insert(m.author_id.clone(), m.username.clone()); }
+            self.users.entry(m.author_id.clone()).or_insert_with(|| (m.author.clone(), m.avatar.clone()));
+        }
+    }
+
+    /// `@username` when we know their handle, else `<@id>` so mentioning still works.
+    fn mention_tag(&self, id: &str) -> String {
+        match self.usernames.get(id).filter(|u| !u.is_empty()) {
+            Some(u) => format!("@{u}"),
+            None => format!("<@{id}>"),
+        }
+    }
+
+    /// Turns `<@id>` mentions in a message being edited into `@username` when we know their handle.
+    fn raw_to_editable(&self, raw: &str) -> String {
+        let mut out = String::with_capacity(raw.len());
+        let mut rest = raw;
+        while let Some(open) = rest.find("<@") {
+            out.push_str(&rest[..open]);
+            let after = &rest[open + 2..];
+            let digits_start = usize::from(after.starts_with('!'));
+            if let Some(close) = after[digits_start..].find('>') {
+                let id = &after[digits_start..digits_start + close];
+                if !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) {
+                    if let Some(u) = self.usernames.get(id).filter(|u| !u.is_empty()) {
+                        out.push('@');
+                        out.push_str(u);
+                        rest = &after[digits_start + close + 1..];
+                        continue;
+                    }
+                }
+            }
+            out.push_str("<@");
+            rest = after;
+        }
+        out.push_str(rest);
+        out
+    }
+
+    /// People who can be `@` mentioned in the open channel (server members, recent chatters, voice, DM participants).
+    fn mention_candidates(&self, ch: &str) -> Vec<MentionCandidate> {
+        let mut out: Vec<MentionCandidate> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut add = |id: String, name: String, username: String, avatar: String| {
+            if id.is_empty() || !seen.insert(id.clone()) { return; }
+            let username = if username.is_empty() { self.usernames.get(&id).cloned().unwrap_or_default() } else { username };
+            out.push(MentionCandidate { id, name, username, avatar });
+        };
+        if let Some(g) = self.guilds.get(self.guild) {
+            if self.guild > 0 {
+                if let Some(list) = self.member_lists.get(&g.id) {
+                    for item in list {
+                        if let discord::ListItem::Member { id, name, username, avatar, .. } = item {
+                            add(id.clone(), name.clone(), username.clone(), avatar.clone());
+                        }
+                    }
+                }
+                for vc in g.channels.iter().filter(|c| c.voice) {
+                    if let Some(ids) = self.in_voice.get(&vc.id) {
+                        for id in ids {
+                            let (name, avatar) = self.person(id);
+                            add(id.clone(), name, String::new(), avatar);
+                        }
+                    }
+                }
+            } else if let Some(c) = g.channels.iter().find(|c| c.id == ch) {
+                if !c.user_id.is_empty() {
+                    let (name, avatar) = self.person(&c.user_id);
+                    add(c.user_id.clone(), name, String::new(), avatar);
+                }
+                for id in &c.members {
+                    let (name, avatar) = self.person(id);
+                    add(id.clone(), name, String::new(), avatar);
+                }
+            }
+        }
+        if let Some(list) = self.msgs.get(ch) {
+            for m in list.iter().rev() {
+                add(m.author_id.clone(), m.author.clone(), m.username.clone(), m.avatar.clone());
+            }
+        }
+        out
     }
 
     fn name_all(&self, list: &mut [Msg]) {
@@ -2778,6 +3028,96 @@ fn initials(name: &str) -> String {
         [one] => one.chars().take(2).collect(),
         [a, b, ..] => a.chars().take(1).chain(b.chars().take(1)).collect(),
     }
+}
+
+struct MentionCandidate {
+    id: String,
+    name: String,
+    username: String,
+    avatar: String,
+}
+
+/// Lookup table for turning `@username` into `<@id>` on send: channel people first, then all known usernames.
+fn mention_lookup(people: &[MentionCandidate], usernames: &HashMap<String, String>, users: &HashMap<String, (String, String)>) -> Vec<(String, String, String)> {
+    let mut out: Vec<(String, String, String)> = people.iter().map(|p| (p.id.clone(), p.username.clone(), p.name.clone())).collect();
+    let seen: HashSet<&str> = people.iter().map(|p| p.id.as_str()).collect();
+    for (id, username) in usernames {
+        if !seen.contains(id.as_str()) {
+            let name = users.get(id).map_or_else(String::new, |u| u.0.clone());
+            out.push((id.clone(), username.clone(), name));
+        }
+    }
+    out
+}
+
+/// If the input ends in `@` (at the start or after whitespace) followed by a query with no spaces,
+/// returns the byte index of `@` and matching indices into `people` (at most `max`).
+fn suggest_mentions(text: &str, people: &[MentionCandidate], max: usize) -> Option<(usize, Vec<usize>)> {
+    let at = text.rfind('@')?;
+    if at > 0 && !text[..at].ends_with(char::is_whitespace) { return None; }
+    let typed = &text[at + 1..];
+    if typed.chars().any(|c| c.is_whitespace() || c == '<' || c == '>') { return None; }
+    let q = typed.to_lowercase();
+    let mut ranked: Vec<(u8, usize, usize)> = people.iter().enumerate().filter_map(|(i, p)| {
+        let u = p.username.to_lowercase();
+        let n = p.name.to_lowercase();
+        if q.is_empty() { return Some((0, u.len(), i)); }
+        if !u.is_empty() && u.starts_with(&q) { Some((0, u.len(), i)) }
+        else if n.starts_with(&q) { Some((1, n.len(), i)) }
+        else if !u.is_empty() && u.contains(&q) { Some((2, u.len(), i)) }
+        else if n.contains(&q) { Some((3, n.len(), i)) }
+        else { None }
+    }).collect();
+    ranked.sort_by_key(|&(r, len, i)| (r, len, people[i].name.to_lowercase()));
+    let ids: Vec<usize> = ranked.into_iter().take(max).map(|(_, _, i)| i).collect();
+    (!ids.is_empty()).then_some((at, ids))
+}
+
+/// Replaces `@username` mentions outside backtick code spans with Discord's `<@id>` form so Discord actually pings them.
+fn expand_mentions(text: &str, people: &[(String, String, String)]) -> String {
+    text.split('`').enumerate().map(|(i, part)| if i % 2 == 0 { expand_mentions_text(part, people) } else { part.to_owned() })
+        .collect::<Vec<_>>().join("`")
+}
+
+fn expand_mentions_text(text: &str, people: &[(String, String, String)]) -> String {
+    let is_handle_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-');
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('@') {
+        let before_ok = at == 0 || rest[..at].chars().next_back().is_some_and(|c| !is_handle_char(c) && c != '<');
+        let after = &rest[at + 1..];
+        let raw_len = after.find(|c: char| !is_handle_char(c)).unwrap_or(after.len());
+        let token = &after[..raw_len];
+        let lookup = |cand: &str| -> Option<&str> {
+            if cand.is_empty() || cand.eq_ignore_ascii_case("everyone") || cand.eq_ignore_ascii_case("here") { return None; }
+            people.iter().find(|(_, u, _)| !u.is_empty() && u.eq_ignore_ascii_case(cand))
+                .or_else(|| people.iter().find(|(_, _, n)| !n.is_empty() && n.eq_ignore_ascii_case(cand)))
+                .map(|(id, _, _)| id.as_str())
+        };
+        let matched = if before_ok && !token.is_empty() {
+            if let Some(id) = lookup(token) {
+                Some((token.len(), id))
+            } else {
+                let trimmed = token.trim_end_matches(['.', '-']);
+                (trimmed.len() < token.len()).then(|| lookup(trimmed).map(|id| (trimmed.len(), id))).flatten()
+            }
+        } else { None };
+        match matched {
+            Some((len, id)) => {
+                out.push_str(&rest[..at]);
+                out.push_str("<@");
+                out.push_str(id);
+                out.push('>');
+                rest = &after[len..];
+            }
+            None => {
+                out.push_str(&rest[..at + 1]);
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Swaps the typed `:smi` (from `at`) for the picked emoji, then puts the cursor after it and the focus back in the box.
@@ -3640,7 +3980,7 @@ impl eframe::App for App {
             _ => {}
         }
         if QUITTING.load(Ordering::Relaxed) {
-            self.leave_call();
+            self.disconnect_for_exit();
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
@@ -3650,7 +3990,7 @@ impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         if let Some(v) = self.video.take() { v.done.store(true, Ordering::Relaxed); }
         if let Some(p) = self.playing.take() { p.done.store(true, Ordering::Relaxed); }
-        self.leave_call();
+        self.disconnect_for_exit();
         self.gw = None; // tells the gateway thread to flush pending commands and close the websocket
         if let Some(done) = self.gw_done.take() {
             let _ = done.recv_timeout(Duration::from_millis(600));
@@ -3805,6 +4145,35 @@ mod tests {
             let (plain, bold) = (width(RichText::new("LegendaryJ_945").size(16.0)), width(RichText::new("LegendaryJ_945").size(16.0).variation(b"wght", 700.0)));
             assert!(bold > plain * 1.03, "bold {bold} vs regular {plain}");
         }).textures_delta.clear(); // egui panics if font textures are dropped unapplied
+    }
+
+    #[test]
+    fn mentions_suggest_and_expand() {
+        let people = vec![
+            MentionCandidate { id: "111".into(), name: "Varmite".into(), username: "varmite".into(), avatar: String::new() },
+            MentionCandidate { id: "222".into(), name: "John".into(), username: "john.doe".into(), avatar: String::new() },
+        ];
+        let (at, list) = suggest_mentions("hey @va", &people, 8).unwrap();
+        assert_eq!((at, list), (4, vec![0]));
+        assert!(suggest_mentions("hey @", &people, 8).is_some()); // bare @ lists members
+        assert!(suggest_mentions("mail@va", &people, 8).is_none()); // mid-word email
+
+        let table: Vec<(String, String, String)> = people.iter().map(|p| (p.id.clone(), p.username.clone(), p.name.clone())).collect();
+        assert_eq!(expand_mentions("hi @varmite!", &table), "hi <@111>!");
+        assert_eq!(expand_mentions("hi @Varmite. and @john.doe.", &table), "hi <@111>. and <@222>.");
+        assert_eq!(expand_mentions("email a@varmite.com @everyone `@varmite` @unknown", &table),
+            "email a@varmite.com @everyone `@varmite` @unknown");
+    }
+
+    #[test]
+    fn last_call_round_trip() {
+        let p = std::env::temp_dir().join(format!("dancord-last-call-{}.json", std::process::id()));
+        save_last_call(Some(p.clone()), Some("123"), "456");
+        assert_eq!(take_last_call(Some(p.clone())), Some((Some("123".into()), "456".into())));
+        assert_eq!(take_last_call(Some(p.clone())), None); // consumed once
+        save_last_call(Some(p.clone()), None, "789");
+        assert_eq!(take_last_call(Some(p.clone())), Some((None, "789".into())));
+        clear_last_call(Some(p));
     }
 
     #[test]

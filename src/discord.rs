@@ -144,7 +144,7 @@ pub enum Ev {
     QrUser(String),             // QR scanned, waiting for confirmation on the phone
     Gifs(Vec<Gif>),             // GIF search results
     // calls
-    Users(Vec<(String, String, String)>), // (id, name, avatar) of people we may need to show
+    Users(Vec<(String, String, String, String)>), // (id, display name, username, avatar) of people we may need to show or @mention
     Relationships(Vec<(String, u8)>), // everyone we're friends with, blocked or have a request with: (user id, type), from READY
     Relationship { id: String, kind: Option<u8> }, // one changed; None: gone (unfriended, request ignored or cancelled)
     FriendRequest(Result<String, String>), // how sending one went, in words for the Add Friend page
@@ -430,8 +430,8 @@ pub struct VoiceFlags {
 /// Who's in a server's voice channels (from READY / GUILD_CREATE), plus their names when the member is included.
 fn guild_voice(g: &Value, send: &impl Fn(Ev)) {
     let states = g["voice_states"].as_array().into_iter().flatten();
-    let people: Vec<(String, String, String)> = states.clone().filter(|v| v["member"]["user"].is_object())
-        .map(|v| { let u = &v["member"]["user"]; (s(&u["id"]), user_name(u), avatar_url(u)) }).collect();
+    let people: Vec<(String, String, String, String)> = states.clone().filter(|v| v["member"]["user"].is_object())
+        .map(|v| { let u = &v["member"]["user"]; (s(&u["id"]), user_name(u), s(&u["username"]), avatar_url(u)) }).collect();
     if !people.is_empty() { send(Ev::Users(people)); }
     for v in states { send(voice_state(v)); }
 }
@@ -451,7 +451,7 @@ pub fn stream_create_cmds(guild: Option<&str>, channel: &str, key: &str) -> [Str
 #[derive(Clone, Debug, PartialEq)]
 pub enum ListItem {
     Group { id: String, count: u64 },
-    Member { id: String, name: String, avatar: String, status: String },
+    Member { id: String, name: String, username: String, avatar: String, status: String },
 }
 
 /// A change to a member list, at positions counted from the top of the whole list.
@@ -467,7 +467,7 @@ fn list_item(v: &Value) -> Option<ListItem> {
     if let Some(g) = v.get("group") { return Some(ListItem::Group { id: s(&g["id"]), count: g["count"].as_u64().unwrap_or(0) }); }
     let m = v.get("member")?;
     let u = &m["user"];
-    Some(ListItem::Member { id: s(&u["id"]), name: m["nick"].as_str().map_or_else(|| user_name(u), str::to_owned), avatar: avatar_url(u),
+    Some(ListItem::Member { id: s(&u["id"]), name: m["nick"].as_str().map_or_else(|| user_name(u), str::to_owned), username: s(&u["username"]), avatar: avatar_url(u),
         status: m["presence"]["status"].as_str().unwrap_or("offline").to_owned() })
 }
 
@@ -522,10 +522,15 @@ fn voice_state(d: &Value) -> Ev {
 }
 
 /// Everyone READY tells us about by name: DM recipients and the `users` list.
-fn ready_users(d: &Value) -> Vec<(String, String, String)> {
+fn ready_users(d: &Value) -> Vec<(String, String, String, String)> {
     let dm_people = d["private_channels"].as_array().into_iter().flatten().flat_map(|c| c["recipients"].as_array().into_iter().flatten());
     let related = d["relationships"].as_array().into_iter().flatten().map(|r| &r["user"]).filter(|u| u.is_object()); // older READYs carry them here
-    d["users"].as_array().into_iter().flatten().chain(dm_people).chain(related).map(|u| (s(&u["id"]), user_name(u), avatar_url(u))).collect()
+    let guild_members = d["guilds"].as_array().into_iter().flatten()
+        .flat_map(|g| g["members"].as_array().into_iter().flatten())
+        .map(|m| &m["user"]).filter(|u| u.is_object());
+    let me = std::iter::once(&d["user"]).filter(|u| u.is_object());
+    d["users"].as_array().into_iter().flatten().chain(dm_people).chain(related).chain(guild_members).chain(me)
+        .map(|u| (s(&u["id"]), user_name(u), s(&u["username"]), avatar_url(u))).collect()
 }
 
 /// Relationship types, as Discord numbers them (2 is blocked).
@@ -740,7 +745,7 @@ fn session(token: &str, tx: &Sender<Ev>, ctx: &Context, cmds: &std::sync::mpsc::
                     Some("TYPING_START") => send(Ev::Typing { channel_id: s(&d["channel_id"]), user_id: s(&d["user_id"]) }),
                     Some("RELATIONSHIP_ADD" | "RELATIONSHIP_UPDATE") => {
                         let u = &d["user"];
-                        if u.is_object() { send(Ev::Users(vec![(s(&u["id"]), user_name(u), avatar_url(u))])); }
+                        if u.is_object() { send(Ev::Users(vec![(s(&u["id"]), user_name(u), s(&u["username"]), avatar_url(u))])); }
                         if let Some(t) = d["type"].as_u64() { send(Ev::Relationship { id: s(&d["id"]), kind: Some(t as u8) }); }
                     }
                     Some("RELATIONSHIP_REMOVE") => send(Ev::Relationship { id: s(&d["id"]), kind: None }),
@@ -1304,7 +1309,7 @@ mod tests {
         let d = json!({"relationships": [{"id": "1", "type": 1, "user": {"id": "1", "username": "ann"}}, {"id": "2", "type": 3},
             {"user_id": "3", "type": 4}, {"id": "4"}]}); // the last has no type: skipped
         assert_eq!(ready_relationships(&d), [("1".into(), FRIEND), ("2".into(), INCOMING), ("3".into(), OUTGOING)]);
-        assert!(ready_users(&d).iter().any(|(id, name, _)| id == "1" && name == "ann")); // names come along
+        assert!(ready_users(&d).iter().any(|(id, name, _, _)| id == "1" && name == "ann")); // names come along
         assert_eq!(friend_body(" @Ann "), json!({"username": "Ann", "discriminator": null}));
         assert_eq!(friend_body("old#0420"), json!({"username": "old", "discriminator": 420}));
         assert_eq!(friend_body("odd#name"), json!({"username": "odd#name", "discriminator": null}));
