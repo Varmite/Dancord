@@ -52,14 +52,26 @@ Invoke-Checked { & "$env:JAVA_HOME\bin\jar.exe" --update --no-compress --no-mani
 
 # 5. align (.so files to 16 KB pages, as Android 15+ wants) and sign
 Invoke-Checked { & "$tools\zipalign.exe" -f -P 16 4 "$out\base.apk" "$out\aligned.apk" }
+# The signing key and its password live outside the repo, never in it; both are read from files, so the password is
+# never on a command line either.
 $keys = "$env:LOCALAPPDATA\dancord-android"
 $ks = "$keys\dancord.keystore"
+$pw = "$keys\keystore-password"
+$keytool = "$env:JAVA_HOME\bin\keytool.exe"
+function New-Password { $b = New-Object byte[] 24; [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($b); [Convert]::ToBase64String($b) -replace '[+/=]', 'x' }
+New-Item -ItemType Directory -Force $keys | Out-Null
 if (-not (Test-Path $ks)) { # made once: every build is signed the same, so new builds install over old ones
-    New-Item -ItemType Directory -Force $keys | Out-Null
-    Invoke-Checked { & "$env:JAVA_HOME\bin\keytool.exe" -genkeypair -keystore $ks -storepass dancord -keypass dancord -alias dancord `
+    Set-Content -NoNewline -Encoding ascii $pw (New-Password)
+    Invoke-Checked { & $keytool -genkeypair -keystore $ks -storetype PKCS12 -storepass:file $pw -alias dancord `
         -keyalg RSA -keysize 3072 -validity 10000 -dname "CN=Dancord" }
+} elseif (-not (Test-Path $pw)) { # a key from before passwords were kept here: its old password was public, so a new one
+    $old = "$keys\keystore-password.old"
+    Set-Content -NoNewline -Encoding ascii $old "dancord"
+    Set-Content -NoNewline -Encoding ascii $pw (New-Password)
+    try { Invoke-Checked { & $keytool -storepasswd -keystore $ks -storepass:file $old -new:file $pw } }
+    catch { Remove-Item $pw; throw } finally { Remove-Item $old }
 }
-Invoke-Checked { & "$tools\apksigner.bat" sign --ks $ks --ks-pass pass:dancord --out "$out\dancord.apk" "$out\aligned.apk" }
+Invoke-Checked { & "$tools\apksigner.bat" sign --ks $ks --ks-pass "file:$pw" --out "$out\dancord.apk" "$out\aligned.apk" }
 $size = [math]::Round((Get-Item "$out\dancord.apk").Length / 1MB, 1)
 Write-Host "Built $out\dancord.apk ($name, $($abis -join ', '), $size MB)"
 
