@@ -4,6 +4,15 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+/// Saved desktop window geometry: normal (unmaximized) size and position in logical points, plus maximized/fullscreen state.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WindowState {
+    pub size: Option<[f32; 2]>,
+    pub pos: Option<[f32; 2]>,
+    pub maximized: bool,
+    pub fullscreen: bool,
+}
+
 #[derive(Clone, PartialEq)]
 pub struct Settings {
     // plugins
@@ -32,6 +41,7 @@ pub struct Settings {
     pub output_volume: f32, // 0.0–2.0, everyone in calls
     pub echo_cancellation: bool, // take the speakers' echo out of the mic (on by default, as in Discord)
     pub close_to_tray: bool, // the window's X keeps Dancord running in the tray (on by default)
+    pub window: WindowState,
 }
 
 impl Default for Settings {
@@ -39,7 +49,8 @@ impl Default for Settings {
         Settings { message_logger: false, view_icons: false, show_me_your_name: false, fake_nitro: false, clear_urls: false,
             platform_indicators: false, silent_typing: false, zoom: 1.0, compact: false, time_24h: true, flash: true,
             muted: Vec::new(), mic: String::new(), speakers: String::new(), mic_gate: 0.012, volumes: HashMap::new(),
-            muted_users: Vec::new(), input_volume: 1.0, output_volume: 1.0, echo_cancellation: true, close_to_tray: true, message_sounds: true }
+            muted_users: Vec::new(), input_volume: 1.0, output_volume: 1.0, echo_cancellation: true, close_to_tray: true, message_sounds: true,
+            window: WindowState::default() }
     }
 }
 
@@ -79,6 +90,25 @@ impl Settings {
             if let Some(g) = v[key].as_f64() { *field = (g as f32).clamp(0.0, 2.0); }
         }
         s.volumes = v["volumes"].as_object().into_iter().flatten().filter_map(|(k, g)| Some((k.clone(), (g.as_f64()? as f32).clamp(0.5, 4.0)))).collect();
+        let w = &v["window"];
+        if let Some(a) = w["size"].as_array().filter(|a| a.len() == 2)
+            && let (Some(width), Some(height)) = (a[0].as_f64(), a[1].as_f64())
+        {
+            let (width, height) = (width as f32, height as f32);
+            if width.is_finite() && height.is_finite() && (200.0..=16384.0).contains(&width) && (200.0..=16384.0).contains(&height) {
+                s.window.size = Some([width, height]);
+            }
+        }
+        if let Some(a) = w["pos"].as_array().filter(|a| a.len() == 2)
+            && let (Some(x), Some(y)) = (a[0].as_f64(), a[1].as_f64())
+        {
+            let (x, y) = (x as f32, y as f32);
+            if x.is_finite() && y.is_finite() && (-10000.0..=10000.0).contains(&x) && (-10000.0..=10000.0).contains(&y) {
+                s.window.pos = Some([x, y]);
+            }
+        }
+        if let Some(m) = w["maximized"].as_bool() { s.window.maximized = m; }
+        if let Some(f) = w["fullscreen"].as_bool() { s.window.fullscreen = f; }
         s
     }
 
@@ -86,7 +116,8 @@ impl Settings {
         let Some(p) = path else { return };
         let mut copy = self.clone();
         let mut v = json!({"zoom": self.zoom, "mic_gate": self.mic_gate, "mic": self.mic, "speakers": self.speakers, "muted": self.muted, "volumes": self.volumes,
-            "muted_users": self.muted_users, "input_volume": self.input_volume, "output_volume": self.output_volume});
+            "muted_users": self.muted_users, "input_volume": self.input_volume, "output_volume": self.output_volume,
+            "window": {"size": self.window.size, "pos": self.window.pos, "maximized": self.window.maximized, "fullscreen": self.window.fullscreen}});
         for (key, field) in flags() { v[key] = json!(*field(&mut copy)); }
         let _ = std::fs::create_dir_all(p.parent().unwrap()).and_then(|_| std::fs::write(&p, v.to_string()));
     }
@@ -132,9 +163,14 @@ mod tests {
         let p = std::env::temp_dir().join(format!("dancord-settings-test-{}.json", std::process::id()));
         let s = Settings { fake_nitro: true, clear_urls: true, zoom: 1.25, time_24h: false, mic: "USB Mic".into(),
             volumes: HashMap::from([("42".into(), 2.5)]), muted_users: vec!["7".into()], output_volume: 1.5,
-            echo_cancellation: false, ..Default::default() };
+            echo_cancellation: false, window: WindowState { size: Some([1280.0, 820.0]), pos: Some([-120.0, 64.0]), maximized: true, fullscreen: false },
+            ..Default::default() };
         s.save(Some(p.clone()));
         assert!(Settings::load(Some(p.clone())) == s);
+        // Bogus minimized/corrupt coordinates are ignored on load.
+        let _ = std::fs::write(&p, r#"{"window":{"size":[50,50],"pos":[-32000,-32000],"fullscreen":true}}"#);
+        let loaded = Settings::load(Some(p.clone()));
+        assert_eq!(loaded.window, WindowState { size: None, pos: None, maximized: false, fullscreen: true });
         let _ = std::fs::remove_file(p);
     }
 }

@@ -3989,6 +3989,8 @@ impl eframe::App for App {
     /// Runs whenever Dancord actually exits (closing the window, Quit in tray, or updating): leave any active call
     /// and wait briefly for the gateway thread to send VOICE_STATE_UPDATE (channel_id: null) and close cleanly.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        #[cfg(not(target_os = "android"))]
+        self.settings.save(settings_path());
         if let Some(v) = self.video.take() { v.done.store(true, Ordering::Relaxed); }
         if let Some(p) = self.playing.take() { p.done.store(true, Ordering::Relaxed); }
         self.disconnect_for_exit();
@@ -4006,10 +4008,14 @@ impl eframe::App for App {
             self.settings.zoom = z;
             self.settings.save(settings_path());
         }
+        #[cfg(not(target_os = "android"))]
+        self.track_window(ui.ctx());
         // the open chat counts as read while you can see it
         if let Some(ch) = self.channel.clone().filter(|_| ui.input(|i| i.focused)) { self.unread.remove(&ch); self.mentions.remove(&ch); }
         // the window's X closes to the tray (unless that's turned off, there's no tray, or we're really quitting)
         if ui.ctx().input(|i| i.viewport().close_requested()) && self.settings.close_to_tray && self.tray.is_some() && !QUITTING.load(Ordering::Relaxed) {
+            #[cfg(not(target_os = "android"))]
+            self.settings.save(settings_path());
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
@@ -4028,6 +4034,38 @@ impl eframe::App for App {
 }
 
 impl App {
+    /// Remembers the desktop window's last visible size, position, and maximized/fullscreen state.
+    #[cfg(not(target_os = "android"))]
+    fn track_window(&mut self, ctx: &egui::Context) {
+        let z = ctx.zoom_factor();
+        let (visible, minimized, maximized, fullscreen, inner, outer) = ctx.input(|i| {
+            let vp = i.viewport();
+            (vp.visible(), vp.minimized, vp.maximized, vp.fullscreen, vp.inner_rect, vp.outer_rect)
+        });
+        if visible == Some(false) || minimized == Some(true) { return; }
+        if let Some(m) = maximized { self.settings.window.maximized = m; }
+        // If fullscreen was only entered for the video overlay, keep the underlying window state.
+        if let Some(was_fs) = self.video_fullscreen {
+            self.settings.window.fullscreen = was_fs;
+        } else if let Some(f) = fullscreen {
+            self.settings.window.fullscreen = f;
+        }
+        if !self.settings.window.maximized && !self.settings.window.fullscreen {
+            if let Some(r) = inner {
+                let (w, h) = (r.width() * z, r.height() * z);
+                if w.is_finite() && h.is_finite() && (200.0..=16384.0).contains(&w) && (200.0..=16384.0).contains(&h) {
+                    self.settings.window.size = Some([w.round(), h.round()]);
+                }
+            }
+            if let Some(r) = outer {
+                let (x, y) = (r.min.x * z, r.min.y * z);
+                if x.is_finite() && y.is_finite() && (-10000.0..=10000.0).contains(&x) && (-10000.0..=10000.0).contains(&y) {
+                    self.settings.window.pos = Some([x.round(), y.round()]);
+                }
+            }
+        }
+    }
+
     /// "A new version is out": Update now downloads it here, with progress, then installs it and restarts.
     fn update_bar(&mut self, ui: &mut egui::Ui) {
         let Some(r) = &self.update else { return };
@@ -4106,11 +4144,20 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
 
 /// The desktop app: one window.
 pub fn main() -> eframe::Result {
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_title("Dancord").with_inner_size([1100.0, 700.0])
-            .with_icon(egui::IconData { rgba: logo::logo_rgba(64), width: 64, height: 64 }),
-        ..Default::default()
-    };
+    let win = plugins::Settings::load(settings_path()).window;
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("Dancord")
+        .with_inner_size(win.size.unwrap_or([1100.0, 700.0]))
+        .with_icon(egui::IconData { rgba: logo::logo_rgba(64), width: 64, height: 64 });
+    if let Some(pos) = win.pos {
+        viewport = viewport.with_position(pos);
+    }
+    if win.fullscreen {
+        viewport = viewport.with_fullscreen(true);
+    } else if win.maximized {
+        viewport = viewport.with_maximized(true);
+    }
+    let options = eframe::NativeOptions { viewport, ..Default::default() };
     eframe::run_native("Dancord", options, Box::new(|cc| Ok(Box::new(App::new(cc.egui_ctx.clone())))))
 }
 
