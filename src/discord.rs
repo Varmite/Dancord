@@ -163,6 +163,7 @@ pub enum Ev {
     Pins(String, Result<Vec<Msg>, String>), // a channel's pinned messages, newest first, or why they couldn't load
     GuildGone(String), // we left a server, or were kicked or banned from it (not: it went down for a while)
     Invite(String, Result<Invite, String>), // an invite looked up: (code, what it leads to, or why not)
+    UploadFailed { channel: String, content: String, files: Vec<std::path::PathBuf>, error: String }, // handed back so nothing is lost
     Joined(String, Result<String, String>), // joining by invite went: (code, the server's id, or why not)
     InviteMade(String, Result<String, String>), // Invite People: (server id, the invite link, or why not)
 }
@@ -974,16 +975,19 @@ pub fn upload(token: String, channel: String, content: String, files: Vec<std::p
                 let slot = slots["attachments"].as_array().and_then(|a| a.iter().find(|a| a["id"].as_u64() == Some(i as u64) || a["id"].as_str() == Some(&i.to_string())))
                     .ok_or("Discord gave no upload slot")?;
                 let data = std::fs::read(f).map_err(|e| format!("{}: {e}", name(f)))?;
-                ureq::put(s(&slot["upload_url"])).send(&data[..]).map_err(|e| format!("{}: {e}", name(f)))?;
+                discord_json(ureq::put(s(&slot["upload_url"])).config().http_status_as_error(false).build().send(&data[..])).map_err(|e| format!("{}: {e}", name(f)))?;
                 attachments.push(json!({"id": i.to_string(), "filename": name(f), "uploaded_filename": s(&slot["upload_filename"])}));
             }
             discord_json(ureq::post(format!("{API}/channels/{channel}/messages")).header("Authorization", &token)
                 .config().http_status_as_error(false).build().send_json(json!({"content": content, "attachments": attachments, "message_reference": reply_to.map(|id| json!({"message_id": id}))})))?;
             Ok(())
         })();
-        if let Err(e) = r { let _ = tx.send(Ev::Status(format!("Upload failed: {e}"))); ctx.request_repaint(); }
+        if let Err(error) = r { let _ = tx.send(Ev::UploadFailed { channel, content, files, error }); ctx.request_repaint(); }
     });
 }
+
+/// What an upload over the account's size limit fails with (the app shows a pop-up for it).
+pub const TOO_BIG: &str = "the file is bigger than your account's upload limit (10 MB without Nitro)";
 
 /// A Discord answer's JSON, or its error message ("Request entity too large", ...) when it isn't a success.
 fn discord_json(r: Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> Result<Value, String> {
@@ -992,7 +996,8 @@ fn discord_json(r: Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> Res
     let v: Value = r.body_mut().read_json().unwrap_or_default();
     if ok { return Ok(v); }
     Err(match (r.status().as_u16(), v["message"].as_str()) {
-        (413, _) | (_, Some("Request entity too large")) => "the file is bigger than your account's upload limit (10 MB without Nitro)".to_owned(),
+        (413, _) | (_, Some("Request entity too large")) => TOO_BIG.to_owned(),
+        _ if v["code"] == 40005 => TOO_BIG.to_owned(), // Discord's own code for "Request entity too large"
         (code, Some(m)) => format!("{m} ({code})"),
         (code, None) => format!("HTTP {code}"),
     })

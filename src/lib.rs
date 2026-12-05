@@ -199,6 +199,7 @@ struct App {
     ctx_menu: Option<CtxMenu>,       // the right-click menu open on a server, channel, DM or person
     paste_down: bool, // Ctrl+V held last frame (Windows): its press is when copied files are pasted
     staged: HashMap<String, Vec<PathBuf>>, // channel id -> files waiting above the message box, sent with the next Enter
+    too_big: bool, // an upload was over the size limit: the pop-up saying so is open
     msg_heights: HashMap<String, (f32, f32)>, // message id -> (width, height) last drawn: off-screen ones are skipped
     invited: HashSet<String>, // friends already sent the open invite box's link
     invite_box: Option<(String, Option<Result<String, String>>)>, // Invite People: (server id, its link; None while it's made)
@@ -229,7 +230,7 @@ impl App {
             ring_on_join: false, call: None, incoming: None, voice_flags: HashMap::new(), sharing: None, watching: None, pending_watch: None,
             stream_frame: Arc::default(), stream_tex: None, reply_to: None, editing: None, typing: HashMap::new(),
             typing_sent: std::time::Instant::now() - Duration::from_secs(60), history_done: Default::default(), scrolled_back: HashSet::new(), loading_older: None, menu: None, profile: None, settings_tab: 0, devices: None, zoom_draft: None, dm_filter: String::new(),
-            guilds: Vec::new(), guild: 0, channel: None, msgs: HashMap::new(), input: String::new(), picker: None, pins: None, invites: HashMap::new(), joining_invites: HashSet::new(), join_box: None, go_to: None, tray: None, rang: false, emoji_pick: 0, mention_pick: 0, gif_query: String::new(), gifs: Vec::new(), playing: None, video: None, video_volume: 1.0, video_prev_volume: 1.0, video_fullscreen: None, video_vol_drag: false, sounds: Default::default(), last_channel: HashMap::new(), unread: HashSet::new(), mentions: HashMap::new(), ctx_menu: None, paste_down: false, staged: HashMap::new(), msg_heights: HashMap::new(), invited: HashSet::new(), invite_box: None, server_settings: None,
+            guilds: Vec::new(), guild: 0, channel: None, msgs: HashMap::new(), input: String::new(), picker: None, pins: None, invites: HashMap::new(), joining_invites: HashSet::new(), join_box: None, go_to: None, tray: None, rang: false, emoji_pick: 0, mention_pick: 0, gif_query: String::new(), gifs: Vec::new(), playing: None, video: None, video_volume: 1.0, video_prev_volume: 1.0, video_fullscreen: None, video_vol_drag: false, sounds: Default::default(), last_channel: HashMap::new(), unread: HashSet::new(), mentions: HashMap::new(), ctx_menu: None, paste_down: false, staged: HashMap::new(), too_big: false, msg_heights: HashMap::new(), invited: HashSet::new(), invite_box: None, server_settings: None,
             email: String::new(), password: String::new(), mfa_ticket: None, mfa_code: String::new(),
             qr: None, qr_user: String::new(), qr_stop: Arc::default(),
             logo: ctx.load_texture("logo", egui::ColorImage::from_rgba_unmultiplied([128, 128], &logo::logo_rgba(128)), Default::default()) };
@@ -481,6 +482,12 @@ impl App {
                 }
             }
             Ev::Status(s) => { if !s.is_empty() { log(&s); } self.status = s; }
+            Ev::UploadFailed { channel, content, files, error } => { // the files (and text) go back above the box, to fix and resend
+                log(&format!("Upload failed: {error}"));
+                if self.input.is_empty() && self.channel.as_deref() == Some(channel.as_str()) { self.input = content; }
+                self.stage(&channel, files);
+                if error.contains(discord::TOO_BIG) { self.too_big = true; } else { self.status = format!("Upload failed: {error}"); }
+            }
             Ev::Log(s) => log(&s),
             Ev::AuthFailed => {
                 self.token = None;
@@ -902,6 +909,32 @@ impl App {
 
     /// Opens a server (or the DMs, slot 0) at the channel you last had open there, else its first text
     /// channel, like Discord. DMs with nothing opened yet show no chat.
+    /// Files waiting above a channel's message box; pictures are read once here so their cards show them from memory.
+    fn stage(&mut self, ch: &str, files: Vec<PathBuf>) {
+        for p in files.iter().filter(|p| previewable(p)) {
+            if let Ok(bytes) = std::fs::read(p) { self.ctx.include_bytes(staged_uri(p), bytes); }
+        }
+        self.staged.entry(ch.to_owned()).or_default().extend(files);
+    }
+
+    /// "Your files are too powerful": an upload went over the account's size limit, as Discord's pop-up says.
+    fn too_big_ui(&mut self) {
+        if !self.too_big { return }
+        let ctx = self.ctx.clone();
+        let mut ok = false;
+        let modal = egui::Modal::new(egui::Id::unique("too-big")).frame(Frame::new().fill(MAIN).corner_radius(12).inner_margin(20)).show(&ctx, |ui| {
+            ui.set_width(400.0_f32.min(ctx.content_rect().width() - 40.0));
+            ui.label(RichText::new("Your files are too powerful").size(20.0).strong().color(TEXT));
+            ui.add_space(8.0);
+            ui.label(RichText::new("The max file size is 10 MB without Nitro. Your files are back above the message box: remove the big ones and send again.").color(CHANNEL));
+            ui.add_space(16.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ok = ui.add(egui::Button::new(RichText::new("Okay").strong().color(Color32::WHITE)).fill(ACCENT)).clicked();
+            });
+        });
+        if ok || modal.should_close() { self.too_big = false; }
+    }
+
     /// Join a Server: paste an invite (a link, or just its code) and see where it leads before joining, as in Discord.
     fn join_box_ui(&mut self) {
         let Some(mut text) = self.join_box.take() else { return };
@@ -1649,7 +1682,7 @@ impl App {
                     if ui.add(egui::Button::new(RichText::new("+").size(24.0).color(CHANNEL)).frame(false)).on_hover_text("Upload a File").clicked() {
                         if let Some(picked) = rfd::FileDialog::new().pick_files() { files.extend(picked); }
                     }
-                    let send = ui.memory(|m| m.has_focus(id)) && ui.input(|i| i.key_pressed(Key::Enter) && !i.modifiers.shift);
+                    let send = !self.too_big && ui.memory(|m| m.has_focus(id)) && ui.input(|i| i.key_pressed(Key::Enter) && !i.modifiers.shift);
                     if send { ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)); } // Shift+Enter still makes a new line
                     let text_w = ui.available_width() - 90.0;
                     ScrollArea::vertical().max_height(180.0).min_scrolled_height(0.0).max_width(text_w).show(ui, |ui| {
@@ -1747,10 +1780,7 @@ impl App {
                 ui.label(RichText::new(typers).small().color(MUTED)); // always takes a line, so the box doesn't jump
             });
             if !files.is_empty() {
-                for p in files.iter().filter(|p| previewable(p)) { // read once here; the card shows it from memory
-                    if let Ok(bytes) = std::fs::read(p) { ui.ctx().include_bytes(staged_uri(p), bytes); }
-                }
-                self.staged.entry(ch.clone()).or_default().extend(files);
+                self.stage(&ch, files);
                 ui.memory_mut(|m| m.request_focus(composer_id())); // straight on to typing the message that goes with it
             }
             self.picker_ui(&ch);
@@ -1981,6 +2011,7 @@ impl App {
         self.video_fullscreen_ui();
         self.settings_ui();
         self.join_box_ui();
+        self.too_big_ui();
         self.invite_box_ui();
         self.server_settings_ui();
         self.stream_ui();
