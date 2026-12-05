@@ -295,7 +295,10 @@ fn run(t: &Target, sh: Shared, connected: &AtomicBool, ctx: &Context) -> Result<
                                 }
                                 let share = share.clone();
                                 std::thread::spawn(move || {
-                                    if let Err(e) = video_send_loop(u1, &t1, v, &s1, &c1, &wants_key, Picture::Screen(share), &s1.stop, 0, Some(&remb)) { problem(&s1, &c1, "Screen share", &*e) }
+                                    if let Err(e) = video_send_loop(u1, &t1, v, &s1, &c1, &wants_key, Picture::Screen(share), &s1.stop, 0, Some(&remb)) {
+                                        problem(&s1, &c1, "Screen share", &*e);
+                                        s1.stop.store(true, Ordering::Relaxed);
+                                    }
                                 });
                             }
                             Some(Video::Watch(slot)) => {
@@ -817,42 +820,337 @@ enum Picture { Screen(Share), Camera }
 /// The latest picture as RGBA and its size; None when there's nothing new (a still screen sends nothing new).
 type Grab = Box<dyn FnMut() -> Result<Option<(Vec<u8>, usize, usize)>, Box<dyn Error>>>;
 
-/// A display: the DXGI recorder (Windows' desktop duplication), which hands over frames as the screen changes, far
-/// cheaper than a screenshot each time. A window: a capture of that window each time (it can be behind others).
+/// Windows DXGI Desktop Duplication for a single monitor, created on the exact adapter that owns it.
+/// Unlike xcap's recorder (which leaks its detached thread and `IDXGIOutputDuplication` on stop, causing
+/// `E_INVALIDARG (0x80070057)` on any subsequent share or monitor switch, and only checks adapter 0), this
+/// runs synchronously on the video sender thread and releases duplication immediately on drop.
+#[cfg(windows)]
+mod dxgi {
+    use std::error::Error;
+    use std::time::{Duration, Instant};
+    use windows::Win32::Foundation::{E_INVALIDARG, HMODULE};
+    use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_SINGLETHREADED,
+        D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
+        D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Resource,
+        ID3D11Texture2D,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
+        DXGI_FORMAT_B8G8R8X8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+        DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_MODE_ROTATION, DXGI_MODE_ROTATION_ROTATE90,
+        DXGI_MODE_ROTATION_ROTATE180, DXGI_MODE_ROTATION_ROTATE270, DXGI_SAMPLE_DESC,
+    };
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_NOT_CURRENTLY_AVAILABLE,
+        DXGI_ERROR_NOT_FOUND, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, IDXGIAdapter,
+        IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
+    };
+    use windows::core::Interface;
+
+    struct Parts {
+        // Declared in drop order: release duplication and staging texture before the D3D11 context and device.
+        dupl: IDXGIOutputDuplication,
+        staging: Option<(ID3D11Texture2D, u32, u32, DXGI_FORMAT)>,
+        rotation: u8,
+        ctx: ID3D11DeviceContext,
+        device: ID3D11Device,
+    }
+
+    pub struct Capture {
+        monitor_id: u32,
+        monitor: xcap::Monitor,
+        parts: Option<Parts>,
+        has_frame: bool,
+        retry_at: Instant,
+    }
+
+    /// Quarter turns clockwise needed to show an unrotated DXGI desktop surface upright.
+    pub fn rotation_turns(rot: DXGI_MODE_ROTATION) -> u8 {
+        match rot {
+            DXGI_MODE_ROTATION_ROTATE90 => 3,
+            DXGI_MODE_ROTATION_ROTATE180 => 2,
+            DXGI_MODE_ROTATION_ROTATE270 => 1,
+            _ => 0,
+        }
+    }
+
+    /// Converts a mapped DXGI staging surface row-by-row into packed RGBA8.
+    pub fn convert_surface(src: &[u8], pitch: usize, w: usize, h: usize, fmt: DXGI_FORMAT) -> Result<Vec<u8>, Box<dyn Error>> {
+        let row_bytes = w.checked_mul(4).ok_or("surface size overflow")?;
+        if pitch < row_bytes || h > 0 && (h - 1) * pitch + row_bytes > src.len() {
+            return Err("mapped DXGI surface smaller than expected".into());
+        }
+        let mut out = vec![0u8; w * h * 4];
+        match fmt {
+            DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB | DXGI_FORMAT_B8G8R8X8_UNORM => {
+                for y in 0..h {
+                    let srow = &src[y * pitch..y * pitch + row_bytes];
+                    let drow = &mut out[y * row_bytes..(y + 1) * row_bytes];
+                    for (s, d) in srow.chunks_exact(4).zip(drow.chunks_exact_mut(4)) {
+                        d[0] = s[2];
+                        d[1] = s[1];
+                        d[2] = s[0];
+                        d[3] = 255;
+                    }
+                }
+            }
+            DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => {
+                for y in 0..h {
+                    let srow = &src[y * pitch..y * pitch + row_bytes];
+                    let drow = &mut out[y * row_bytes..(y + 1) * row_bytes];
+                    for (s, d) in srow.chunks_exact(4).zip(drow.chunks_exact_mut(4)) {
+                        d[0] = s[0];
+                        d[1] = s[1];
+                        d[2] = s[2];
+                        d[3] = 255;
+                    }
+                }
+            }
+            DXGI_FORMAT_R10G10B10A2_UNORM => {
+                for y in 0..h {
+                    let srow = &src[y * pitch..y * pitch + row_bytes];
+                    let drow = &mut out[y * row_bytes..(y + 1) * row_bytes];
+                    for (s, d) in srow.chunks_exact(4).zip(drow.chunks_exact_mut(4)) {
+                        let v = u32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+                        d[0] = ((v & 0x3ff) >> 2) as u8;
+                        d[1] = (((v >> 10) & 0x3ff) >> 2) as u8;
+                        d[2] = (((v >> 20) & 0x3ff) >> 2) as u8;
+                        d[3] = 255;
+                    }
+                }
+            }
+            other => return Err(format!("unsupported DXGI surface format {}", other.0).into()),
+        }
+        Ok(out)
+    }
+
+    impl Capture {
+        pub fn open(monitor: xcap::Monitor) -> Result<Self, Box<dyn Error>> {
+            let monitor_id = monitor.id()?;
+            let parts = Self::open_parts(monitor_id, 6)?;
+            Ok(Capture { monitor_id, monitor, parts: Some(parts), has_frame: false, retry_at: Instant::now() })
+        }
+
+        fn open_parts(monitor_id: u32, retries: usize) -> Result<Parts, Box<dyn Error>> {
+            // SAFETY: Win32 DXGI and D3D11 COM calls; all COM interfaces are owned and released by RAII.
+            unsafe {
+                let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
+                let mut adapter_idx = 0;
+                loop {
+                    let adapter = match factory.EnumAdapters1(adapter_idx) {
+                        Ok(a) => a,
+                        Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => break,
+                        Err(e) => return Err(e.into()),
+                    };
+                    adapter_idx += 1;
+                    let mut output_idx = 0;
+                    loop {
+                        let output = match adapter.EnumOutputs(output_idx) {
+                            Ok(o) => o,
+                            Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => break,
+                            Err(e) => return Err(e.into()),
+                        };
+                        output_idx += 1;
+                        let desc = output.GetDesc()?;
+                        if desc.Monitor.0 as u32 != monitor_id { continue; }
+                        let base: IDXGIAdapter = adapter.cast()?;
+                        let (mut device, mut ctx) = (None, None);
+                        D3D11CreateDevice(
+                            Some(&base),
+                            D3D_DRIVER_TYPE_UNKNOWN,
+                            HMODULE::default(),
+                            D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_SINGLETHREADED,
+                            None,
+                            D3D11_SDK_VERSION,
+                            Some(&mut device),
+                            None,
+                            Some(&mut ctx),
+                        )?;
+                        let device = device.ok_or("D3D11CreateDevice returned none")?;
+                        let ctx = ctx.ok_or("D3D11CreateDevice returned no context")?;
+                        let output1: IDXGIOutput1 = output.cast()?;
+                        let mut last_err = None;
+                        for attempt in 0..retries.max(1) {
+                            if attempt > 0 { std::thread::sleep(Duration::from_millis(40)); }
+                            match output1.DuplicateOutput(&device) {
+                                Ok(dupl) => {
+                                    let rotation = rotation_turns(dupl.GetDesc().Rotation);
+                                    return Ok(Parts { dupl, staging: None, rotation, ctx, device });
+                                }
+                                Err(e) if e.code() == E_INVALIDARG || e.code() == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE => last_err = Some(e),
+                                Err(e) => return Err(e.into()),
+                            }
+                        }
+                        return Err(last_err.map(Into::into).unwrap_or_else(|| "DuplicateOutput failed".into()));
+                    }
+                }
+                Err("display not found in DXGI".into())
+            }
+        }
+
+        pub fn grab(&mut self) -> Result<Option<(Vec<u8>, usize, usize)>, Box<dyn Error>> {
+            if self.parts.is_none() {
+                if Instant::now() < self.retry_at { return Ok(None); }
+                match Self::open_parts(self.monitor_id, 1) {
+                    Ok(p) => { self.parts = Some(p); self.has_frame = false; }
+                    Err(_) => { self.retry_at = Instant::now() + Duration::from_millis(250); return Ok(None); }
+                }
+            }
+            // SAFETY: Win32 DXGI/D3D11 calls; ReleaseFrame and Unmap are always balanced via drop guards.
+            unsafe {
+                let mut access_lost = false;
+                let mut got: Option<(Vec<u8>, usize, usize)> = None;
+                if let Some(p) = &mut self.parts {
+                    for _ in 0..4 {
+                        let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+                        let mut resource: Option<IDXGIResource> = None;
+                        match p.dupl.AcquireNextFrame(0, &mut info, &mut resource) {
+                            Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => break,
+                            // Access lost (mode change, UAC, fullscreen) or device removed (driver reset): reopen, don't end the share.
+                            Err(_) => { access_lost = true; break; }
+                            Ok(()) => {}
+                        }
+                        struct FrameGuard<'a>(&'a IDXGIOutputDuplication);
+                        impl Drop for FrameGuard<'_> { fn drop(&mut self) { unsafe { let _ = self.0.ReleaseFrame(); } } }
+                        let guard = FrameGuard(&p.dupl);
+
+                        // Pointer-only updates have LastPresentTime == 0 and no new desktop pixels; release and try again.
+                        if info.LastPresentTime == 0 { continue; }
+                        let Some(res) = resource else { continue };
+                        let tex: ID3D11Texture2D = res.cast()?;
+                        let mut desc = D3D11_TEXTURE2D_DESC::default();
+                        tex.GetDesc(&mut desc);
+                        let (w, h, fmt) = (desc.Width as usize, desc.Height as usize, desc.Format);
+                        if w < 2 || h < 2 { continue; }
+
+                        let need_new = p.staging.as_ref().is_none_or(|(_, sw, sh, sf)| *sw != desc.Width || *sh != desc.Height || *sf != fmt);
+                        if need_new {
+                            let sdesc = D3D11_TEXTURE2D_DESC {
+                                Width: desc.Width,
+                                Height: desc.Height,
+                                MipLevels: 1,
+                                ArraySize: 1,
+                                Format: fmt,
+                                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                                Usage: D3D11_USAGE_STAGING,
+                                BindFlags: 0,
+                                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                                MiscFlags: 0,
+                            };
+                            let mut st = None;
+                            p.device.CreateTexture2D(&sdesc, None, Some(&mut st))?;
+                            p.staging = Some((st.ok_or("CreateTexture2D returned none")?, desc.Width, desc.Height, fmt));
+                        }
+                        let staging = &p.staging.as_ref().unwrap().0;
+                        let dst_res: ID3D11Resource = staging.cast()?;
+                        let src_res: ID3D11Resource = tex.cast()?;
+                        p.ctx.CopyResource(&dst_res, &src_res);
+                        // Drop all references to the desktop surface before ReleaseFrame, as DXGI requires.
+                        drop(src_res);
+                        drop(tex);
+                        drop(res);
+                        drop(guard);
+
+                        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                        p.ctx.Map(&dst_res, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+                        struct UnmapGuard<'a>(&'a ID3D11DeviceContext, &'a ID3D11Resource);
+                        impl Drop for UnmapGuard<'_> { fn drop(&mut self) { unsafe { self.0.Unmap(self.1, 0); } } }
+                        let unmap = UnmapGuard(&p.ctx, &dst_res);
+                        let pitch = mapped.RowPitch as usize;
+                        if mapped.pData.is_null() || pitch < w * 4 { return Err("invalid DXGI mapped surface".into()); }
+                        let total = (h - 1) * pitch + w * 4;
+                        let slice = std::slice::from_raw_parts(mapped.pData as *const u8, total);
+                        let raw = convert_surface(slice, pitch, w, h, fmt)?;
+                        drop(unmap);
+
+                        got = Some(if p.rotation == 0 {
+                            (raw, w, h)
+                        } else {
+                            let (rot, nw, nh) = super::rotate_rgba(&raw, w, h, p.rotation);
+                            (rot.into_owned(), nw, nh)
+                        });
+                        break;
+                    }
+                }
+                if access_lost {
+                    self.parts = None;
+                    self.retry_at = Instant::now() + Duration::from_millis(100);
+                    return Ok(None);
+                }
+                if got.is_some() {
+                    self.has_frame = true;
+                    return Ok(got);
+                }
+                // On a completely static monitor, DXGI won't emit LastPresentTime != 0 until something redraws;
+                // take one initial GDI frame immediately so viewers don't sit on a loading spinner.
+                if !self.has_frame {
+                    if let Ok(shot) = self.monitor.capture_image() {
+                        let (w, h) = (shot.width() as usize, shot.height() as usize);
+                        if w >= 2 && h >= 2 {
+                            self.has_frame = true;
+                            return Ok(Some((shot.into_raw(), w, h)));
+                        }
+                    }
+                }
+                Ok(None)
+            }
+        }
+    }
+}
+
+/// A display: DXGI Desktop Duplication on Windows (falling back to GDI if unavailable), or xcap's recorder on
+/// other desktop OSes. A window: a capture of that window each time (it can be behind others).
 #[cfg(not(target_os = "android"))]
-fn screen_grabber(share: &Share) -> Result<Grab, Box<dyn Error>> {
+fn screen_grabber(share: &Share) -> Result<(Grab, String), Box<dyn Error>> {
     match &share.source {
         Source::Display(id) => {
             let monitors = xcap::Monitor::all()?;
             let primary = monitors.iter().position(|m| m.is_primary().unwrap_or(false)).unwrap_or(0);
-            let monitor = monitors.iter().find(|m| m.id().ok() == Some(*id)).or(monitors.get(primary)).ok_or("no screen found")?;
-            let fps = share.quality().1 as u32;
-            let (recorder, frames) = monitor.video_recorder_with_options(xcap::VideoRecorderOptions::default().fps(fps))?;
-            recorder.start()?;
-            struct Running(xcap::VideoRecorder); // stops recording when the share ends
-            impl Drop for Running { fn drop(&mut self) { let _ = self.0.stop(); } }
-            let running = Running(recorder);
-            Ok(Box::new(move || {
-                let _keep = &running;
-                let mut latest = None;
-                loop { // only the newest: if we fell behind, skip the ones in between
-                    match frames.try_recv() {
-                        Ok(f) => latest = Some(f),
-                        Err(std::sync::mpsc::TryRecvError::Empty) => break,
-                        Err(std::sync::mpsc::TryRecvError::Disconnected) => return Err("the screen recorder stopped".into()),
-                    }
+            let monitor = monitors.iter().find(|m| m.id().ok() == Some(*id)).or(monitors.get(primary)).ok_or("no screen found")?.clone();
+            #[cfg(windows)]
+            {
+                let chosen_id = monitor.id().unwrap_or(0);
+                match dxgi::Capture::open(monitor.clone()) {
+                    Ok(mut cap) => Ok((Box::new(move || cap.grab()), format!("DXGI display {chosen_id}"))),
+                    Err(e) => Ok((Box::new(move || {
+                        let shot = monitor.capture_image()?;
+                        let (w, h) = (shot.width() as usize, shot.height() as usize);
+                        Ok((w >= 2 && h >= 2).then(|| (shot.into_raw(), w, h)))
+                    }), format!("GDI fallback for display {chosen_id} (DXGI: {e})"))),
                 }
-                Ok(latest.map(|f| (f.raw, f.width as usize, f.height as usize)))
-            }))
+            }
+            #[cfg(not(windows))]
+            {
+                let fps = share.quality().1 as u32;
+                let (recorder, frames) = monitor.video_recorder_with_options(xcap::VideoRecorderOptions::default().fps(fps))?;
+                recorder.start()?;
+                struct Running(xcap::VideoRecorder); // stops recording when the share ends
+                impl Drop for Running { fn drop(&mut self) { let _ = self.0.stop(); } }
+                let running = Running(recorder);
+                Ok((Box::new(move || {
+                    let _keep = &running;
+                    let mut latest = None;
+                    loop { // only the newest: if we fell behind, skip the ones in between
+                        match frames.try_recv() {
+                            Ok(f) => latest = Some(f),
+                            Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                            Err(std::sync::mpsc::TryRecvError::Disconnected) => return Err("the screen recorder stopped".into()),
+                        }
+                    }
+                    Ok(latest.map(|f| (f.raw, f.width as usize, f.height as usize)))
+                }), "recorder".into()))
+            }
         }
         Source::Window { id, .. } => {
             let window = xcap::Window::all()?.into_iter().find(|w| w.id().ok() == Some(*id)).ok_or("that window has closed")?;
-            Ok(Box::new(move || {
+            Ok((Box::new(move || {
                 if window.is_minimized().unwrap_or(false) { return Ok(None); } // nothing to show until it's back
                 let shot = window.capture_image()?;
                 let (w, h) = (shot.width() as usize, shot.height() as usize);
                 Ok((w >= 2 && h >= 2).then(|| (shot.into_raw(), w, h)))
-            }))
+            }), "window".into()))
         }
     }
 }
@@ -916,7 +1214,7 @@ fn paced_sender(sock: UdpSocket, bps: Arc<AtomicU64>) -> std::sync::mpsc::Sender
 
 // shortcut: Android has no screen sharing or camera yet (MediaProjection and Camera2 need Java glue): add them next.
 #[cfg(target_os = "android")]
-fn screen_grabber(_: &Share) -> Result<Grab, Box<dyn Error>> { Err("screen sharing isn't in the Android app yet".into()) }
+fn screen_grabber(_: &Share) -> Result<(Grab, String), Box<dyn Error>> { Err("screen sharing isn't in the Android app yet".into()) }
 #[cfg(target_os = "android")]
 fn camera_grabber() -> Result<Grab, Box<dyn Error>> { Err("the camera isn't in the Android app yet".into()) }
 
@@ -927,7 +1225,11 @@ fn camera_grabber() -> Result<Grab, Box<dyn Error>> { Err("the camera isn't in t
 fn video_send_loop(sock: UdpSocket, tr: &Transport, ssrc: u32, sh: &Shared, ctx: &Context, wants_key: &AtomicBool, what: Picture,
     stop: &AtomicBool, me: u64, remb: Option<&AtomicU64>) -> Result<(), Box<dyn Error>> {
     let (mut grab, (max, fps, bitrate), label) = match &what {
-        Picture::Screen(share) => (screen_grabber(share)?, share.quality(), "stream"),
+        Picture::Screen(share) => {
+            let (grab, how) = screen_grabber(share)?;
+            diag(sh, &format!("stream capture: {how}"));
+            (grab, share.quality(), "stream")
+        }
         Picture::Camera => (camera_grabber()?, ((VIDEO_W, VIDEO_H), FPS, 1_500_000), "camera"),
     };
     let camera = matches!(what, Picture::Camera);
@@ -2016,7 +2318,7 @@ mod tests {
         let w = xcap::Window::all().unwrap().into_iter()
             .find(|w| w.pid().ok() != Some(me) && !w.is_minimized().unwrap_or(true) && w.width().unwrap_or(0) > 300 && !w.title().unwrap_or_default().is_empty()).unwrap();
         let title = w.title().unwrap();
-        let mut grab = screen_grabber(&Share { source: Source::Window { id: w.id().unwrap(), pid: w.pid().unwrap(), title: title.clone() }, ..Default::default() }).unwrap();
+        let (mut grab, _) = screen_grabber(&Share { source: Source::Window { id: w.id().unwrap(), pid: w.pid().unwrap(), title: title.clone() }, ..Default::default() }).unwrap();
         let t = Instant::now();
         let mut size = None;
         for _ in 0..20 { if let Some((_, sw, sh_)) = grab().unwrap() { size = Some((sw, sh_)); } }
@@ -2029,7 +2331,7 @@ mod tests {
     #[ignore]
     fn capture_speed() {
         let monitor = xcap::Monitor::all().unwrap().into_iter().find(|m| m.is_primary().unwrap_or(false)).unwrap();
-        let mut grab = screen_grabber(&Share { source: Source::Display(monitor.id().unwrap()), ..Default::default() }).unwrap();
+        let (mut grab, _) = screen_grabber(&Share { source: Source::Display(monitor.id().unwrap()), ..Default::default() }).unwrap();
         let (mut scaled, mut yuv, mut enc) = (Vec::new(), crate::encode::Yuv::default(), None);
         let (t, mut n) = (Instant::now(), 0u32);
         let (mut capture, mut prep, mut encode) = (Duration::ZERO, Duration::ZERO, Duration::ZERO);
@@ -2063,6 +2365,45 @@ mod tests {
             assert_eq!(t.open(&pkt, 12).unwrap(), b"frame");
             let next = t.seal(&header, b"frame").unwrap(); // whoever sends next on the connection: a fresh nonce
             assert_eq!(&next[next.len() - 4..], &1u32.to_be_bytes());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dxgi_surface_and_rotation() {
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        // 2x2 BGRA with RowPitch = 12 (4 bytes of row padding)
+        let bgra = [
+            10, 20, 30, 0,  40, 50, 60, 0,  99, 99, 99, 99,
+            70, 80, 90, 0, 100, 110, 120, 0, 88, 88, 88, 88,
+        ];
+        assert_eq!(dxgi::convert_surface(&bgra, 12, 2, 2, DXGI_FORMAT_B8G8R8A8_UNORM).unwrap(),
+            [30, 20, 10, 255, 60, 50, 40, 255, 90, 80, 70, 255, 120, 110, 100, 255]);
+        // 1x1 10-bit R10G10B10A2: R=1023 (255), G=512 (128), B=0 (0)
+        let ten_bit = (1023u32 | (512u32 << 10)).to_le_bytes();
+        assert_eq!(dxgi::convert_surface(&ten_bit, 4, 1, 1, DXGI_FORMAT_R10G10B10A2_UNORM).unwrap(), [255, 128, 0, 255]);
+        assert!(dxgi::convert_surface(&ten_bit, 4, 1, 1, DXGI_FORMAT_R16G16B16A16_FLOAT).is_err());
+        assert_eq!(dxgi::rotation_turns(DXGI_MODE_ROTATION_IDENTITY), 0);
+        assert_eq!(dxgi::rotation_turns(DXGI_MODE_ROTATION_ROTATE90), 3);
+        assert_eq!(dxgi::rotation_turns(DXGI_MODE_ROTATION_ROTATE180), 2);
+        assert_eq!(dxgi::rotation_turns(DXGI_MODE_ROTATION_ROTATE270), 1);
+    }
+
+    /// Needs desktop access: `cargo test --release dxgi_reopen_monitors -- --ignored --nocapture`
+    /// Verifies stopping and restarting DXGI capture across every monitor never hits E_INVALIDARG (0x80070057).
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn dxgi_reopen_monitors() {
+        let monitors = xcap::Monitor::all().unwrap();
+        assert!(!monitors.is_empty());
+        for round in 0..2 {
+            for m in &monitors {
+                let mut cap = dxgi::Capture::open(m.clone()).unwrap_or_else(|e| panic!("round {round} monitor {:?}: {e}", m.id()));
+                let frame = cap.grab().unwrap();
+                println!("round {round} monitor {:?}: frame {:?}", m.id(), frame.map(|(_, w, h)| (w, h)));
+                drop(cap);
+            }
         }
     }
 }

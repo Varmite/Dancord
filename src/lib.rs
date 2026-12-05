@@ -4129,6 +4129,9 @@ impl eframe::App for App {
             self.set_video_fullscreen(false);
         }
         if self.playing.as_ref().is_some_and(|p| p.done.load(Ordering::Relaxed)) { self.playing = None; }
+        if self.sharing.as_ref().and_then(|s| s.conn.as_ref()).is_some_and(|c| c.stop.load(Ordering::Relaxed)) {
+            self.stop_share();
+        }
         // ringing: a call coming in, or ours going out with nobody there yet (DM calls)
         let alone = self.joining.as_ref().is_some_and(|(g, c)| g.is_none() && self.in_voice.get(c).is_none_or(|p| p.iter().all(|u| *u == self.me_id)));
         self.sounds.ring(if self.incoming.is_some() { Some(true) } else if alone { Some(false) } else { None });
