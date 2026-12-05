@@ -21,7 +21,7 @@ use sound::Sfx;
 use eframe::egui::{self, Align2, CentralPanel, Color32, CornerRadius, FontId, Frame, Key, Margin, Modifiers, Panel, Rect, RichText,
     ScrollArea, Sense, Shadow, Stroke, TextEdit, TextStyle, UiBuilder, Vec2, vec2};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -198,6 +198,8 @@ struct App {
     mentions: HashMap<String, u32>,  // channel id -> DMs and @mentions waiting there: the red badges
     ctx_menu: Option<CtxMenu>,       // the right-click menu open on a server, channel, DM or person
     paste_down: bool, // Ctrl+V held last frame (Windows): its press is when copied files are pasted
+    staged: HashMap<String, Vec<PathBuf>>, // channel id -> files waiting above the message box, sent with the next Enter
+    msg_heights: HashMap<String, (f32, f32)>, // message id -> (width, height) last drawn: off-screen ones are skipped
     invited: HashSet<String>, // friends already sent the open invite box's link
     invite_box: Option<(String, Option<Result<String, String>>)>, // Invite People: (server id, its link; None while it's made)
     server_settings: Option<ServerSettings>, // the Server Settings dialog
@@ -227,7 +229,7 @@ impl App {
             ring_on_join: false, call: None, incoming: None, voice_flags: HashMap::new(), sharing: None, watching: None, pending_watch: None,
             stream_frame: Arc::default(), stream_tex: None, reply_to: None, editing: None, typing: HashMap::new(),
             typing_sent: std::time::Instant::now() - Duration::from_secs(60), history_done: Default::default(), scrolled_back: HashSet::new(), loading_older: None, menu: None, profile: None, settings_tab: 0, devices: None, zoom_draft: None, dm_filter: String::new(),
-            guilds: Vec::new(), guild: 0, channel: None, msgs: HashMap::new(), input: String::new(), picker: None, pins: None, invites: HashMap::new(), joining_invites: HashSet::new(), join_box: None, go_to: None, tray: None, rang: false, emoji_pick: 0, mention_pick: 0, gif_query: String::new(), gifs: Vec::new(), playing: None, video: None, video_volume: 1.0, video_prev_volume: 1.0, video_fullscreen: None, video_vol_drag: false, sounds: Default::default(), last_channel: HashMap::new(), unread: HashSet::new(), mentions: HashMap::new(), ctx_menu: None, paste_down: false, invited: HashSet::new(), invite_box: None, server_settings: None,
+            guilds: Vec::new(), guild: 0, channel: None, msgs: HashMap::new(), input: String::new(), picker: None, pins: None, invites: HashMap::new(), joining_invites: HashSet::new(), join_box: None, go_to: None, tray: None, rang: false, emoji_pick: 0, mention_pick: 0, gif_query: String::new(), gifs: Vec::new(), playing: None, video: None, video_volume: 1.0, video_prev_volume: 1.0, video_fullscreen: None, video_vol_drag: false, sounds: Default::default(), last_channel: HashMap::new(), unread: HashSet::new(), mentions: HashMap::new(), ctx_menu: None, paste_down: false, staged: HashMap::new(), msg_heights: HashMap::new(), invited: HashSet::new(), invite_box: None, server_settings: None,
             email: String::new(), password: String::new(), mfa_ticket: None, mfa_code: String::new(),
             qr: None, qr_user: String::new(), qr_stop: Arc::default(),
             logo: ctx.load_texture("logo", egui::ColorImage::from_rgba_unmultiplied([128, 128], &logo::logo_rgba(128)), Default::default()) };
@@ -1569,7 +1571,7 @@ impl App {
         if let Some((g, c)) = join { self.join_call(g, c); }
         if let Some(id) = open { self.open_channel(id); self.pane = Pane::Chat; }
         if let (Some(ch), Some(name), true) = (self.channel.clone(), &channel_name, chat) {
-            // files dropped onto the window are sent to the open channel
+            // files dropped onto the window wait above the message box of the open channel
             let mut files: Vec<PathBuf> = ui.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| p.is_file()).collect());
             // and pasted ones (Ctrl+V): files copied in Explorer, or a copied picture
             if ui.memory(|m| m.has_focus(composer_id())) {
@@ -1595,7 +1597,7 @@ impl App {
                 let id = composer_id();
                 let customs: Vec<(&str, &str)> = self.guilds.get(self.guild).filter(|_| self.guild != 0).map_or_else(Vec::new,
                     |g| g.emojis.iter().map(|e| (e.name.as_str(), e.code.as_str())).collect());
-                let people = self.mention_candidates(&ch);
+                let people = if self.input.contains('@') { self.mention_candidates(&ch) } else { Vec::new() }; // only needed for @names
                 let mention_suggest = suggest_mentions(&self.input, &people, 8);
                 let suggest = if mention_suggest.is_some() { None } else { shortcodes::suggest(&self.input, &customs, 8) };
                 let mut chosen_mention = None;
@@ -1623,10 +1625,29 @@ impl App {
                     complete_emoji(&mut self.input, &mut self.mention_pick, ui.ctx(), *at, &insert);
                 }
                 if let (Some(i), Some((at, list))) = (chosen, &suggest) { complete_emoji(&mut self.input, &mut self.emoji_pick, ui.ctx(), *at, &list[i].insert); } // before the box draws
-                let composer = Frame::new().fill(INPUT).stroke(Stroke::new(1.0, CARD_EDGE)).corner_radius(8).inner_margin(Margin::symmetric(14, 15)).show(ui, |ui| ui.horizontal(|ui| {
+                let mut unstage = None;
+                let composer = Frame::new().fill(INPUT).stroke(Stroke::new(1.0, CARD_EDGE)).corner_radius(8).inner_margin(Margin::symmetric(14, 15)).show(ui, |ui| ui.vertical(|ui| {
+                    // files waiting to go with the next message, as Discord shows them: a card each, ✕ to take one off
+                    if let Some(list) = self.staged.get(&ch).filter(|l| !l.is_empty()) {
+                        ScrollArea::horizontal().id_salt("staged").show(ui, |ui| ui.horizontal(|ui| for (i, p) in list.iter().enumerate() {
+                            let (card, _) = ui.allocate_exact_size(vec2(176.0, 196.0), Sense::hover());
+                            ui.painter().rect_filled(card, 6.0, MAIN);
+                            let pic = Rect::from_min_size(card.min + vec2(8.0, 8.0), vec2(160.0, 150.0));
+                            if previewable(p) { ui.put(pic, egui::Image::new(staged_uri(p)).max_size(pic.size()).maintain_aspect_ratio(true).corner_radius(4)); }
+                            else { ui.painter().text(pic.center(), Align2::CENTER_CENTER, "📄", FontId::proportional(56.0), CHANNEL); }
+                            let file = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                            ui.put(Rect::from_min_size(egui::pos2(pic.left(), pic.bottom() + 6.0), vec2(pic.width(), 24.0)),
+                                egui::Label::new(RichText::new(file).size(13.0).color(TEXT)).truncate());
+                            let x = Rect::from_min_size(egui::pos2(card.right() - 30.0, card.top() + 4.0), Vec2::splat(26.0));
+                            if ui.put(x, egui::Button::new(RichText::new("✕").color(DELETED)).fill(INPUT).corner_radius(6)).on_hover_text("Remove Attachment").clicked() { unstage = Some(i); }
+                        }));
+                        ui.add_space(6.0);
+                        ui.separator();
+                    }
+                    ui.horizontal(|ui| {
                     #[cfg(not(target_os = "android"))] // shortcut: Android's file picker (an Intent) comes with the Java glue
                     if ui.add(egui::Button::new(RichText::new("+").size(24.0).color(CHANNEL)).frame(false)).on_hover_text("Upload a File").clicked() {
-                        if let Some(picked) = rfd::FileDialog::new().pick_files() { files = picked; }
+                        if let Some(picked) = rfd::FileDialog::new().pick_files() { files.extend(picked); }
                     }
                     let send = ui.memory(|m| m.has_focus(id)) && ui.input(|i| i.key_pressed(Key::Enter) && !i.modifiers.shift);
                     if send { ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)); } // Shift+Enter still makes a new line
@@ -1656,11 +1677,16 @@ impl App {
                         let (token, tx, ctx) = (self.token.clone().unwrap(), self.tx.clone(), self.ctx.clone());
                         if let Some(msg) = self.editing.take() {
                             if !text.trim().is_empty() { discord::edit_message(token, ch.clone(), msg, text, tx, ctx); }
+                        } else if let Some(staged) = self.staged.remove(&ch).filter(|l| !l.is_empty()) {
+                            for p in &staged { ui.ctx().forget_image(&staged_uri(p)); }
+                            discord::upload(token, ch.clone(), text, staged, self.reply_to.take().map(|r| r.0), tx, ctx);
                         } else if !text.trim().is_empty() {
                             discord::send_message(token, ch.clone(), text, self.reply_to.take().map(|r| r.0), tx, ctx);
                         }
                     }
+                    });
                 })).response.rect;
+                if let Some(i) = unstage && let Some(list) = self.staged.get_mut(&ch) { ui.ctx().forget_image(&staged_uri(&list.remove(i))); }
                 // the suggestions float just above the box, over the messages (as Discord's do): nothing shifts or jumps
                 if let Some((at, list)) = &mention_suggest {
                     let mut clicked = None;
@@ -1721,13 +1747,11 @@ impl App {
                 ui.label(RichText::new(typers).small().color(MUTED)); // always takes a line, so the box doesn't jump
             });
             if !files.is_empty() {
-                let customs: Vec<(&str, &str)> = self.guilds.get(self.guild).filter(|_| self.guild != 0).map_or_else(Vec::new,
-                    |g| g.emojis.iter().map(|e| (e.name.as_str(), e.code.as_str())).collect());
-                let people = self.mention_candidates(&ch);
-                let mut text = shortcodes::expand(&std::mem::take(&mut self.input), &customs);
-                text = expand_mentions(&text, &mention_lookup(&people, &self.usernames, &self.users));
-                if self.settings.clear_urls { text = plugins::clear_urls(&text); }
-                discord::upload(self.token.clone().unwrap(), ch.clone(), text, files, self.tx.clone(), self.ctx.clone());
+                for p in files.iter().filter(|p| previewable(p)) { // read once here; the card shows it from memory
+                    if let Ok(bytes) = std::fs::read(p) { ui.ctx().include_bytes(staged_uri(p), bytes); }
+                }
+                self.staged.entry(ch.clone()).or_default().extend(files);
+                ui.memory_mut(|m| m.request_focus(composer_id())); // straight on to typing the message that goes with it
             }
             self.picker_ui(&ch);
         }
@@ -1748,9 +1772,12 @@ impl App {
             let mut action = None;
             let mut need: Vec<String> = Vec::new(); // invites shown but not looked up yet
             let channel = self.channel.clone().unwrap_or_default();
+            let mut heights = std::mem::take(&mut self.msg_heights);
             ScrollArea::vertical().stick_to_bottom(true).auto_shrink(false).show(ui, |ui| {
                 Frame::new().inner_margin(Margin { left: 16, right: 16, top: 4, bottom: 12 }).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
+                    // messages well out of view take their last measured height without being laid out: long chats scroll smoothly
+                    let (width, view) = (ui.available_width(), ui.clip_rect().expand(600.0));
                     if list.len() >= 50 && !self.history_done.contains(&channel) {
                         ui.vertical_centered(|ui| {
                             let loading = self.loading_older.as_ref() == Some(&channel);
@@ -1783,6 +1810,11 @@ impl App {
                         // Discord groups an author's messages unless 7+ minutes pass or one is a reply
                         let first = !prev.is_some_and(|(a, t)| a == m.author && m.when - t < 7 * 60) || m.reply.is_some();
                         prev = Some((&m.author, m.when));
+                        let top = ui.cursor().top();
+                        if let Some(&(w, h)) = heights.get(&m.id) && w == width && (top > view.bottom() || top + h < view.top()) {
+                            ui.add_space(h);
+                            continue;
+                        }
                         if first { ui.add_space(if set.compact { 6.0 } else { 14.0 }); }
                         let p = self.presence.get(&m.author_id);
                         let indent = if set.compact { 0.0 } else { 46.0 }; // compact mode has no avatar column
@@ -1903,9 +1935,11 @@ impl App {
                             let pos = ui.input(|i| i.pointer.interact_pos()).unwrap_or_default();
                             action = Some(Action::Menu(MsgMenu { id: m.id.clone(), own: m.author_id == self.me_id, content: m.content.clone(), raw: m.raw.clone(), author: m.author.clone(), pos, video_link: None }));
                         }
+                        heights.insert(m.id.clone(), (width, ui.cursor().top() - top));
                     }
                 });
             });
+            self.msg_heights = heights;
             for code in need { // each looked up once; its card shows "Loading" meanwhile
                 self.invites.insert(code.clone(), None);
                 discord::fetch_invite(self.token.clone().unwrap_or_default(), code, self.tx.clone(), self.ctx.clone());
@@ -3876,13 +3910,27 @@ fn voice_icons(ui: &mut egui::Ui, flags: discord::VoiceFlags) {
 
 /// A pasted picture, saved as a PNG in the temp folder for uploading.
 fn pasted_png(img: &egui::ColorImage) -> Option<PathBuf> {
+    use image::ImageEncoder;
     // shortcut: the file stays in %TEMP% for Windows to clean up; delete it after the upload if that ever matters
-    let path = std::env::temp_dir().join(format!("pasted-{}.png", chrono::Local::now().format("%Y%m%d-%H%M%S")));
+    // (milliseconds in the name: two pastes in one second are two files, not one overwriting the other)
+    let path = std::env::temp_dir().join(format!("pasted-{}.png", chrono::Local::now().format("%Y%m%d-%H%M%S%3f")));
     let [w, h] = img.size;
     let rgba: Vec<u8> = img.pixels.iter().flat_map(|c| c.to_srgba_unmultiplied()).collect();
-    image::save_buffer(&path, &rgba, w as u32, h as u32, image::ExtendedColorType::Rgba8).ok()?;
+    let file = std::io::BufWriter::new(std::fs::File::create(&path).ok()?);
+    // fast compression: a big screenshot otherwise stalls the window for a noticeable moment
+    image::codecs::png::PngEncoder::new_with_quality(file, image::codecs::png::CompressionType::Fast, image::codecs::png::FilterType::Adaptive)
+        .write_image(&rgba, w as u32, h as u32, image::ExtendedColorType::Rgba8).ok()?;
     Some(path)
 }
+
+/// Pictures small enough to preview on their card before they're sent.
+fn previewable(p: &Path) -> bool {
+    let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp") && std::fs::metadata(p).is_ok_and(|m| m.len() < 25_000_000)
+}
+
+/// Where a waiting file's preview lives in egui's image cache (ends in the file's name, so its format is known).
+fn staged_uri(p: &Path) -> String { format!("bytes://staged/{}", p.display()) }
 
 /// A small gold crown by the owner's name (painted, so it doesn't depend on the font having 👑).
 fn crown(ui: &mut egui::Ui, tip: &str) {

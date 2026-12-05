@@ -959,7 +959,7 @@ pub fn typing(token: String, channel: String, tx: Sender<Ev>, ctx: Context) {
 /// Uploads files (with optional text) as one message, the way Discord's own client does: each file goes
 /// straight to Discord's storage first, then the message names them. (A multipart POST to /messages is
 /// refused with 413 past a few MB, while this goes up to the account's own limit.)
-pub fn upload(token: String, channel: String, content: String, files: Vec<std::path::PathBuf>, tx: Sender<Ev>, ctx: Context) {
+pub fn upload(token: String, channel: String, content: String, files: Vec<std::path::PathBuf>, reply_to: Option<String>, tx: Sender<Ev>, ctx: Context) {
     std::thread::spawn(move || {
         let r = (|| -> Result<(), String> {
             let name = |f: &std::path::PathBuf| f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -978,7 +978,7 @@ pub fn upload(token: String, channel: String, content: String, files: Vec<std::p
                 attachments.push(json!({"id": i.to_string(), "filename": name(f), "uploaded_filename": s(&slot["upload_filename"])}));
             }
             discord_json(ureq::post(format!("{API}/channels/{channel}/messages")).header("Authorization", &token)
-                .config().http_status_as_error(false).build().send_json(json!({"content": content, "attachments": attachments})))?;
+                .config().http_status_as_error(false).build().send_json(json!({"content": content, "attachments": attachments, "message_reference": reply_to.map(|id| json!({"message_id": id}))})))?;
             Ok(())
         })();
         if let Err(e) = r { let _ = tx.send(Ev::Status(format!("Upload failed: {e}"))); ctx.request_repaint(); }
