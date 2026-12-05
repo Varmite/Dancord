@@ -49,7 +49,7 @@ embed-resource = "3.0.12"
 # The same windows crate version cpal, xcap and eframe already use: nothing extra to build but these features.
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_Media_MediaFoundation", "Win32_System_Com", "Win32_System_Ole",
-    "Win32_System_Variant", "Win32_Media_Audio", "Win32_System_Com_StructuredStorage", "Win32_System_Threading", "Win32_Security"] }
+    "Win32_System_Variant", "Win32_Media_Audio", "Win32_System_Com_StructuredStorage", "Win32_System_Threading", "Win32_Security", "Win32_UI_Input_KeyboardAndMouse"] }
 windows-core = "0.62.2"
 tray-icon = { version = "0.27.0", default-features = false } # the tray icon: Dancord keeps running (and calling) when closed
 
@@ -57,6 +57,7 @@ tray-icon = { version = "0.27.0", default-features = false } # the tray icon: Da
 [target.'cfg(not(target_os = "android"))'.dependencies]
 eframe = { version = "0.37.0", default-features = false, features = ["accesskit", "wayland", "x11"] } # screen readers (eframe has them only with GameActivity on Android)
 nokhwa = { version = "0.10.11", features = ["input-native"] } # webcams for video calls (Media Foundation on Windows)
+arboard = { version = "3.7.0", default-features = false } # copied files on the clipboard (already built for eframe)
 rfd = "0.18.0" # native open-file dialog
 xcap = "0.9.11" # screen capture for screen sharing
 

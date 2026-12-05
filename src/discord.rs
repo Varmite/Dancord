@@ -855,6 +855,18 @@ pub fn send_message(token: String, channel: String, content: String, reply_to: O
     rest(token, "POST", format!("/channels/{channel}/messages"), Some(body), "Send failed", tx, ctx);
 }
 
+/// Sends someone a message in our DM with them (made if it doesn't exist yet), without opening it.
+pub fn send_dm(token: String, user: String, content: String, tx: Sender<Ev>, ctx: Context) {
+    std::thread::spawn(move || {
+        let r = ureq::post(format!("{API}/users/@me/channels")).header("Authorization", &token)
+            .send_json(json!({"recipient_id": user})).and_then(|mut r| r.body_mut().read_json::<Value>());
+        match r {
+            Ok(c) => send_message(token, s(&c["id"]), content, None, tx, ctx),
+            Err(e) => { let _ = tx.send(Ev::Status(format!("Couldn't send the invite: {e}"))); ctx.request_repaint(); }
+        }
+    });
+}
+
 pub fn edit_message(token: String, channel: String, id: String, content: String, tx: Sender<Ev>, ctx: Context) {
     rest(token, "PATCH", format!("/channels/{channel}/messages/{id}"), Some(json!({"content": content})), "Edit failed", tx, ctx);
 }
@@ -868,15 +880,21 @@ pub fn close_channel(token: String, channel: String, tx: Sender<Ev>, ctx: Contex
     rest(token, "DELETE", format!("/channels/{channel}"), None, "Couldn't leave", tx, ctx);
 }
 
+/// Removes someone from a group DM we own (which also drops them from its call).
+pub fn remove_recipient(token: String, channel: String, user: String, tx: Sender<Ev>, ctx: Context) {
+    rest(token, "DELETE", format!("/channels/{channel}/recipients/{user}"), None, "Couldn't remove them", tx, ctx);
+}
+
 /// Leaves a server. Discord answers with GUILD_DELETE, which takes it out of the list.
 pub fn leave_guild(token: String, guild: String, tx: Sender<Ev>, ctx: Context) {
     rest(token, "DELETE", format!("/users/@me/guilds/{guild}"), None, "Couldn't leave the server", tx, ctx);
 }
 
 /// Invite People: a 7-day, unlimited-use invite to `channel`, as Discord's dialog makes by default. Ev::InviteMade.
+/// A group DM passes its own id as `guild`, and gets Discord's 24-hour group invite.
 pub fn create_invite(token: String, guild: String, channel: String, tx: Sender<Ev>, ctx: Context) {
     std::thread::spawn(move || {
-        let body = json!({"max_age": 604800, "max_uses": 0, "temporary": false});
+        let body = if guild == channel { json!({"max_age": 86400}) } else { json!({"max_age": 604800, "max_uses": 0, "temporary": false}) };
         let got = match ureq::post(format!("{API}/channels/{channel}/invites")).header("Authorization", &token)
             .config().http_status_as_error(false).build().send_json(body) {
             Ok(mut r) => {
@@ -938,33 +956,46 @@ pub fn typing(token: String, channel: String, tx: Sender<Ev>, ctx: Context) {
     rest(token, "POST", format!("/channels/{channel}/typing"), Some(json!({})), "Typing", tx, ctx);
 }
 
-/// Uploads files (with optional text) as one message.
+/// Uploads files (with optional text) as one message, the way Discord's own client does: each file goes
+/// straight to Discord's storage first, then the message names them. (A multipart POST to /messages is
+/// refused with 413 past a few MB, while this goes up to the account's own limit.)
 pub fn upload(token: String, channel: String, content: String, files: Vec<std::path::PathBuf>, tx: Sender<Ev>, ctx: Context) {
     std::thread::spawn(move || {
-        let r = (|| -> Result<(), Box<dyn std::error::Error>> {
-            let boundary = format!("dancord{:016x}", rand::random::<u64>());
-            let mut body = Vec::new();
-            let attachments: Vec<Value> = files.iter().enumerate()
-                .map(|(i, f)| json!({"id": i, "filename": f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()})).collect();
-            let part = |body: &mut Vec<u8>, head: String, data: &[u8]| {
-                body.extend(format!("--{boundary}\r\n{head}\r\n\r\n").as_bytes());
-                body.extend(data);
-                body.extend(b"\r\n");
-            };
-            part(&mut body, "Content-Disposition: form-data; name=\"payload_json\"\r\nContent-Type: application/json".into(),
-                json!({"content": content, "attachments": attachments}).to_string().as_bytes());
+        let r = (|| -> Result<(), String> {
+            let name = |f: &std::path::PathBuf| f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let mut sizes = Vec::new();
+            for f in &files { sizes.push(std::fs::metadata(f).map_err(|e| format!("{}: {e}", name(f)))?.len()); }
+            let wanted: Vec<Value> = files.iter().zip(&sizes).enumerate()
+                .map(|(i, (f, size))| json!({"id": i.to_string(), "filename": name(f), "file_size": size})).collect();
+            let slots = discord_json(ureq::post(format!("{API}/channels/{channel}/attachments")).header("Authorization", &token)
+                .config().http_status_as_error(false).build().send_json(json!({"files": wanted})))?;
+            let mut attachments = Vec::new();
             for (i, f) in files.iter().enumerate() {
-                let name = f.file_name().map(|n| n.to_string_lossy().replace('"', "")).unwrap_or_default();
-                part(&mut body, format!("Content-Disposition: form-data; name=\"files[{i}]\"; filename=\"{name}\"\r\nContent-Type: application/octet-stream"),
-                    &std::fs::read(f)?);
+                let slot = slots["attachments"].as_array().and_then(|a| a.iter().find(|a| a["id"].as_u64() == Some(i as u64) || a["id"].as_str() == Some(&i.to_string())))
+                    .ok_or("Discord gave no upload slot")?;
+                let data = std::fs::read(f).map_err(|e| format!("{}: {e}", name(f)))?;
+                ureq::put(s(&slot["upload_url"])).send(&data[..]).map_err(|e| format!("{}: {e}", name(f)))?;
+                attachments.push(json!({"id": i.to_string(), "filename": name(f), "uploaded_filename": s(&slot["upload_filename"])}));
             }
-            body.extend(format!("--{boundary}--\r\n").as_bytes());
-            ureq::post(format!("{API}/channels/{channel}/messages")).header("Authorization", &token)
-                .header("Content-Type", &format!("multipart/form-data; boundary={boundary}")).send(&body[..])?;
+            discord_json(ureq::post(format!("{API}/channels/{channel}/messages")).header("Authorization", &token)
+                .config().http_status_as_error(false).build().send_json(json!({"content": content, "attachments": attachments})))?;
             Ok(())
         })();
         if let Err(e) = r { let _ = tx.send(Ev::Status(format!("Upload failed: {e}"))); ctx.request_repaint(); }
     });
+}
+
+/// A Discord answer's JSON, or its error message ("Request entity too large", ...) when it isn't a success.
+fn discord_json(r: Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> Result<Value, String> {
+    let mut r = r.map_err(|e| e.to_string())?;
+    let ok = r.status().is_success();
+    let v: Value = r.body_mut().read_json().unwrap_or_default();
+    if ok { return Ok(v); }
+    Err(match (r.status().as_u16(), v["message"].as_str()) {
+        (413, _) | (_, Some("Request entity too large")) => "the file is bigger than your account's upload limit (10 MB without Nitro)".to_owned(),
+        (code, Some(m)) => format!("{m} ({code})"),
+        (code, None) => format!("HTTP {code}"),
+    })
 }
 
 /// What a profile card shows.

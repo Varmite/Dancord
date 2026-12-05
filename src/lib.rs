@@ -197,6 +197,8 @@ struct App {
     unread: HashSet<String>,         // channels with messages you haven't seen (since launch)
     mentions: HashMap<String, u32>,  // channel id -> DMs and @mentions waiting there: the red badges
     ctx_menu: Option<CtxMenu>,       // the right-click menu open on a server, channel, DM or person
+    paste_down: bool, // Ctrl+V held last frame (Windows): its press is when copied files are pasted
+    invited: HashSet<String>, // friends already sent the open invite box's link
     invite_box: Option<(String, Option<Result<String, String>>)>, // Invite People: (server id, its link; None while it's made)
     server_settings: Option<ServerSettings>, // the Server Settings dialog
     // login screen
@@ -225,7 +227,7 @@ impl App {
             ring_on_join: false, call: None, incoming: None, voice_flags: HashMap::new(), sharing: None, watching: None, pending_watch: None,
             stream_frame: Arc::default(), stream_tex: None, reply_to: None, editing: None, typing: HashMap::new(),
             typing_sent: std::time::Instant::now() - Duration::from_secs(60), history_done: Default::default(), scrolled_back: HashSet::new(), loading_older: None, menu: None, profile: None, settings_tab: 0, devices: None, zoom_draft: None, dm_filter: String::new(),
-            guilds: Vec::new(), guild: 0, channel: None, msgs: HashMap::new(), input: String::new(), picker: None, pins: None, invites: HashMap::new(), joining_invites: HashSet::new(), join_box: None, go_to: None, tray: None, rang: false, emoji_pick: 0, mention_pick: 0, gif_query: String::new(), gifs: Vec::new(), playing: None, video: None, video_volume: 1.0, video_prev_volume: 1.0, video_fullscreen: None, video_vol_drag: false, sounds: Default::default(), last_channel: HashMap::new(), unread: HashSet::new(), mentions: HashMap::new(), ctx_menu: None, invite_box: None, server_settings: None,
+            guilds: Vec::new(), guild: 0, channel: None, msgs: HashMap::new(), input: String::new(), picker: None, pins: None, invites: HashMap::new(), joining_invites: HashSet::new(), join_box: None, go_to: None, tray: None, rang: false, emoji_pick: 0, mention_pick: 0, gif_query: String::new(), gifs: Vec::new(), playing: None, video: None, video_volume: 1.0, video_prev_volume: 1.0, video_fullscreen: None, video_vol_drag: false, sounds: Default::default(), last_channel: HashMap::new(), unread: HashSet::new(), mentions: HashMap::new(), ctx_menu: None, paste_down: false, invited: HashSet::new(), invite_box: None, server_settings: None,
             email: String::new(), password: String::new(), mfa_ticket: None, mfa_code: String::new(),
             qr: None, qr_user: String::new(), qr_stop: Arc::default(),
             logo: ctx.load_texture("logo", egui::ColorImage::from_rgba_unmultiplied([128, 128], &logo::logo_rgba(128)), Default::default()) };
@@ -939,17 +941,56 @@ impl App {
         }
     }
 
+    /// Files copied in Explorer, the moment Ctrl+V goes down. egui-winit swallows Ctrl+V and only passes on
+    /// text or a picture, so the key is read from Windows directly.
+    fn pasted_files(&mut self) -> Vec<PathBuf> {
+        #[cfg(windows)] {
+            use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_V};
+            let down = unsafe { GetKeyState(VK_CONTROL.0 as i32) < 0 && GetKeyState(VK_V.0 as i32) < 0 };
+            let pressed = down && !self.paste_down;
+            self.paste_down = down;
+            if pressed { return arboard::Clipboard::new().and_then(|mut c| c.get().file_list()).unwrap_or_default().into_iter().filter(|p| p.is_file()).collect(); }
+        }
+        // shortcut: copied files only paste on Windows; Linux needs another way to see Ctrl+V if wanted there
+        Vec::new()
+    }
+
     /// Invite People: the invite link made for a server, with a Copy button, as in Discord.
     fn invite_box_ui(&mut self) {
         let Some((guild, link)) = &self.invite_box else { return };
-        let name = self.guilds.iter().find(|g| g.id == *guild).map_or_else(String::new, |g| g.name.clone());
+        let server = self.guilds.iter().find(|g| g.id == *guild).map(|g| g.name.clone());
+        let group = server.is_none(); // keyed by a group DM's id instead
+        let name = server.unwrap_or_else(|| self.channel_name(guild));
         let (link, ctx) = (link.clone(), self.ctx.clone());
+        // friends to send it to, by name; a group's own members left out
+        let inside: &[String] = self.guilds.first().and_then(|d| d.channels.iter().find(|c| c.id == *guild)).map_or(&[], |c| &c.members);
+        let mut friends: Vec<(String, String, String)> = self.relationships.iter().filter(|(id, t)| **t == discord::FRIEND && !inside.contains(id))
+            .map(|(id, _)| { let (n, pic) = self.person(id); (id.clone(), n, pic) }).collect();
+        friends.sort_by_key(|f| f.1.to_lowercase());
+        let mut send_to = None;
         let mut open = true;
         egui::Modal::new(egui::Id::unique("invite-people")).frame(Frame::new().fill(MAIN).corner_radius(12).inner_margin(20)).show(&ctx, |ui| {
             ui.set_width(440.0_f32.min(ctx.content_rect().width() - 40.0));
             ui.label(RichText::new(format!("Invite friends to {name}")).size(20.0).strong().color(TEXT));
             ui.add_space(12.0);
-            field_label(ui, "SEND A SERVER INVITE LINK TO A FRIEND");
+            if let Some(Ok(url)) = &link {
+                ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                    if friends.is_empty() { ui.label(RichText::new("No friends to invite.").color(MUTED)); }
+                    for (id, n, pic) in &friends {
+                        ui.horizontal(|ui| {
+                            ui.set_min_height(40.0);
+                            avatar(ui, n, pic, 32.0, None, MAIN);
+                            rich_text(ui, n, 15.0, false, |t| RichText::new(t).size(15.0).color(TEXT));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let sent = self.invited.contains(id);
+                                if ui.add_enabled(!sent, primary(if sent { "Sent" } else { "Invite" }, 70.0)).clicked() { send_to = Some((id.clone(), url.clone())); }
+                            });
+                        });
+                    }
+                });
+                ui.add_space(12.0);
+            }
+            field_label(ui, if group { "OR SEND A GROUP INVITE LINK TO A FRIEND" } else { "OR SEND A SERVER INVITE LINK TO A FRIEND" });
             match &link {
                 None => { ui.horizontal(|ui| { ui.spinner(); ui.label(RichText::new("Creating an invite…").color(MUTED)); }); }
                 Some(Err(e)) => { ui.label(RichText::new(e).color(DELETED)); }
@@ -963,14 +1004,18 @@ impl App {
                             ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("invite-copied"), url.clone()));
                         }
                     });
-                    ui.label(RichText::new("Your invite link expires in 7 days.").size(12.0).color(MUTED));
+                    ui.label(RichText::new(if group { "Your invite link expires in 24 hours." } else { "Your invite link expires in 7 days." }).size(12.0).color(MUTED));
                 }
             }
             ui.add_space(14.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| { if ui.button("Close").clicked() { open = false; } });
             if ui.input(|i| i.key_pressed(Key::Escape)) { open = false; }
         });
-        if !open { self.invite_box = None; }
+        if let Some((id, url)) = send_to {
+            discord::send_dm(self.token.clone().unwrap_or_default(), id.clone(), url, self.tx.clone(), ctx);
+            self.invited.insert(id);
+        }
+        if !open { self.invite_box = None; self.invited.clear(); }
     }
 
     /// Server Settings: the server's name (for its owner) and our nickname in it.
@@ -1373,6 +1418,7 @@ impl App {
 
         let mut pins_click = false; // the 📌 button: open or close the pins popup
         let mut members_click = false; // the 👥 button: the member list, beside the chat or (phone) instead of it
+        let mut invite_click = false; // a group DM's ➕ button: Invite to Group
         let head = if mobile && self.pane == Pane::List { Rect::NOTHING } else { Panel::top("header").exact_size(HEAD).frame(Frame::new().fill(MAIN).inner_margin(Margin::symmetric(if mobile { 6 } else { 16 }, 0))).show(ui, |ui| {
             ui.horizontal_centered(|ui| {
                 if mobile && back_button(ui).clicked() { back_click = true; }
@@ -1403,6 +1449,13 @@ impl App {
                     let here = self.joining.as_ref().is_some_and(|(_, c)| c == ch);
                     let others = self.in_voice.get(ch).is_some_and(|p| !p.is_empty());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if let Some((_, owner)) = &group {
+                            if icon_button(ui, "➕", false, "Invite to Group").clicked() { invite_click = true; }
+                            if !owner.is_empty() { // the group's leader, by name
+                                rich_text(ui, &self.person(owner).0, 13.0, false, |t| RichText::new(t).size(13.0).color(MUTED));
+                                crown(ui, "Group Owner");
+                            }
+                        }
                         if group.is_some() && icon_button(ui, "👥", false, if self.show_members { "Hide Member List" } else { "Show Member List" }).clicked() {
                             members_click = true;
                         }
@@ -1416,6 +1469,10 @@ impl App {
             });
         }).response.rect };
         if head.is_positive() { ui.painter().hline(head.x_range(), head.bottom() - 0.5, Stroke::new(1.0, LINE)); }
+        if let (true, Some(ch)) = (invite_click, self.channel.clone()) { // group invites are keyed by the group's own id
+            self.invite_box = Some((ch.clone(), None));
+            discord::create_invite(self.token.clone().unwrap_or_default(), ch.clone(), ch, self.tx.clone(), self.ctx.clone());
+        }
         if members_click { if mobile { self.pane = Pane::Members } else { self.show_members = !self.show_members } }
         if back_click { self.pane = if self.pane == Pane::Members { Pane::Chat } else { Pane::List }; }
         if let Some(ch) = self.incoming.clone() {
@@ -1514,6 +1571,11 @@ impl App {
         if let (Some(ch), Some(name), true) = (self.channel.clone(), &channel_name, chat) {
             // files dropped onto the window are sent to the open channel
             let mut files: Vec<PathBuf> = ui.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| p.is_file()).collect());
+            // and pasted ones (Ctrl+V): files copied in Explorer, or a copied picture
+            if ui.memory(|m| m.has_focus(composer_id())) {
+                files.extend(self.pasted_files());
+                if files.is_empty() { files.extend(ui.input(|i| i.events.iter().find_map(|e| match e { egui::Event::PasteImage(img) => pasted_png(img), _ => None }))); }
+            }
             Panel::bottom("input").frame(Frame::new().fill(MAIN).inner_margin(Margin { left: 8, right: 8, top: 8, bottom: 2 })).show(ui, |ui| {
                 let bar = match (&self.editing, &self.reply_to) {
                     (Some(_), _) => Some("Editing message — Esc to cancel".to_owned()),
@@ -1978,6 +2040,12 @@ impl App {
         // where we stand with them, for Add / Accept / Cancel / Remove Friend (nothing for ourselves or people we blocked)
         let rel = match &target { Target::User { id } if *id != self.me_id => Some(self.relationships.get(id).copied()), _ => None };
         let owns = matches!(target, Target::Guild(i) if self.guilds.get(i).is_some_and(|g| g.owner == self.me_id));
+        // someone in the group DM open now, which we lead: we can remove them (from its call too)
+        let kick = match &target {
+            Target::User { id } => self.guilds.first().filter(|_| self.guild == 0).and_then(|d| d.channels.iter().find(|c| Some(&c.id) == self.channel.as_ref()))
+                .filter(|c| c.owner == self.me_id && c.members.contains(id)).map(|c| c.id.clone()),
+            _ => None,
+        };
         let mut pick = None;
         let card = menu_card(&ctx, "ctx-menu", menu.pos, |ui| {
             let mut item = |ui: &mut egui::Ui, label: &str, key: &'static str, danger: bool| if menu_item(ui, label, danger) { pick = Some(key); };
@@ -2034,6 +2102,10 @@ impl App {
                         let r = ui.add(egui::Slider::new(v, 50.0..=400.0).step_by(1.0).suffix("%"));
                         settled = r.drag_stopped() || (r.changed() && !r.dragged()); // let go, or a click or key: save then
                     }
+                    if kick.is_some() {
+                        menu_sep(ui);
+                        item(ui, if confirm { "Click again to remove" } else { "Remove From Group" }, "kick", true);
+                    }
                     menu_sep(ui);
                     item(ui, "Copy User ID", "copy_user", false);
                 }
@@ -2050,7 +2122,7 @@ impl App {
             return;
         };
         let unfriending = key == "friend_drop" && rel == Some(Some(discord::FRIEND));
-        if (unfriending || key == "leave" || key == "close" && matches!(target, Target::Dm { group: true, .. })) && !confirm { // leaving a server, group or friendship asks twice
+        if (unfriending || key == "leave" || key == "kick" || key == "close" && matches!(target, Target::Dm { group: true, .. })) && !confirm { // leaving a server, group or friendship asks twice
             if let Some(m) = &mut self.ctx_menu { m.confirm = true; }
             return;
         }
@@ -2098,6 +2170,11 @@ impl App {
             }
             ("friend_add", Target::User { id }) => discord::set_friend(token, id, true, tx, ctx), // sends a request, or accepts theirs
             ("friend_drop", Target::User { id }) => discord::set_friend(token, id, false, tx, ctx),
+            ("kick", Target::User { id }) => if let Some(ch) = kick {
+                // Discord sends no recipient event we handle: drop them from our copy now
+                if let Some(c) = self.guilds.first_mut().and_then(|d| d.channels.iter_mut().find(|c| c.id == ch)) { c.members.retain(|m| *m != id); }
+                discord::remove_recipient(token, ch, id, tx, ctx);
+            },
             ("local_mute", Target::User { id }) => {
                 if muted { self.settings.muted_users.retain(|m| *m != id); } else { self.settings.muted_users.push(id.clone()); }
                 self.apply_gain(&id);
@@ -3795,6 +3872,16 @@ fn voice_icons(ui: &mut egui::Ui, flags: discord::VoiceFlags) {
     voice_glyph(ui.painter(), r.center(), 0.55, glyph, DELETED);
     ui.painter().line_segment([r.left_top() + vec2(2.0, 2.0), r.right_bottom() - vec2(2.0, 2.0)], Stroke::new(1.5, DELETED));
     resp.on_hover_text(tip);
+}
+
+/// A pasted picture, saved as a PNG in the temp folder for uploading.
+fn pasted_png(img: &egui::ColorImage) -> Option<PathBuf> {
+    // shortcut: the file stays in %TEMP% for Windows to clean up; delete it after the upload if that ever matters
+    let path = std::env::temp_dir().join(format!("pasted-{}.png", chrono::Local::now().format("%Y%m%d-%H%M%S")));
+    let [w, h] = img.size;
+    let rgba: Vec<u8> = img.pixels.iter().flat_map(|c| c.to_srgba_unmultiplied()).collect();
+    image::save_buffer(&path, &rgba, w as u32, h as u32, image::ExtendedColorType::Rgba8).ok()?;
+    Some(path)
 }
 
 /// A small gold crown by the owner's name (painted, so it doesn't depend on the font having 👑).
