@@ -17,13 +17,23 @@ pub struct Playing {
     pub done: Arc<AtomicBool>,
     pub pos_ms: Arc<AtomicU64>,
     pub len_ms: Arc<AtomicU64>, // 0 until the file is downloaded and its length known
+    seek: Arc<AtomicU64>,       // a jump asked for: millionths of the length; NO_SEEK when none
+}
+
+const NO_SEEK: u64 = u64::MAX;
+
+impl Playing {
+    /// Jumps to `frac` (0–1) of the way through; asked before the file has loaded, it starts there.
+    pub fn seek(&self, frac: f32) {
+        self.seek.store((frac.clamp(0.0, 1.0) * 1e6) as u64, Ordering::Relaxed);
+    }
 }
 
 pub fn play(url: String, tx: Sender<Ev>, ctx: Context) -> Playing {
-    let p = Playing { url: url.clone(), done: Arc::default(), pos_ms: Arc::default(), len_ms: Arc::default() };
-    let (done, pos, len) = (p.done.clone(), p.pos_ms.clone(), p.len_ms.clone());
+    let p = Playing { url: url.clone(), done: Arc::default(), pos_ms: Arc::default(), len_ms: Arc::default(), seek: Arc::new(AtomicU64::new(NO_SEEK)) };
+    let (done, pos, len, seek) = (p.done.clone(), p.pos_ms.clone(), p.len_ms.clone(), p.seek.clone());
     std::thread::spawn(move || {
-        if let Err(e) = run(&url, &done, &pos, &len, &ctx) {
+        if let Err(e) = run(&url, &done, &pos, &len, &seek, &ctx) {
             let _ = tx.send(Ev::Status(format!("Audio: {e}")));
         }
         done.store(true, Ordering::Relaxed);
@@ -32,7 +42,7 @@ pub fn play(url: String, tx: Sender<Ev>, ctx: Context) -> Playing {
     p
 }
 
-fn run(url: &str, done: &AtomicBool, pos: &AtomicU64, len: &AtomicU64, ctx: &Context) -> Result<(), Box<dyn Error>> {
+fn run(url: &str, done: &AtomicBool, pos: &AtomicU64, len: &AtomicU64, seek: &AtomicU64, ctx: &Context) -> Result<(), Box<dyn Error>> {
     let bytes = ureq::get(url).call()?.body_mut().with_config().limit(512 << 20).read_to_vec()?; // Nitro uploads go to 500 MB
     if done.load(Ordering::Relaxed) { return Ok(()); } // stopped while downloading
     let mut sink = rodio::DeviceSinkBuilder::open_default_sink()?;
@@ -52,6 +62,10 @@ fn run(url: &str, done: &AtomicBool, pos: &AtomicU64, len: &AtomicU64, ctx: &Con
         player.append(source);
     }
     while !player.empty() && !done.load(Ordering::Relaxed) {
+        let to = seek.swap(NO_SEEK, Ordering::Relaxed); // only the latest drag position counts
+        if to != NO_SEEK {
+            let _ = player.try_seek(Duration::from_millis(len.load(Ordering::Relaxed) * to / 1_000_000)); // a format that can't seek just keeps playing
+        }
         pos.store(player.get_pos().as_millis() as u64, Ordering::Relaxed);
         ctx.request_repaint(); // moves the progress bar
         std::thread::sleep(Duration::from_millis(50));

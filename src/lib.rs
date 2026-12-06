@@ -1998,6 +1998,10 @@ impl App {
             let token = self.token.clone().unwrap();
             match action {
                 Some(Action::Voice(url)) => self.toggle_voice(url),
+                Some(Action::Seek(url, frac)) => {
+                    if !self.playing.as_ref().is_some_and(|p| p.url == url && !p.done.load(Ordering::Relaxed)) { self.toggle_voice(url); }
+                    if let Some(p) = &self.playing { p.seek(frac); }
+                }
                 Some(Action::Video(src)) => self.toggle_video(src),
                 Some(Action::VideoFullscreen(src)) => {
                     if !self.video.as_ref().is_some_and(|v| v.url == src && !v.done.load(Ordering::Relaxed)) {
@@ -3633,6 +3637,7 @@ fn menu_sep(ui: &mut egui::Ui) {
 /// What a click in the message list asks for.
 enum Action {
     Voice(String),        // play / stop a voice message
+    Seek(String, f32),    // jump to that fraction of an audio file, starting it if it isn't playing
     Video(String),        // play / pause this video file in place
     VideoFullscreen(String), // open this video in fullscreen
     VideoMenu(String),    // right-clicked a video: open the message menu with video options
@@ -3890,9 +3895,9 @@ fn media_ui(ui: &mut egui::Ui, media: &Media, playing: Option<&voice::Playing>, 
         Media::Audio { name, url, size } => { // a file card with a player, like Discord's
             let me = playing.filter(|p| &p.url == url);
             let (pos, len) = me.map_or((0.0, 0.0), |p| (p.pos_ms.load(Ordering::Relaxed) as f32 / 1000.0, p.len_ms.load(Ordering::Relaxed) as f32 / 1000.0));
-            let mut clicked = false;
+            let (mut clicked, mut seek) = (false, None);
             Frame::new().fill(INPUT).corner_radius(8).inner_margin(12).stroke(Stroke::new(1.0, CARD_EDGE)).show(ui, |ui| ui.vertical(|ui| {
-                ui.set_width(360.0);
+                ui.set_width(460.0);
                 ui.horizontal(|ui| {
                     if let Some(png) = discord::twemoji("🎵") { ui.add(twemoji_image("🎵", png).fit_to_exact_size(Vec2::splat(26.0))); }
                     ui.vertical(|ui| {
@@ -3916,10 +3921,21 @@ fn media_ui(ui: &mut egui::Ui, media: &Media, playing: Option<&voice::Playing>, 
                         (true, false) => "Loading…".to_owned(),
                         _ => String::new(),
                     };
-                    ui.add(egui::ProgressBar::new(if len > 0.0 { (pos / len).min(1.0) } else { 0.0 }).desired_width(240.0).desired_height(6.0).fill(ACCENT));
+                    // the bar: click or drag anywhere on it to play from there
+                    let (bar, resp) = ui.allocate_exact_size(vec2(330.0, 20.0), Sense::click_and_drag());
+                    let at = resp.interact_pointer_pos().map(|p| ((p.x - bar.left()) / bar.width()).clamp(0.0, 1.0));
+                    let shown = match at { Some(f) if resp.dragged() => f, _ if len > 0.0 => (pos / len).min(1.0), _ => 0.0 };
+                    let track = Rect::from_center_size(bar.center(), vec2(bar.width(), 6.0));
+                    let p = ui.painter();
+                    p.rect_filled(track, 3.0, CARD_EDGE);
+                    p.rect_filled(Rect::from_min_size(track.min, vec2(track.width() * shown, 6.0)), 3.0, ACCENT);
+                    if me.is_some() || resp.hovered() { p.circle_filled(egui::pos2(track.left() + track.width() * shown, track.center().y), 7.0, Color32::WHITE); }
+                    if resp.clicked() || resp.drag_stopped() || (resp.dragged() && me.is_some()) { seek = at; }
+                    resp.on_hover_cursor(egui::CursorIcon::PointingHand);
                     ui.label(RichText::new(time).small().color(MUTED));
                 });
             }));
+            if let Some(f) = seek { return Some(Action::Seek(url.clone(), f)); }
             if clicked { return Some(Action::Voice(url.clone())); }
         }
         Media::Embed { site, author, title, url, desc, color, thumb, big } => { // link preview card with a coloured edge, laid out like Discord's
