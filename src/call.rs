@@ -630,19 +630,10 @@ fn lost_before(last: Option<u16>, seq: u16) -> Option<usize> {
 /// UDP -> transport decryption -> DAVE -> Opus -> per-person queue, mixed into the speakers. Camera video goes on to
 /// `cameras` (decoded on its own thread), and requests for a keyframe of ours to our camera sender.
 fn recv_loop(sock: UdpSocket, tr: &Transport, sh: &Shared, ctx: &Context, cameras: &std::sync::mpsc::Sender<Vec<u8>>) -> Result<(), Box<dyn Error>> {
-    let queues: Arc<Mutex<HashMap<u32, VecDeque<f32>>>> = Arc::default();
-    let chosen = rodio::speakers::available_outputs()?.into_iter().find(|d| !sh.devices.1.is_empty() && d.to_string() == sh.devices.1);
-    let mut sink = match chosen {
-        Some(d) => rodio::speakers::SpeakersBuilder::new().device(d)?.default_config()?.open_mixer()?,
-        None => rodio::DeviceSinkBuilder::open_default_sink()?,
-    };
-    sink.log_on_drop(false);
-    sink.mixer().add(Mix::new(queues.clone(), sh.reference.clone()));
+    let mut audio = AudioIn::new(sh)?;
     sock.set_read_timeout(Some(Duration::from_millis(300)))?;
-    let mut decoders: HashMap<u32, OpusDecoder> = HashMap::new();
-    let mut last_seq: HashMap<u32, u16> = HashMap::new(); // per sender: the last packet decoded
     let mut rr_logged = Instant::now() - Duration::from_secs(60); // receiver reports on our voice: logged every 10 s
-    let (mut buf, mut pcm) = ([0u8; 2048], vec![0f32; MAX_PACKET_SAMPLES * 2]);
+    let mut buf = [0u8; 2048];
     while !sh.stop.load(Ordering::Relaxed) {
         let Ok(n) = sock.recv(&mut buf) else { continue };
         let pkt = &buf[..n];
@@ -659,16 +650,46 @@ fn recv_loop(sock: UdpSocket, tr: &Transport, sh: &Shared, ctx: &Context, camera
         }
         if n >= 12 && matches!(pkt[1] & 0x7f, H264 | RTX) { let _ = cameras.send(pkt.to_vec()); continue; } // cameras, and their retransmissions
         if n < 12 || pkt[1] & 0x7f != 0x78 { continue; } // anything else that isn't Opus
+        audio.packet(pkt, tr, sh, ctx);
+    }
+    Ok(())
+}
+
+/// Received voice, for a call or a Go Live stream's sound: transport decryption -> DAVE -> Opus -> per-sender
+/// queue, mixed into the speakers (chosen in Settings) for as long as this lives.
+struct AudioIn {
+    queues: Arc<Mutex<HashMap<u32, VecDeque<f32>>>>,
+    _sink: rodio::MixerDeviceSink,
+    decoders: HashMap<u32, OpusDecoder>,
+    last_seq: HashMap<u32, u16>, // per sender: the last packet decoded
+    pcm: Vec<f32>,
+}
+
+impl AudioIn {
+    fn new(sh: &Shared) -> Result<Self, Box<dyn Error>> {
+        let queues: Arc<Mutex<HashMap<u32, VecDeque<f32>>>> = Arc::default();
+        let chosen = rodio::speakers::available_outputs()?.into_iter().find(|d| !sh.devices.1.is_empty() && d.to_string() == sh.devices.1);
+        let mut sink = match chosen {
+            Some(d) => rodio::speakers::SpeakersBuilder::new().device(d)?.default_config()?.open_mixer()?,
+            None => rodio::DeviceSinkBuilder::open_default_sink()?,
+        };
+        sink.log_on_drop(false);
+        sink.mixer().add(Mix::new(queues.clone(), sh.reference.clone()));
+        Ok(AudioIn { queues, _sink: sink, decoders: HashMap::new(), last_seq: HashMap::new(), pcm: vec![0f32; MAX_PACKET_SAMPLES * 2] })
+    }
+
+    /// One Opus RTP packet (payload type 120).
+    fn packet(&mut self, pkt: &[u8], tr: &Transport, sh: &Shared, ctx: &Context) {
         bump(&sh.stats.rx);
-        let ssrc = u32::from_be_bytes(pkt[8..12].try_into()?);
+        let ssrc = u32::from_be_bytes([pkt[8], pkt[9], pkt[10], pkt[11]]);
         let cc = (pkt[0] & 0x0f) as usize;
         let ext = pkt[0] & 0x10 != 0;
         let header_len = 12 + 4 * cc + if ext { 4 } else { 0 }; // rtpsize: the extension preamble is authenticated, not encrypted
-        let Some(plain) = tr.open(pkt, header_len) else { bump(&sh.stats.rx_transport); continue };
+        let Some(plain) = tr.open(pkt, header_len) else { bump(&sh.stats.rx_transport); return };
         let skip = if ext { 4 * u16::from_be_bytes([pkt[header_len - 2], pkt[header_len - 1]]) as usize } else { 0 }; // extension body
         // RTP padding (the P bit): the payload's last byte says how many bytes at its end aren't part of it
         let pad = if pkt[0] & 0x20 != 0 { plain.last().copied().unwrap_or(0) as usize } else { 0 };
-        let Some(frame) = plain.get(skip..plain.len().saturating_sub(pad)).filter(|f| !f.is_empty()) else { continue };
+        let Some(frame) = plain.get(skip..plain.len().saturating_sub(pad)).filter(|f| !f.is_empty()) else { return };
         let user = sh.users.lock().unwrap().get(&ssrc).copied();
         if user.is_none() { bump(&sh.stats.rx_unknown); }
         let seq = u16::from_be_bytes([pkt[2], pkt[3]]);
@@ -689,37 +710,36 @@ fn recv_loop(sock: UdpSocket, tr: &Transport, sh: &Shared, ctx: &Context, camera
                 diag(sh, &format!("undecryptable frame: user {user:?} ssrc {ssrc} seq {seq} len {} marker {} padded {} tail {:02x?} | {}",
                     frame.len(), frame.ends_with(&[0xFA, 0xFA]), pad, &frame[frame.len().saturating_sub(4)..], sh.dave.lock().unwrap().summary()));
             }
-            continue;
+            return;
         };
-        if sh.deafened.load(Ordering::Relaxed) { continue; }
+        if sh.deafened.load(Ordering::Relaxed) { return; }
         // lost (or undecryptable) packets on the way are filled in below
-        let Some(lost) = lost_before(last_seq.get(&ssrc).copied(), seq) else { continue }; // late or repeated
-        last_seq.insert(ssrc, seq);
-        let dec = match decoders.entry(ssrc) {
+        let Some(lost) = lost_before(self.last_seq.get(&ssrc).copied(), seq) else { return }; // late or repeated
+        self.last_seq.insert(ssrc, seq);
+        let dec = match self.decoders.entry(ssrc) {
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-            std::collections::hash_map::Entry::Vacant(e) => e.insert(OpusDecoder::new(RATE as i32, 2)?),
+            std::collections::hash_map::Entry::Vacant(e) => match OpusDecoder::new(RATE as i32, 2) { Ok(d) => e.insert(d), Err(_) => return },
         };
         let mut out: Vec<f32> = Vec::with_capacity((lost + 1) * FRAME * 2);
         for k in 0..lost {
             // the frame just before this packet may be in it as a redundant copy (Opus in-band FEC); older ones are
             // concealed, as Discord's own player does, rather than left as silence
-            let r = if k + 1 == lost { dec.decode_fec(&opus, FRAME, &mut pcm) } else { dec.decode(&[], FRAME, &mut pcm) };
-            if let Ok(n) = r { out.extend(&pcm[..n * 2]); }
+            let r = if k + 1 == lost { dec.decode_fec(&opus, FRAME, &mut self.pcm) } else { dec.decode(&[], FRAME, &mut self.pcm) };
+            if let Ok(n) = r { out.extend(&self.pcm[..n * 2]); }
         }
-        let Ok(samples) = dec.decode(&opus, MAX_PACKET_SAMPLES, &mut pcm) else { bump(&sh.stats.rx_decode); continue };
-        out.extend(&pcm[..samples * 2]);
+        let Ok(samples) = dec.decode(&opus, MAX_PACKET_SAMPLES, &mut self.pcm) else { bump(&sh.stats.rx_decode); return };
+        out.extend(&self.pcm[..samples * 2]);
         bump(&sh.stats.played);
-        let mut q = queues.lock().unwrap();
+        let mut q = self.queues.lock().unwrap();
         let queue = q.entry(ssrc).or_default();
         let gain = user.and_then(|u| sh.volumes.lock().unwrap().get(&u).copied()).unwrap_or(1.0) * f32::from_bits(sh.gains.1.load(Ordering::Relaxed));
         queue.extend(out.iter().map(|s| s * gain));
         let max = RATE as usize; // ~0.5 s of stereo: drop the oldest instead of drifting behind
         if queue.len() > max { let extra = (queue.len() - max) & !1; queue.drain(..extra); }
         if opus != SILENCE {
-            if let Some(u) = user { lit(sh, &u.to_string(), ctx); }
+            if let Some(u) = user { lit(sh, &u.to_string(), ctx); } // a stream's audio lights nobody up: its map isn't shown
         }
     }
-    Ok(())
 }
 
 const MTU: usize = 1100; // payload bytes per video packet, well under typical path MTUs
@@ -1801,6 +1821,8 @@ impl Bits<'_> {
 fn video_recv_loop(sock: UdpSocket, tr: &Transport, mine: u32, sh: &Shared, slot: &Mutex<Option<eframe::egui::ColorImage>>, ctx: &Context)
     -> Result<(), Box<dyn Error>> {
     let mut video = VideoIn::new()?;
+    // the stream's sound (when it has any); no speakers just means watching in silence
+    let mut audio = AudioIn::new(sh).map_err(|e| diag(sh, &format!("stream audio: {e}"))).ok();
     sock.set_read_timeout(Some(Duration::from_millis(20)))?; // short: asking again for lost packets can't wait long
     let mut buf = [0u8; 2048];
     let mut udp = 0u64;
@@ -1826,6 +1848,7 @@ fn video_recv_loop(sock: UdpSocket, tr: &Transport, mine: u32, sh: &Shared, slot
         match pkt[1] & 0x7f {
             H264 => show(video.packet(pkt, false, tr, sh)),
             RTX => show(video.packet(pkt, true, tr, sh)),
+            0x78 => if let Some(a) = &mut audio && !sh.deafened.load(Ordering::Relaxed) { a.packet(pkt, tr, sh, ctx) },
             pt => { other_types.insert(pt); } // audio, or a codec we don't speak
         }
     }

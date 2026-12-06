@@ -670,14 +670,18 @@ impl App {
         let me = self.me_id.clone();
         let frame = self.stream_frame.clone();
         let share = self.share.clone();
+        let deaf = self.call.as_ref().is_some_and(|c| c.deafened.load(Ordering::Relaxed));
         for (slot, video) in [(&mut self.sharing, call::Video::Send(share)), (&mut self.watching, call::Video::Watch(frame))] {
             let Some(s) = slot.as_mut() else { continue };
             let (Some(rtc), Some((endpoint, token)), None) = (&s.rtc, &s.server, &s.conn) else { continue };
             // a stream's DAVE group is keyed one below its media server id (as Discord's clients do)
             let dave_channel = rtc.parse::<u64>().map_or_else(|_| rtc.clone(), |n| (n - 1).to_string());
             let t = call::Target { endpoint: endpoint.clone(), token: token.clone(), session_id: session.clone(), server_id: rtc.clone(),
-                user_id: me.clone(), channel_id: dave_channel, mic: String::new(), speakers: String::new(), video: Some(video), volumes: HashMap::new(), gains: (1.0, 1.0), echo: false };
-            s.conn = Some(call::start(t, 0.0, self.tx.clone(), self.ctx.clone()));
+                user_id: me.clone(), channel_id: dave_channel, mic: String::new(), speakers: self.settings.speakers.clone(), video: Some(video), volumes: HashMap::new(),
+                gains: (1.0, self.settings.stream_volume * self.settings.output_volume), echo: false };
+            let conn = call::start(t, 0.0, self.tx.clone(), self.ctx.clone());
+            conn.deafened.store(deaf, Ordering::Relaxed);
+            s.conn = Some(conn);
         }
     }
 
@@ -733,11 +737,26 @@ impl App {
         let who = s.key.rsplit(':').next().and_then(|id| self.users.get(id)).map_or("Stream".into(), |u| format!("{}'s screen", u.0));
         let mut open = true;
         let ctx = self.ctx.clone();
+        let mut vol = self.settings.stream_volume;
         egui::Window::new(who).open(&mut open).resizable(true).default_size(vec2(854.0, 520.0))
-            .frame(Frame::new().fill(RAIL).corner_radius(10).inner_margin(8)).show(&ctx, |ui| match &self.stream_tex {
-                Some(t) => { ui.add(egui::Image::new(t).maintain_aspect_ratio(true).max_size(ui.available_size())); }
-                None => { ui.centered_and_justified(|ui| ui.label(RichText::new("Waiting for video…").color(MUTED))); }
+            .frame(Frame::new().fill(RAIL).corner_radius(10).inner_margin(8)).show(&ctx, |ui| {
+                ui.horizontal(|ui| { // how loud the stream's sound plays, saved for next time
+                    ui.label(RichText::new(if vol == 0.0 { "🔇" } else { "🔊" }).color(CHANNEL)).on_hover_text("Stream volume");
+                    ui.add(egui::Slider::new(&mut vol, 0.0..=2.0).show_value(false)).on_hover_text(format!("Stream volume: {:.0}%", vol * 100.0));
+                    ui.label(RichText::new(format!("{:.0}%", vol * 100.0)).small().color(MUTED));
+                });
+                match &self.stream_tex {
+                    Some(t) => { ui.add(egui::Image::new(t).maintain_aspect_ratio(true).max_size(ui.available_size())); }
+                    None => { ui.centered_and_justified(|ui| ui.label(RichText::new("Waiting for video…").color(MUTED))); }
+                }
             });
+        if vol != self.settings.stream_volume {
+            self.settings.stream_volume = vol;
+            if let Some(c) = self.watching.as_ref().and_then(|w| w.conn.as_ref()) {
+                c.output_gain.store((vol * self.settings.output_volume).to_bits(), Ordering::Relaxed);
+            }
+            self.settings.save(settings_path());
+        }
         if !open { self.stop_watch(); }
     }
 
@@ -759,6 +778,7 @@ impl App {
         let Some(c) = &self.call else { return };
         c.muted.store(mute, Ordering::Relaxed);
         c.deafened.store(deaf, Ordering::Relaxed);
+        if let Some(w) = self.watching.as_ref().and_then(|w| w.conn.as_ref()) { w.deafened.store(deaf, Ordering::Relaxed); } // a stream's sound too
         if let Some((guild, channel)) = self.joining.clone() {
             self.gateway(discord::voice_state_cmd(guild.as_deref(), Some(&channel), mute, deaf, self.camera_sent));
         }
