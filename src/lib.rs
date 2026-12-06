@@ -188,6 +188,7 @@ struct App {
     gifs: Vec<discord::Gif>,
     playing: Option<voice::Playing>,
     uploads: Vec<discord::Upload>, // files being sent, for their progress bars
+    overlay: (std::time::Instant, Option<Rect>), // when we last looked for a fullscreen game, and its screen (in points)
     video: Option<video::Video>, // the one video playing in place
     video_volume: f32,           // remembered volume for inline/fullscreen video playback (0.0–1.0)
     video_prev_volume: f32,      // volume before muting
@@ -234,7 +235,7 @@ impl App {
             ring_on_join: false, call: None, incoming: None, voice_flags: HashMap::new(), sharing: None, watching: None, pending_watch: None,
             stream_frame: Arc::default(), stream_tex: None, reply_to: None, editing: None, typing: HashMap::new(),
             typing_sent: std::time::Instant::now() - Duration::from_secs(60), history_done: Default::default(), scrolled_back: HashSet::new(), loading_older: None, menu: None, profile: None, settings_tab: 0, devices: None, zoom_draft: None, dm_filter: String::new(),
-            guilds: Vec::new(), guild: 0, channel: None, msgs: HashMap::new(), input: String::new(), picker: None, pins: None, invites: HashMap::new(), joining_invites: HashSet::new(), join_box: None, go_to: None, tray: None, rang: false, emoji_pick: 0, mention_pick: 0, gif_query: String::new(), gifs: Vec::new(), playing: None, uploads: Vec::new(), video: None, video_volume: 1.0, video_prev_volume: 1.0, video_fullscreen: None, video_vol_drag: false, sounds: Default::default(), last_channel: HashMap::new(), unread: HashSet::new(), mentions: HashMap::new(), ctx_menu: None, paste_down: false, staged: HashMap::new(), too_big: false, msg_heights: HashMap::new(), invited: HashSet::new(), invite_box: None, server_settings: None,
+            guilds: Vec::new(), guild: 0, channel: None, msgs: HashMap::new(), input: String::new(), picker: None, pins: None, invites: HashMap::new(), joining_invites: HashSet::new(), join_box: None, go_to: None, tray: None, rang: false, emoji_pick: 0, mention_pick: 0, gif_query: String::new(), gifs: Vec::new(), playing: None, uploads: Vec::new(), overlay: (std::time::Instant::now(), None), video: None, video_volume: 1.0, video_prev_volume: 1.0, video_fullscreen: None, video_vol_drag: false, sounds: Default::default(), last_channel: HashMap::new(), unread: HashSet::new(), mentions: HashMap::new(), ctx_menu: None, paste_down: false, staged: HashMap::new(), too_big: false, msg_heights: HashMap::new(), invited: HashSet::new(), invite_box: None, server_settings: None,
             email: String::new(), password: String::new(), mfa_ticket: None, mfa_code: String::new(),
             qr: None, qr_user: String::new(), qr_stop: Arc::default(),
             images, logo: ctx.load_texture("logo", egui::ColorImage::from_rgba_unmultiplied([128, 128], &logo::logo_rgba(128)), Default::default()) };
@@ -758,6 +759,45 @@ impl App {
             self.settings.save(settings_path());
         }
         if !open { self.stop_watch(); }
+    }
+
+    /// In a call with a game filling the screen: a see-through, click-through window over its top-left corner,
+    /// listing who's in the call with green rings on whoever's talking. Driven from `logic`, so it works with
+    /// Dancord in the tray. shortcut: a window on top, not hooked into the game's rendering as Discord's is, so
+    /// exclusive fullscreen hides it; hooking means injecting into games, which anti-cheat flags.
+    #[cfg(windows)]
+    fn game_overlay(&mut self, ctx: &egui::Context) {
+        let Some((_, channel)) = self.joining.clone().filter(|_| self.settings.game_overlay) else { self.overlay.1 = None; return };
+        if self.overlay.0.elapsed() > Duration::from_secs(1) { // looking costs a few system calls: once a second is plenty
+            let ppp = ctx.native_pixels_per_point().unwrap_or(1.0);
+            self.overlay = (std::time::Instant::now(), fullscreen_game().map(|[l, t, r, b]|
+                Rect::from_min_max(egui::pos2(l as f32, t as f32) / ppp, egui::pos2(r as f32, b as f32) / ppp)));
+        }
+        ctx.request_repaint_after(Duration::from_millis(300)); // keeps looking, and lets talking rings fade
+        let Some(screen) = self.overlay.1 else { return };
+        let people: Vec<(String, String, String)> = self.in_voice.get(&channel).into_iter().flatten().take(12)
+            .map(|id| { let (name, pic) = self.person(id); (id.clone(), name, pic) }).collect();
+        let speaking = self.call.as_ref().map(|c| c.speaking.lock().unwrap().clone()).unwrap_or_default();
+        let flags: HashMap<String, discord::VoiceFlags> = people.iter().filter_map(|(id, ..)| Some((id.clone(), self.voice_flags.get(id).copied()?))).collect();
+        let builder = egui::ViewportBuilder::default().with_title("Dancord overlay").with_decorations(false).with_transparent(true)
+            .with_always_on_top().with_mouse_passthrough(true).with_taskbar(false).with_active(false).with_resizable(false)
+            .with_position(screen.min + vec2(16.0, 16.0)).with_inner_size(vec2(240.0, 8.0 + 38.0 * people.len().max(1) as f32));
+        ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("dancord-overlay"), builder, |ui, _| {
+            CentralPanel::default().frame(Frame::NONE).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+                for (id, name, pic) in &people {
+                    let talking = speaking.get(id).is_some_and(|t| t.elapsed() < Duration::from_millis(300));
+                    Frame::new().fill(Color32::from_black_alpha(170)).corner_radius(16).inner_margin(Margin { left: 3, right: 10, top: 3, bottom: 3 }).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let r = avatar(ui, name, pic, 26.0, None, Color32::TRANSPARENT);
+                            if talking { ui.painter().circle_stroke(r.rect.center(), 14.5, Stroke::new(2.0, ONLINE)); }
+                            ui.label(RichText::new(name).size(13.0).strong().color(if talking { Color32::WHITE } else { CHANNEL }));
+                            if let Some(f) = flags.get(id) { voice_icons(ui, *f); }
+                        });
+                    });
+                }
+            });
+        });
     }
 
     /// Starts the voice connection once Discord has told us both our voice session and the server.
@@ -2799,6 +2839,9 @@ impl App {
                 ui.add_space(8.0);
                 switch_row(ui, &mut s.echo_cancellation, "Echo Cancellation",
                     "Stops others hearing themselves when your speakers' sound gets into your mic. Changes right away, even mid-call.");
+                #[cfg(windows)]
+                switch_row(ui, &mut s.game_overlay, "Game Overlay",
+                    "While you're in a call and a game fills the screen, shows who's in the call and who's talking in its top-left corner. Works with borderless and windowed fullscreen, not exclusive fullscreen.");
                 field_label(ui, "PEOPLE");
                 ui.label(RichText::new(format!("{} with a custom volume, {} muted. Right-click someone in a call to change it.",
                     s.volumes.len(), s.muted_users.len())).size(14.0).color(MUTED));
@@ -4162,6 +4205,30 @@ fn time_left(sent: u64, total: u64, elapsed: Duration) -> Option<f32> {
     (sent > 0 && secs >= 1.0).then(|| (total.saturating_sub(sent)) as f32 / (sent as f32 / secs))
 }
 
+/// The screen (left, top, right, bottom in pixels) that the window in front fills, when it's another program's:
+/// a game in fullscreen or borderless fullscreen. Not the desktop or taskbar, and not Dancord itself.
+#[cfg(windows)]
+fn fullscreen_game() -> Option<[i32; 4]> {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+    use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId};
+    unsafe {
+        let w = GetForegroundWindow();
+        if w.is_invalid() { return None; }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(w, Some(&mut pid));
+        if pid == std::process::id() { return None; }
+        let mut class = [0u16; 64];
+        let n = GetClassNameW(w, &mut class).max(0) as usize;
+        if matches!(String::from_utf16_lossy(&class[..n]).as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd") { return None; }
+        let mut r = Default::default();
+        GetWindowRect(w, &mut r).ok()?;
+        let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() { return None; }
+        let m = mi.rcMonitor;
+        (r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom).then_some([m.left, m.top, m.right, m.bottom])
+    }
+}
+
 /// Where a waiting file's preview lives in egui's image cache (ends in the file's name, so its format is known).
 fn staged_uri(p: &Path) -> String { format!("bytes://staged/{}", p.display()) }
 
@@ -4283,6 +4350,9 @@ fn draw_qr(ui: &mut egui::Ui, width: usize, dark: &[bool]) {
 }
 
 impl eframe::App for App {
+    /// See-through where nothing is drawn: only the game overlay leaves gaps (the main window's panels cover it all).
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] { [0.0; 4] }
+
     /// Touch, before the UI sees it: on Android a finger held still for half a second is a right-click (a long-press
     /// opens the same menus right-clicking does), and lifting it then clicks nothing; and a sideways sweep is
     /// remembered as a swipe for the phone layout to move between its screens.
@@ -4328,6 +4398,8 @@ impl eframe::App for App {
         while let Ok(ev) = self.rx.try_recv() { self.handle(ev); }
         self.images.evict(ctx);
         self.uploads.retain(|u| !u.done.load(Ordering::Relaxed));
+        #[cfg(windows)]
+        self.game_overlay(ctx);
         if self.video.as_ref().is_some_and(|v| v.done.load(Ordering::Relaxed)) {
             self.video = None;
             self.set_video_fullscreen(false);

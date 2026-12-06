@@ -41,6 +41,7 @@ pub struct Settings {
     pub output_volume: f32, // 0.0–2.0, everyone in calls
     pub stream_volume: f32, // 0.0–2.0, the sound of streams we watch
     pub echo_cancellation: bool, // take the speakers' echo out of the mic (on by default, as in Discord)
+    pub game_overlay: bool, // who's in the call, over a fullscreen game (on by default, as in Discord)
     pub close_to_tray: bool, // the window's X keeps Dancord running in the tray (on by default)
     pub window: WindowState,
 }
@@ -50,7 +51,7 @@ impl Default for Settings {
         Settings { message_logger: false, view_icons: false, show_me_your_name: false, fake_nitro: false, clear_urls: false,
             platform_indicators: false, silent_typing: false, zoom: 1.0, compact: false, time_24h: true, flash: true,
             muted: Vec::new(), mic: String::new(), speakers: String::new(), mic_gate: 0.012, volumes: HashMap::new(),
-            muted_users: Vec::new(), input_volume: 1.0, output_volume: 1.0, stream_volume: 1.0, echo_cancellation: true, close_to_tray: true, message_sounds: true,
+            muted_users: Vec::new(), input_volume: 1.0, output_volume: 1.0, stream_volume: 1.0, echo_cancellation: true, game_overlay: true, close_to_tray: true, message_sounds: true,
             window: WindowState::default() }
     }
 }
@@ -70,7 +71,7 @@ pub const PLUGINS: [(&str, Flag, &str, &str); 7] = [
 
 /// Every on/off setting with its key in settings.json: the plugins plus these.
 fn flags() -> impl Iterator<Item = (&'static str, Flag)> {
-    const OTHER: [(&str, Flag); 6] = [("compact", |s| &mut s.compact), ("time_24h", |s| &mut s.time_24h), ("flash", |s| &mut s.flash), ("message_sounds", |s| &mut s.message_sounds),
+    const OTHER: [(&str, Flag); 7] = [("game_overlay", |s| &mut s.game_overlay), ("compact", |s| &mut s.compact), ("time_24h", |s| &mut s.time_24h), ("flash", |s| &mut s.flash), ("message_sounds", |s| &mut s.message_sounds),
         ("echo_cancellation", |s| &mut s.echo_cancellation), ("close_to_tray", |s| &mut s.close_to_tray)];
     PLUGINS.into_iter().map(|(key, field, _, _)| (key, field)).chain(OTHER)
 }
