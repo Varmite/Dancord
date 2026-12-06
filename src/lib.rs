@@ -213,6 +213,7 @@ struct App {
     qr_user: String,
     qr_stop: Arc<AtomicBool>,
     logo: egui::TextureHandle,
+    images: Arc<ImageCache>,
 }
 
 impl App {
@@ -220,6 +221,8 @@ impl App {
         apply_theme(&ctx);
         install_fonts(&ctx);
         egui_extras::install_image_loaders(&ctx); // fetches, decodes (PNG/JPEG/WebP/animated GIF) and caches image URLs
+        let images = Arc::new(ImageCache::default());
+        ctx.add_texture_loader(images.clone()); // tried first: evicts what isn't on screen, so RAM doesn't grow forever
         let (tx, rx) = channel();
         let token = std::env::var("DISCORD_TOKEN").ok()
             .or_else(|| std::fs::read_to_string(token_path()?).ok())
@@ -233,7 +236,7 @@ impl App {
             guilds: Vec::new(), guild: 0, channel: None, msgs: HashMap::new(), input: String::new(), picker: None, pins: None, invites: HashMap::new(), joining_invites: HashSet::new(), join_box: None, go_to: None, tray: None, rang: false, emoji_pick: 0, mention_pick: 0, gif_query: String::new(), gifs: Vec::new(), playing: None, video: None, video_volume: 1.0, video_prev_volume: 1.0, video_fullscreen: None, video_vol_drag: false, sounds: Default::default(), last_channel: HashMap::new(), unread: HashSet::new(), mentions: HashMap::new(), ctx_menu: None, paste_down: false, staged: HashMap::new(), too_big: false, msg_heights: HashMap::new(), invited: HashSet::new(), invite_box: None, server_settings: None,
             email: String::new(), password: String::new(), mfa_ticket: None, mfa_code: String::new(),
             qr: None, qr_user: String::new(), qr_stop: Arc::default(),
-            logo: ctx.load_texture("logo", egui::ColorImage::from_rgba_unmultiplied([128, 128], &logo::logo_rgba(128)), Default::default()) };
+            images, logo: ctx.load_texture("logo", egui::ColorImage::from_rgba_unmultiplied([128, 128], &logo::logo_rgba(128)), Default::default()) };
         ctx.set_zoom_factor(app.settings.zoom);
         match token {
             Some(t) => {
@@ -4005,6 +4008,70 @@ fn previewable(p: &Path) -> bool {
     matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp") && std::fs::metadata(p).is_ok_and(|m| m.len() < 25_000_000)
 }
 
+/// egui's default texture cache keeps every image ever shown, plus its downloaded bytes and decoded pixels, forever:
+/// hours of scrolling chats and GIFs grew Dancord past 2 GB. This one keeps only the GPU texture, and drops it
+/// (and any animation's frames) once the image hasn't been drawn for a minute; showing it again re-fetches it.
+#[derive(Default)]
+struct ImageCache(egui::mutex::Mutex<HashMap<(String, egui::TextureOptions), (egui::load::SizedTexture, egui::TextureHandle, std::time::Instant)>>);
+
+impl ImageCache {
+    const KEEP: Duration = Duration::from_secs(60);
+
+    /// Drops textures not drawn for KEEP. Not in `end_pass`: egui calls that with the Context locked.
+    fn evict(&self, ctx: &egui::Context) {
+        let mut cache = self.0.lock();
+        let mut gone: Vec<String> = Vec::new();
+        cache.retain(|(u, _), (_, _, used)| used.elapsed() < Self::KEEP || { gone.push(u.clone()); false });
+        // an animation is downloaded and decoded once for all its frames: free that when none of its frames is left
+        let bases: HashSet<&str> = gone.iter().map(|u| animation_base(u)).collect();
+        let free: Vec<&str> = bases.into_iter().filter(|b| cache.keys().all(|(u, _)| animation_base(u) != *b)).collect();
+        drop(cache);
+        for b in free { forget_source(ctx, b); }
+    }
+}
+
+/// The whole image an animation frame's URI ("url#3") belongs to.
+fn animation_base(uri: &str) -> &str {
+    egui::decode_animated_image_uri(uri).map_or(uri, |(base, _)| base)
+}
+
+/// Forgets a URI's downloaded bytes and decoded pixels (not its texture).
+fn forget_source(ctx: &egui::Context, uri: &str) {
+    let loaders = ctx.loaders();
+    egui::load::BytesLoader::forget(&*loaders.include, uri);
+    for l in loaders.bytes.lock().iter() { l.forget(uri); }
+    for l in loaders.image.lock().iter() { l.forget(uri); }
+}
+
+impl egui::load::TextureLoader for ImageCache {
+    fn id(&self) -> &str { "dancord::ImageCache" }
+
+    fn load(&self, ctx: &egui::Context, uri: &str, options: egui::TextureOptions, size: egui::SizeHint) -> egui::load::TextureLoadResult {
+        let key = (uri.to_owned(), options);
+        if let Some((tex, _, used)) = self.0.lock().get_mut(&key) {
+            *used = std::time::Instant::now();
+            return Ok(egui::load::TexturePoll::Ready { texture: *tex });
+        }
+        match ctx.try_load_image(uri, size)? {
+            egui::load::ImagePoll::Pending { size } => Ok(egui::load::TexturePoll::Pending { size }),
+            egui::load::ImagePoll::Ready { image } => {
+                let source_size = image.source_size;
+                let handle = ctx.load_texture(uri, image, options);
+                let tex = egui::load::SizedTexture::new(handle.id(), source_size);
+                self.0.lock().insert(key, (tex, handle, std::time::Instant::now()));
+                if animation_base(uri) == uri { forget_source(ctx, uri); } // still frames' bytes and pixels are now on the GPU
+                Ok(egui::load::TexturePoll::Ready { texture: tex })
+            }
+        }
+    }
+
+    fn forget(&self, uri: &str) { self.0.lock().retain(|(u, _), _| u != uri); }
+
+    fn forget_all(&self) { self.0.lock().clear(); }
+
+    fn byte_size(&self) -> usize { self.0.lock().values().map(|(_, h, _)| h.byte_size()).sum() }
+}
+
 /// Where a waiting file's preview lives in egui's image cache (ends in the file's name, so its format is known).
 fn staged_uri(p: &Path) -> String { format!("bytes://staged/{}", p.display()) }
 
@@ -4169,6 +4236,7 @@ impl eframe::App for App {
     /// Runs even while the window is closed to the tray (`ui` doesn't): Discord's events, ringing, the tray's requests.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         while let Ok(ev) = self.rx.try_recv() { self.handle(ev); }
+        self.images.evict(ctx);
         if self.video.as_ref().is_some_and(|v| v.done.load(Ordering::Relaxed)) {
             self.video = None;
             self.set_video_fullscreen(false);
@@ -4378,6 +4446,20 @@ pub fn main() -> eframe::Result {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_cache_drops_what_is_not_drawn() {
+        let ctx = egui::Context::default();
+        let cache = ImageCache::default();
+        let old = std::time::Instant::now() - Duration::from_secs(61);
+        for (uri, used) in [("https://x/a.gif#3", old), ("https://x/b.png", old), ("https://x/c.png", std::time::Instant::now())] {
+            let h = ctx.load_texture(uri, egui::ColorImage::filled([1, 1], Color32::BLACK), Default::default());
+            cache.0.lock().insert((uri.into(), Default::default()), (egui::load::SizedTexture::new(h.id(), Vec2::splat(1.0)), h, used));
+        }
+        cache.evict(&ctx);
+        assert_eq!(cache.0.lock().keys().map(|(u, _)| u.as_str()).collect::<Vec<_>>(), ["https://x/c.png"]);
+        assert_eq!(animation_base("https://x/a.gif#3"), "https://x/a.gif");
+    }
 
     #[test]
     fn formats_times() {
