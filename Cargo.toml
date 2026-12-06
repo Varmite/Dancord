@@ -23,7 +23,7 @@ openh264 = "0.9.10" # H.264 for screen sharing (Cisco's C library, compiled in)
 opus-pure = "0.2.5"
 qrcode = { version = "0.15.0", default-features = false }
 rand = "0.10.4"
-rodio = { version = "0.23.0", default-features = false, features = ["playback", "recording", "experimental"] } # recording: microphone for calls; experimental: picking the speakers
+rodio = { version = "0.23.0", default-features = false, features = ["playback", "recording", "experimental", "symphonia-all"] } # recording: microphone for calls; experimental: picking the speakers; symphonia-all: audio attachments (MP3, FLAC, WAV, AAC/M4A, ALAC, Vorbis, AIFF, CAF, MKV…)
 rsa = "0.10.0"
 sonora = "0.3.0" # WebRTC audio processing in pure Rust: echo cancellation (AEC3) for calls
 serde_json = "1.0.154"

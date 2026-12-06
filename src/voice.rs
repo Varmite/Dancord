@@ -1,4 +1,5 @@
-//! Voice messages: download the Ogg/Opus file, decode it in pure Rust, play it on the default output.
+//! Voice messages and audio attachments: download the file, decode it in pure Rust (Ogg/Opus here; MP3, FLAC,
+//! WAV, AAC/M4A, ALAC, Vorbis, AIFF, CAF and MKV through rodio's Symphonia), play it on the default output.
 
 use crate::discord::Ev;
 use eframe::egui::Context;
@@ -15,14 +16,15 @@ pub struct Playing {
     pub url: String,
     pub done: Arc<AtomicBool>,
     pub pos_ms: Arc<AtomicU64>,
+    pub len_ms: Arc<AtomicU64>, // 0 until the file is downloaded and its length known
 }
 
 pub fn play(url: String, tx: Sender<Ev>, ctx: Context) -> Playing {
-    let p = Playing { url: url.clone(), done: Arc::default(), pos_ms: Arc::default() };
-    let (done, pos) = (p.done.clone(), p.pos_ms.clone());
+    let p = Playing { url: url.clone(), done: Arc::default(), pos_ms: Arc::default(), len_ms: Arc::default() };
+    let (done, pos, len) = (p.done.clone(), p.pos_ms.clone(), p.len_ms.clone());
     std::thread::spawn(move || {
-        if let Err(e) = run(&url, &done, &pos, &ctx) {
-            let _ = tx.send(Ev::Status(format!("Voice message: {e}")));
+        if let Err(e) = run(&url, &done, &pos, &len, &ctx) {
+            let _ = tx.send(Ev::Status(format!("Audio: {e}")));
         }
         done.store(true, Ordering::Relaxed);
         ctx.request_repaint();
@@ -30,19 +32,36 @@ pub fn play(url: String, tx: Sender<Ev>, ctx: Context) -> Playing {
     p
 }
 
-fn run(url: &str, done: &AtomicBool, pos: &AtomicU64, ctx: &Context) -> Result<(), Box<dyn Error>> {
-    let bytes = ureq::get(url).call()?.body_mut().with_config().limit(25 << 20).read_to_vec()?;
-    let (channels, pcm) = decode(&bytes)?;
+fn run(url: &str, done: &AtomicBool, pos: &AtomicU64, len: &AtomicU64, ctx: &Context) -> Result<(), Box<dyn Error>> {
+    let bytes = ureq::get(url).call()?.body_mut().with_config().limit(512 << 20).read_to_vec()?; // Nitro uploads go to 500 MB
+    if done.load(Ordering::Relaxed) { return Ok(()); } // stopped while downloading
     let mut sink = rodio::DeviceSinkBuilder::open_default_sink()?;
     sink.log_on_drop(false);
     let player = rodio::Player::connect_new(sink.mixer());
-    player.append(rodio::buffer::SamplesBuffer::new(NonZero::new(channels).ok_or("no channels")?, NonZero::new(48_000).unwrap(), pcm));
+    if is_ogg_opus(&bytes) { // Symphonia has no Opus decoder
+        let (channels, pcm) = decode(&bytes)?;
+        len.store((pcm.len() / channels.max(1) as usize / 48) as u64, Ordering::Relaxed);
+        player.append(rodio::buffer::SamplesBuffer::new(NonZero::new(channels).ok_or("no channels")?, NonZero::new(48_000).unwrap(), pcm));
+    } else {
+        let n = bytes.len() as u64;
+        let mut b = rodio::Decoder::builder().with_data(std::io::Cursor::new(bytes)).with_byte_len(n).with_seekable(true);
+        let ext = url.split(['?', '#']).next().unwrap_or("").rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
+        if let Some(ext) = ext.filter(|e| e.len() <= 5) { b = b.with_hint(&ext); }
+        let source = b.build().map_err(|e| format!("can't play this file ({e})"))?;
+        len.store(rodio::Source::total_duration(&source).map_or(0, |d| d.as_millis() as u64), Ordering::Relaxed);
+        player.append(source);
+    }
     while !player.empty() && !done.load(Ordering::Relaxed) {
         pos.store(player.get_pos().as_millis() as u64, Ordering::Relaxed);
         ctx.request_repaint(); // moves the progress bar
         std::thread::sleep(Duration::from_millis(50));
     }
     Ok(())
+}
+
+/// An Ogg file whose first stream is Opus (its first page carries the "OpusHead" packet).
+fn is_ogg_opus(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"OggS") && bytes.get(28..36) == Some(b"OpusHead")
 }
 
 /// Ogg/Opus bytes to interleaved 48 kHz samples.
@@ -68,6 +87,22 @@ mod tests {
     use opus_pure::{Application, MAX_PACKET_BYTES, OggOpusWriter, OpusEncoder, OpusHead};
 
     #[test]
+    fn decodes_other_formats() { // a 1 s 8 kHz mono WAV, through the same Symphonia path as MP3/FLAC/M4A
+        let pcm: Vec<u8> = (0..8000).flat_map(|i| (((i as f32 * 0.3).sin() * 8000.0) as i16).to_le_bytes()).collect();
+        let mut wav = b"RIFF".to_vec();
+        wav.extend((36 + pcm.len() as u32).to_le_bytes());
+        wav.extend(b"WAVEfmt ");
+        for v in [16u32, 1 | 1 << 16, 8000, 16000, 2 | 16 << 16] { wav.extend(v.to_le_bytes()); } // PCM, mono, 8 kHz, 16-bit
+        wav.extend(b"data");
+        wav.extend((pcm.len() as u32).to_le_bytes());
+        wav.extend(pcm);
+        assert!(!is_ogg_opus(&wav));
+        let n = wav.len() as u64;
+        let src = rodio::Decoder::builder().with_data(std::io::Cursor::new(wav)).with_byte_len(n).with_seekable(true).with_hint("wav").build().unwrap();
+        assert_eq!(rodio::Source::total_duration(&src).map(|d| d.as_millis()), Some(1000));
+    }
+
+    #[test]
     fn decodes_ogg_opus() {
         let mut enc = OpusEncoder::new(48_000, 1, Application::Voip).unwrap();
         let mut w = OggOpusWriter::new(Vec::new(), OpusHead::for_encoder(&enc, 48_000)).unwrap();
@@ -77,7 +112,9 @@ mod tests {
             let n = enc.encode(frame, 960, &mut packet).unwrap();
             w.write_packet(&packet[..n]).unwrap();
         }
-        let (channels, pcm) = decode(&w.finish().unwrap()).unwrap();
+        let file = w.finish().unwrap();
+        assert!(is_ogg_opus(&file) && !is_ogg_opus(b"ID3 an mp3"));
+        let (channels, pcm) = decode(&file).unwrap();
         assert_eq!(channels, 1);
         assert!(pcm.len() > 45_000 && pcm.len() <= 48_000, "{} samples", pcm.len()); // ~1 s, minus the encoder delay
         assert!(pcm.iter().any(|s| s.abs() > 0.2)); // the tone survived

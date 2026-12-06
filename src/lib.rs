@@ -187,6 +187,7 @@ struct App {
     gif_query: String,
     gifs: Vec<discord::Gif>,
     playing: Option<voice::Playing>,
+    uploads: Vec<discord::Upload>, // files being sent, for their progress bars
     video: Option<video::Video>, // the one video playing in place
     video_volume: f32,           // remembered volume for inline/fullscreen video playback (0.0–1.0)
     video_prev_volume: f32,      // volume before muting
@@ -233,7 +234,7 @@ impl App {
             ring_on_join: false, call: None, incoming: None, voice_flags: HashMap::new(), sharing: None, watching: None, pending_watch: None,
             stream_frame: Arc::default(), stream_tex: None, reply_to: None, editing: None, typing: HashMap::new(),
             typing_sent: std::time::Instant::now() - Duration::from_secs(60), history_done: Default::default(), scrolled_back: HashSet::new(), loading_older: None, menu: None, profile: None, settings_tab: 0, devices: None, zoom_draft: None, dm_filter: String::new(),
-            guilds: Vec::new(), guild: 0, channel: None, msgs: HashMap::new(), input: String::new(), picker: None, pins: None, invites: HashMap::new(), joining_invites: HashSet::new(), join_box: None, go_to: None, tray: None, rang: false, emoji_pick: 0, mention_pick: 0, gif_query: String::new(), gifs: Vec::new(), playing: None, video: None, video_volume: 1.0, video_prev_volume: 1.0, video_fullscreen: None, video_vol_drag: false, sounds: Default::default(), last_channel: HashMap::new(), unread: HashSet::new(), mentions: HashMap::new(), ctx_menu: None, paste_down: false, staged: HashMap::new(), too_big: false, msg_heights: HashMap::new(), invited: HashSet::new(), invite_box: None, server_settings: None,
+            guilds: Vec::new(), guild: 0, channel: None, msgs: HashMap::new(), input: String::new(), picker: None, pins: None, invites: HashMap::new(), joining_invites: HashSet::new(), join_box: None, go_to: None, tray: None, rang: false, emoji_pick: 0, mention_pick: 0, gif_query: String::new(), gifs: Vec::new(), playing: None, uploads: Vec::new(), video: None, video_volume: 1.0, video_prev_volume: 1.0, video_fullscreen: None, video_vol_drag: false, sounds: Default::default(), last_channel: HashMap::new(), unread: HashSet::new(), mentions: HashMap::new(), ctx_menu: None, paste_down: false, staged: HashMap::new(), too_big: false, msg_heights: HashMap::new(), invited: HashSet::new(), invite_box: None, server_settings: None,
             email: String::new(), password: String::new(), mfa_ticket: None, mfa_code: String::new(),
             qr: None, qr_user: String::new(), qr_stop: Arc::default(),
             images, logo: ctx.load_texture("logo", egui::ColorImage::from_rgba_unmultiplied([128, 128], &logo::logo_rgba(128)), Default::default()) };
@@ -1670,6 +1671,7 @@ impl App {
                 }
                 if let (Some(i), Some((at, list))) = (chosen, &suggest) { complete_emoji(&mut self.input, &mut self.emoji_pick, ui.ctx(), *at, &list[i].insert); } // before the box draws
                 let mut unstage = None;
+                for u in self.uploads.iter().filter(|u| u.channel == ch) { upload_bar(ui, u); }
                 let composer = Frame::new().fill(INPUT).stroke(Stroke::new(1.0, CARD_EDGE)).corner_radius(8).inner_margin(Margin::symmetric(14, 15)).show(ui, |ui| ui.vertical(|ui| {
                     // files waiting to go with the next message, as Discord shows them: a card each, ✕ to take one off
                     if let Some(list) = self.staged.get(&ch).filter(|l| !l.is_empty()) {
@@ -1727,7 +1729,7 @@ impl App {
                             if !text.trim().is_empty() { discord::edit_message(token, ch.clone(), msg, text, tx, ctx); }
                         } else if let Some(staged) = self.staged.remove(&ch).filter(|l| !l.is_empty()) {
                             for p in &staged { ui.ctx().forget_image(&staged_uri(p)); }
-                            discord::upload(token, ch.clone(), text, staged, self.reply_to.take().map(|r| r.0), tx, ctx);
+                            self.uploads.push(discord::upload(token, ch.clone(), text, staged, self.reply_to.take().map(|r| r.0), tx, ctx));
                         } else if !text.trim().is_empty() {
                             discord::send_message(token, ch.clone(), text, self.reply_to.take().map(|r| r.0), tx, ctx);
                         }
@@ -3885,6 +3887,41 @@ fn media_ui(ui: &mut egui::Ui, media: &Media, playing: Option<&voice::Playing>, 
                 });
             }));
         }
+        Media::Audio { name, url, size } => { // a file card with a player, like Discord's
+            let me = playing.filter(|p| &p.url == url);
+            let (pos, len) = me.map_or((0.0, 0.0), |p| (p.pos_ms.load(Ordering::Relaxed) as f32 / 1000.0, p.len_ms.load(Ordering::Relaxed) as f32 / 1000.0));
+            let mut clicked = false;
+            Frame::new().fill(INPUT).corner_radius(8).inner_margin(12).stroke(Stroke::new(1.0, CARD_EDGE)).show(ui, |ui| ui.vertical(|ui| {
+                ui.set_width(360.0);
+                ui.horizontal(|ui| {
+                    if let Some(png) = discord::twemoji("🎵") { ui.add(twemoji_image("🎵", png).fit_to_exact_size(Vec2::splat(26.0))); }
+                    ui.vertical(|ui| {
+                        ui.hyperlink_to(RichText::new(if name.is_empty() { "audio" } else { name.as_str() }).strong(), url).on_hover_text("Download");
+                        ui.label(RichText::new(fmt_size(*size)).small().color(MUTED));
+                    });
+                });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let (r, resp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+                    let (c, p) = (r.center(), ui.painter());
+                    p.circle_filled(c, 14.0, ACCENT);
+                    if me.is_some() {
+                        for dx in [-3.5, 3.5] { p.rect_filled(Rect::from_center_size(c + vec2(dx, 0.0), vec2(3.5, 11.0)), 1.0, Color32::WHITE); }
+                    } else {
+                        p.add(egui::Shape::convex_polygon(vec![c + vec2(-3.5, -6.0), c + vec2(6.5, 0.0), c + vec2(-3.5, 6.0)], Color32::WHITE, Stroke::NONE));
+                    }
+                    clicked = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(if me.is_some() { "Stop" } else { "Play" }).clicked();
+                    let time = match (me.is_some(), len > 0.0) {
+                        (true, true) => format!("{} / {}", fmt_secs(pos), fmt_secs(len)),
+                        (true, false) => "Loading…".to_owned(),
+                        _ => String::new(),
+                    };
+                    ui.add(egui::ProgressBar::new(if len > 0.0 { (pos / len).min(1.0) } else { 0.0 }).desired_width(240.0).desired_height(6.0).fill(ACCENT));
+                    ui.label(RichText::new(time).small().color(MUTED));
+                });
+            }));
+            if clicked { return Some(Action::Voice(url.clone())); }
+        }
         Media::Embed { site, author, title, url, desc, color, thumb, big } => { // link preview card with a coloured edge, laid out like Discord's
             let edge = color.map_or(Color32::from_rgb(0x4c, 0x4c, 0x54), |c| Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8));
             let mut act = None;
@@ -4072,6 +4109,23 @@ impl egui::load::TextureLoader for ImageCache {
     fn byte_size(&self) -> usize { self.0.lock().values().map(|(_, h, _)| h.byte_size()).sum() }
 }
 
+/// "Uploading · 3.4 MB of 12.0 MB · about 20 s left", over a bar that fills as it goes.
+fn upload_bar(ui: &mut egui::Ui, u: &discord::Upload) {
+    let sent = u.sent.load(Ordering::Relaxed).min(u.total);
+    let frac = if u.total > 0 { sent as f32 / u.total as f32 } else { 0.0 };
+    let left = time_left(sent, u.total, u.started.elapsed()).map_or("working out time left…".to_owned(), |s| format!("about {} left", fmt_secs(s)));
+    let text = if sent >= u.total { "Sending message…".to_owned() } else { format!("Uploading · {} of {} ({:.0}%) · {left}", fmt_size(sent), fmt_size(u.total), frac * 100.0) };
+    ui.label(RichText::new(text).size(13.0).color(CHANNEL));
+    ui.add(egui::ProgressBar::new(frac).desired_height(6.0).fill(ACCENT));
+    ui.add_space(6.0);
+}
+
+/// Seconds an upload still needs at the speed it has averaged so far; None until there's enough to tell.
+fn time_left(sent: u64, total: u64, elapsed: Duration) -> Option<f32> {
+    let secs = elapsed.as_secs_f32();
+    (sent > 0 && secs >= 1.0).then(|| (total.saturating_sub(sent)) as f32 / (sent as f32 / secs))
+}
+
 /// Where a waiting file's preview lives in egui's image cache (ends in the file's name, so its format is known).
 fn staged_uri(p: &Path) -> String { format!("bytes://staged/{}", p.display()) }
 
@@ -4237,6 +4291,7 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         while let Ok(ev) = self.rx.try_recv() { self.handle(ev); }
         self.images.evict(ctx);
+        self.uploads.retain(|u| !u.done.load(Ordering::Relaxed));
         if self.video.as_ref().is_some_and(|v| v.done.load(Ordering::Relaxed)) {
             self.video = None;
             self.set_video_fullscreen(false);
@@ -4446,6 +4501,13 @@ pub fn main() -> eframe::Result {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upload_time_left() {
+        assert_eq!(time_left(0, 100, Duration::from_secs(5)), None); // nothing sent yet
+        assert_eq!(time_left(10, 100, Duration::from_millis(500)), None); // too early to tell
+        assert_eq!(time_left(25, 100, Duration::from_secs(5)), Some(15.0)); // 5 B/s, 75 B to go
+    }
 
     #[test]
     fn image_cache_drops_what_is_not_drawn() {

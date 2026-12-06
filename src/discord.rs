@@ -4,6 +4,8 @@ use eframe::egui::Context;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::ErrorKind;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 use tungstenite::{Message, stream::MaybeTlsStream};
@@ -112,6 +114,7 @@ pub enum Media {
     Video { thumb: String, src: String, w: f32, h: f32, link: String }, // src: the MP4 to play in place; empty: open link (YouTube & co.)
     Voice { url: String, secs: f32, wave: Vec<u8> },
     File { name: String, url: String, size: u64 },
+    Audio { name: String, url: String, size: u64 }, // a music/sound file, played in place
     // link previews: `thumb` is the small picture top-right, `big` the large image or video under the text
     Embed { site: String, author: String, title: String, url: String, desc: String, color: Option<u32>, thumb: String, big: Option<Box<Media>> },
 }
@@ -279,6 +282,12 @@ fn sized(proxy_url: &str, w: f32, h: f32) -> String {
     with_query(proxy_url, &format!("width={}&height={}", (dw * 2.0) as u32, (dh * 2.0) as u32)) // 2× for high-DPI screens
 }
 
+/// Audio files Discord gave no audio/* type for (it often has none for .opus, .flac, .m4a...).
+fn is_audio_name(name: &str) -> bool {
+    let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
+    matches!(ext.as_str(), "mp3" | "wav" | "flac" | "ogg" | "oga" | "opus" | "m4a" | "aac" | "alac" | "aif" | "aiff" | "caf" | "mka" | "mp2" | "mp1" | "wave")
+}
+
 fn parse_attachment(a: &Value) -> Media {
     let (url, proxy, kind) = (s(&a["url"]), s(&a["proxy_url"]), s(&a["content_type"]));
     let (w, h) = dims(a);
@@ -291,6 +300,8 @@ fn parse_attachment(a: &Value) -> Media {
         Some("image") if kind == "image/gif" => Media::Image { url: proxy.clone(), full: proxy, w, h, link: url }, // resizing would drop the animation
         Some("image") => Media::Image { url: sized(&proxy, w, h), full: proxy, w, h, link: url },
         Some("video") => Media::Video { thumb: with_query(&proxy, "format=jpeg"), src: url.clone(), w, h, link: url }, // the proxy serves a frame
+        Some("audio") => Media::Audio { name: s(&a["filename"]), url, size: a["size"].as_u64().unwrap_or(0) },
+        _ if is_audio_name(&s(&a["filename"])) => Media::Audio { name: s(&a["filename"]), url, size: a["size"].as_u64().unwrap_or(0) },
         _ => Media::File { name: s(&a["filename"]), url, size: a["size"].as_u64().unwrap_or(0) },
     }
 }
@@ -1078,7 +1089,31 @@ pub fn typing(token: String, channel: String, tx: Sender<Ev>, ctx: Context) {
 /// Uploads files (with optional text) as one message, the way Discord's own client does: each file goes
 /// straight to Discord's storage first, then the message names them. (A multipart POST to /messages is
 /// refused with 413 past a few MB, while this goes up to the account's own limit.)
-pub fn upload(token: String, channel: String, content: String, files: Vec<std::path::PathBuf>, reply_to: Option<String>, tx: Sender<Ev>, ctx: Context) {
+/// An upload in progress, for the progress bar: bytes sent of `total`; `done` once it finished or failed.
+pub struct Upload {
+    pub channel: String,
+    pub total: u64,
+    pub sent: Arc<AtomicU64>,
+    pub done: Arc<AtomicBool>,
+    pub started: std::time::Instant,
+}
+
+/// A file being read for upload: counts what has been sent, and repaints the progress bar at most 10 times a second.
+struct Counted { file: std::fs::File, sent: Arc<AtomicU64>, ctx: Context, painted: std::time::Instant }
+
+impl std::io::Read for Counted {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.file.read(buf)?;
+        self.sent.fetch_add(n as u64, Ordering::Relaxed);
+        if self.painted.elapsed() > Duration::from_millis(100) { self.painted = std::time::Instant::now(); self.ctx.request_repaint(); }
+        Ok(n)
+    }
+}
+
+pub fn upload(token: String, channel: String, content: String, files: Vec<std::path::PathBuf>, reply_to: Option<String>, tx: Sender<Ev>, ctx: Context) -> Upload {
+    let total = files.iter().filter_map(|f| std::fs::metadata(f).ok()).map(|m| m.len()).sum();
+    let up = Upload { channel: channel.clone(), total, sent: Arc::default(), done: Arc::default(), started: std::time::Instant::now() };
+    let (sent, done) = (up.sent.clone(), up.done.clone());
     std::thread::spawn(move || {
         let r = (|| -> Result<(), String> {
             let name = |f: &std::path::PathBuf| f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -1092,16 +1127,22 @@ pub fn upload(token: String, channel: String, content: String, files: Vec<std::p
             for (i, f) in files.iter().enumerate() {
                 let slot = slots["attachments"].as_array().and_then(|a| a.iter().find(|a| a["id"].as_u64() == Some(i as u64) || a["id"].as_str() == Some(&i.to_string())))
                     .ok_or("Discord gave no upload slot")?;
-                let data = std::fs::read(f).map_err(|e| format!("{}: {e}", name(f)))?;
-                discord_json(ureq::put(s(&slot["upload_url"])).config().http_status_as_error(false).build().send(&data[..])).map_err(|e| format!("{}: {e}", name(f)))?;
+                let file = std::fs::File::open(f).map_err(|e| format!("{}: {e}", name(f)))?;
+                let body = Counted { file, sent: sent.clone(), ctx: ctx.clone(), painted: std::time::Instant::now() };
+                // streamed, not read whole into memory; Content-Length because the storage server wants the size up front
+                discord_json(ureq::put(s(&slot["upload_url"])).header("Content-Length", sizes[i].to_string()).config().http_status_as_error(false).build()
+                    .send(ureq::SendBody::from_owned_reader(body))).map_err(|e| format!("{}: {e}", name(f)))?;
                 attachments.push(json!({"id": i.to_string(), "filename": name(f), "uploaded_filename": s(&slot["upload_filename"])}));
             }
             discord_json(ureq::post(format!("{API}/channels/{channel}/messages")).header("Authorization", &token)
                 .config().http_status_as_error(false).build().send_json(json!({"content": content, "attachments": attachments, "message_reference": reply_to.map(|id| json!({"message_id": id}))})))?;
             Ok(())
         })();
-        if let Err(error) = r { let _ = tx.send(Ev::UploadFailed { channel, content, files, error }); ctx.request_repaint(); }
+        done.store(true, Ordering::Relaxed);
+        if let Err(error) = r { let _ = tx.send(Ev::UploadFailed { channel, content, files, error }); }
+        ctx.request_repaint();
     });
+    up
 }
 
 /// What an upload over the account's size limit fails with (the app shows a pop-up for it).
@@ -1387,6 +1428,8 @@ mod tests {
             "timestamp": "2026-01-01T00:00:00+00:00", "attachments": [{"filename": "f.png", "url": "http://x"}]}));
         assert_eq!((m.author.as_str(), m.content.as_str(), m.media.len()), ("u", "hi", 1));
         assert!(matches!(&m.media[0], Media::File { name, .. } if name == "f.png")); // no content_type: plain file
+        assert!(matches!(parse_attachment(&json!({"content_type": "audio/mpeg", "url": "u", "filename": "a.mp3"})), Media::Audio { .. }));
+        assert!(matches!(parse_attachment(&json!({"url": "u", "filename": "song.FLAC"})), Media::Audio { .. })); // no content_type, audio name
         assert!(m.when > 0 && m.dm);
 
         assert_eq!(avatar_url(&json!({"id": "80351110224678912", "avatar": "abc"})),
