@@ -20,6 +20,7 @@ pub struct Guild {
     pub icon: String, // CDN URL, empty if the server has none
     pub channels: Vec<Channel>,
     pub emojis: Vec<Emoji>,
+    pub stickers: Vec<Sticker>,
     pub roles: HashMap<String, (String, Option<u32>)>, // role id -> (name, colour): the member list's group headers and name colours
     pub owner: String, // the owner's user id: a crown by their name in the member list
 }
@@ -36,11 +37,18 @@ pub struct Channel {
 }
 
 pub struct Emoji {
+    pub id: String,
     pub name: String,
     pub code: String, // what goes in a message: <:name:id> or <a:name:id>
     pub url: String,
-    pub link: String, // FakeNitro: the emoji as an image link, for where it can't be used
     pub animated: bool,
+}
+
+pub struct Sticker {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    pub link: String, // FakeNitro: the sticker as an image link, for where it can't be used
 }
 
 pub struct Msg {
@@ -224,9 +232,17 @@ fn parse_msg(v: &Value) -> Msg {
 fn parse_body(v: &Value) -> (String, Vec<Media>) {
     let mut content = s(&v["content"]);
     let mut media: Vec<Media> = v["attachments"].as_array().into_iter().flatten().map(parse_attachment).collect();
+    for st in v["sticker_items"].as_array().into_iter().flatten() {
+        if let Some(url) = sticker_url(&s(&st["id"]), st["format_type"].as_u64().unwrap_or(1)) {
+            media.push(Media::Image { full: url.clone(), link: url.clone(), url, w: 160.0, h: 160.0 });
+        }
+    }
     for e in v["embeds"].as_array().into_iter().flatten() {
+        let e_url = s(&e["url"]);
+        // FakeNitro emoji links render inline via `segments()`, so drop Discord's duplicate image embed.
+        if e["type"].as_str() == Some("image") && fake_emoji_url(&e_url).is_some() && content.contains(&e_url) { continue; }
         if let Some(m) = parse_embed(e) {
-            if matches!(e["type"].as_str(), Some("gifv" | "image")) && content.trim() == s(&e["url"]) { content.clear(); } // the link is the picture
+            if matches!(e["type"].as_str(), Some("gifv" | "image")) && content.trim() == e_url { content.clear(); } // the link is the picture
             media.push(m);
         }
     }
@@ -284,7 +300,11 @@ fn parse_embed(e: &Value) -> Option<Media> {
     let thumb = &e["thumbnail"];
     let (w, h) = dims(if e["video"].is_object() { &e["video"] } else { thumb });
     match e["type"].as_str()? {
-        "image" => Some(Media::Image { url: sized(&s(&thumb["proxy_url"]), w, h), full: s(&thumb["proxy_url"]), w, h, link }),
+        "image" => {
+            let proxy = s(&thumb["proxy_url"]);
+            let url = if link.contains(".gif") || proxy.contains(".gif") { proxy.clone() } else { sized(&proxy, w, h) };
+            Some(Media::Image { url, full: proxy, w, h, link })
+        }
         "gifv" => Some(match gif_of(&s(&e["video"]["url"])) {
             Some(url) => Media::Image { full: url.clone(), url, w, h, link },
             None => Media::Video { thumb: s(&thumb["proxy_url"]), src: s(&e["video"]["url"]), w, h, link },
@@ -319,6 +339,77 @@ fn emoji_url(id: &str, animated: bool) -> String {
     format!("https://cdn.discordapp.com/emojis/{id}.{}?size=48", if animated { "gif" } else { "png" })
 }
 
+fn emoji_link(id: &str, name: &str, animated: bool) -> String {
+    format!("https://cdn.discordapp.com/emojis/{id}.{}?size=48&name={name}", if animated { "gif" } else { "webp" })
+}
+
+/// Sticker CDN image URL; returns None for Lottie (format_type == 3).
+// shortcut: Lottie vector stickers (format_type 3) are skipped; add a Lottie renderer if needed.
+fn sticker_url(id: &str, format_type: u64) -> Option<String> {
+    if id.is_empty() || format_type == 3 { return None; }
+    let ext = if format_type == 4 { "gif" } else { "png" };
+    Some(format!("https://media.discordapp.net/stickers/{id}.{ext}?size=160"))
+}
+
+/// Recognises a FakeNitro emoji CDN URL and returns `(name, render_url)`.
+fn fake_emoji_url(url: &str) -> Option<(&str, String)> {
+    let rest = url.strip_prefix("https://cdn.discordapp.com/emojis/")
+        .or_else(|| url.strip_prefix("https://media.discordapp.net/emojis/"))?;
+    let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let (id, ext) = path.split_once('.')?;
+    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) || !matches!(ext, "png" | "webp" | "gif") { return None; }
+    let animated = ext == "gif" || query.split('&').any(|p| p == "animated=true");
+    let name = query.split('&').find_map(|p| p.strip_prefix("name=")).filter(|n| !n.is_empty()).unwrap_or("emoji");
+    Some((name, emoji_url(id, animated)))
+}
+
+fn custom_emoji_at(s: &str) -> Option<(usize, &str, &str, bool)> {
+    let (animated, body) = match s.strip_prefix("<a:") { Some(b) => (true, b), None => (false, s.strip_prefix("<:")?) };
+    let end = body.find('>')?;
+    let (name, id) = body[..end].split_once(':')?;
+    let ok = !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit());
+    ok.then(|| (s.len() - body.len() + end + 1, name, id, animated))
+}
+
+/// FakeNitro: replaces custom emoji codes (`<:name:id>`, `<a:name:id>`) that `usable(id, animated)` rejects
+/// with CDN image links — raw URL when the message is only emoji, or `[name](url)` inside a sentence.
+pub fn fake_nitro_rewrite(text: &str, usable: impl Fn(&str, bool) -> bool) -> String {
+    let has_other_text = text.split('`').enumerate().any(|(idx, part)| {
+        if idx % 2 == 1 { return !part.trim().is_empty(); }
+        let mut i = 0;
+        while i < part.len() {
+            if part.as_bytes()[i] == b'<' && let Some((len, _, _, _)) = custom_emoji_at(&part[i..]) { i += len; continue; }
+            let ch = part[i..].chars().next().unwrap();
+            if !ch.is_whitespace() { return true; }
+            i += ch.len_utf8();
+        }
+        false
+    });
+    text.split('`').enumerate().map(|(idx, part)| {
+        if idx % 2 == 1 { return part.to_owned(); }
+        let (mut out, mut i) = (String::with_capacity(part.len()), 0);
+        while let Some(off) = part[i..].find('<') {
+            let at = i + off;
+            out.push_str(&part[i..at]);
+            if let Some((len, name, id, animated)) = custom_emoji_at(&part[at..]) {
+                if usable(id, animated) {
+                    out.push_str(&part[at..at + len]);
+                } else {
+                    let link = emoji_link(id, name, animated);
+                    if has_other_text { out.push_str(&format!("[{name}]({link})")); } else { out.push_str(&link); }
+                }
+                i = at + len;
+            } else {
+                out.push('<');
+                i = at + 1;
+            }
+        }
+        out.push_str(&part[i..]);
+        out
+    }).collect::<Vec<_>>().join("`")
+}
+
 /// The Twemoji picture for one grapheme, if it's an emoji. Digits, ©, ™ and the like stay text.
 pub fn twemoji(g: &str) -> Option<&'static [u8]> {
     use twemoji_assets::png::PngTwemojiAsset;
@@ -342,20 +433,37 @@ fn push_text<'a>(out: &mut Vec<Seg<'a>>, t: &'a str) {
     if start < t.len() { out.push(Seg::Text(&t[start..])); }
 }
 
-/// Splits text into plain runs, custom emoji codes (`<:name:id>`, `<a:name:id>`) and Unicode emoji.
+/// Splits text into plain runs, custom emoji codes (`<:name:id>`, `<a:name:id>`), FakeNitro emoji links, and Unicode emoji.
 pub fn segments(text: &str) -> Vec<Seg<'_>> {
-    fn emoji_at(s: &str) -> Option<(usize, Seg<'_>)> {
-        let (animated, body) = match s.strip_prefix("<a:") { Some(b) => (true, b), None => (false, s.strip_prefix("<:")?) };
-        let end = body.find('>')?;
-        let (name, id) = body[..end].split_once(':')?;
-        let ok = !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-            && !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit());
-        ok.then(|| (s.len() - body.len() + end + 1, Seg::Emoji { name, url: emoji_url(id, animated) }))
+    fn match_at(s: &str) -> Option<(usize, Seg<'_>)> {
+        match s.as_bytes()[0] {
+            b'<' => custom_emoji_at(s).map(|(len, name, id, anim)| (len, Seg::Emoji { name, url: emoji_url(id, anim) })),
+            b'[' => {
+                let mid = s.find("](")?;
+                if s[1..mid].contains(['\n', ']']) { return None; }
+                let rest = &s[mid + 2..];
+                let end = rest.find(')')?;
+                let url = &rest[..end];
+                if url.chars().any(char::is_whitespace) { return None; }
+                let (name, render) = fake_emoji_url(url)?;
+                Some((mid + 2 + end + 1, Seg::Emoji { name, url: render }))
+            }
+            b'h' => {
+                let mut end = s.find(|c: char| c.is_whitespace() || matches!(c, ')' | '>' | ']')).unwrap_or(s.len());
+                while end > 0 && matches!(s.as_bytes()[end - 1], b'!' | b'.' | b',' | b';' | b':') { end -= 1; }
+                let (name, render) = fake_emoji_url(&s[..end])?;
+                Some((end, Seg::Emoji { name, url: render }))
+            }
+            _ => None,
+        }
     }
     let (mut out, mut pending, mut i) = (Vec::new(), 0, 0);
-    while let Some(off) = text[i..].find('<') {
+    while i < text.len() {
+        let rest = &text[i..];
+        let next = [rest.find('<'), rest.find('['), rest.find("https://")].into_iter().flatten().min();
+        let Some(off) = next else { break };
         let at = i + off;
-        match emoji_at(&text[at..]) {
+        match match_at(&text[at..]) {
             Some((len, seg)) => {
                 if pending < at { push_text(&mut out, &text[pending..at]); }
                 out.push(seg);
@@ -387,15 +495,20 @@ fn parse_guild(v: &Value) -> Option<Guild> {
     }).collect();
     let emojis = v["emojis"].as_array().into_iter().flatten().filter(|e| e["available"].as_bool() != Some(false)).map(|e| {
         let (name, id, animated) = (s(&e["name"]), s(&e["id"]), e["animated"].as_bool() == Some(true));
-        Emoji { code: format!("<{}:{name}:{id}>", if animated { "a" } else { "" }), url: emoji_url(&id, animated),
-            link: format!("https://cdn.discordapp.com/emojis/{id}.{}?size=48&name={name}", if animated { "gif" } else { "webp" }), name, animated }
+        Emoji { code: format!("<{}:{name}:{id}>", if animated { "a" } else { "" }), url: emoji_url(&id, animated), id, name, animated }
+    }).collect();
+    let stickers = v["stickers"].as_array().into_iter().flatten().filter(|st| st["available"].as_bool() != Some(false)).filter_map(|st| {
+        let (id, name) = (s(&st["id"]), s(&st["name"]));
+        let url = sticker_url(&id, st["format_type"].as_u64().unwrap_or(1))?;
+        let link = format!("{url}&name={name}");
+        Some(Sticker { id, name, url, link })
     }).collect();
     let icon = v["icon"].as_str().or(v["properties"]["icon"].as_str())
         .map_or(String::new(), |h| format!("https://cdn.discordapp.com/icons/{}/{h}.png?size=96", s(&v["id"])));
     let roles = v["roles"].as_array().into_iter().flatten()
         .map(|r| (s(&r["id"]), (s(&r["name"]), r["color"].as_u64().filter(|&c| c != 0).map(|c| c as u32)))).collect();
     let owner = v["owner_id"].as_str().or(v["properties"]["owner_id"].as_str()).unwrap_or_default().to_owned();
-    Some(Guild { id: s(&v["id"]), name: name.to_owned(), icon, channels, emojis, roles, owner })
+    Some(Guild { id: s(&v["id"]), name: name.to_owned(), icon, channels, emojis, stickers, roles, owner })
 }
 
 fn parse_dms(d: &Value) -> Guild {
@@ -417,7 +530,7 @@ fn parse_dms(d: &Value) -> Guild {
         let members = if c["type"].as_u64() == Some(3) { people.iter().map(|u| s(&u["id"])).collect() } else { Vec::new() };
         Channel { id: s(&c["id"]), name, icon, user_id, voice: false, members, owner: s(&c["owner_id"]), category: String::new() }
     }).collect();
-    Guild { id: "@me".into(), name: "Direct Messages".into(), icon: String::new(), channels, emojis: Vec::new(), roles: HashMap::new(), owner: String::new() }
+    Guild { id: "@me".into(), name: "Direct Messages".into(), icon: String::new(), channels, emojis: Vec::new(), stickers: Vec::new(), roles: HashMap::new(), owner: String::new() }
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
@@ -853,6 +966,11 @@ pub fn fetch_history(token: String, channel: String, tx: Sender<Ev>, ctx: Contex
 /// `reply_to`: the message id this answers.
 pub fn send_message(token: String, channel: String, content: String, reply_to: Option<String>, tx: Sender<Ev>, ctx: Context) {
     let body = json!({"content": content, "message_reference": reply_to.map(|id| json!({"message_id": id}))});
+    rest(token, "POST", format!("/channels/{channel}/messages"), Some(body), "Send failed", tx, ctx);
+}
+
+pub fn send_sticker(token: String, channel: String, sticker_id: String, reply_to: Option<String>, tx: Sender<Ev>, ctx: Context) {
+    let body = json!({"sticker_ids": [sticker_id], "message_reference": reply_to.map(|id| json!({"message_id": id}))});
     rest(token, "POST", format!("/channels/{channel}/messages"), Some(body), "Send failed", tx, ctx);
 }
 
@@ -1401,6 +1519,22 @@ mod tests {
             Seg::Text(" and "), Seg::Emoji { name: "spin", url: "https://cdn.discordapp.com/emojis/45.gif?size=48".into() }, Seg::Text("!")]);
         assert_eq!(segments("a < b <:x:> <@123>"), [Seg::Text("a < b <:x:> <@123>")]);
         assert_eq!(segments(""), []);
+        // FakeNitro: raw and hyperlinked emoji URLs render inline as emoji
+        assert_eq!(segments("hi [pog](https://cdn.discordapp.com/emojis/99.webp?size=48&name=pog) and https://cdn.discordapp.com/emojis/77.gif?size=48&name=spin!"), [
+            Seg::Text("hi "), Seg::Emoji { name: "pog", url: "https://cdn.discordapp.com/emojis/99.png?size=48".into() },
+            Seg::Text(" and "), Seg::Emoji { name: "spin", url: "https://cdn.discordapp.com/emojis/77.gif?size=48".into() }, Seg::Text("!")]);
+        assert_eq!(fake_nitro_rewrite("<:pog:99>", |_, _| false), "https://cdn.discordapp.com/emojis/99.webp?size=48&name=pog");
+        assert_eq!(fake_nitro_rewrite("hi <:pog:99> <a:spin:77> `:no:` `<:x:1>`", |id, anim| id == "99" && !anim),
+            "hi <:pog:99> [spin](https://cdn.discordapp.com/emojis/77.gif?size=48&name=spin) `:no:` `<:x:1>`");
+        // Duplicate FakeNitro image embeds are suppressed; native sticker_items become images
+        let (c, m) = parse_body(&json!({
+            "content": "hi [pog](https://cdn.discordapp.com/emojis/99.webp?size=48&name=pog)",
+            "embeds": [{"type": "image", "url": "https://cdn.discordapp.com/emojis/99.webp?size=48&name=pog", "thumbnail": {"proxy_url": "https://p", "width": 48, "height": 48}}],
+            "sticker_items": [{"id": "55", "name": "wave", "format_type": 1}, {"id": "56", "name": "lot", "format_type": 3}]
+        }));
+        assert_eq!(c, "hi [pog](https://cdn.discordapp.com/emojis/99.webp?size=48&name=pog)");
+        assert_eq!(m.len(), 1);
+        assert!(matches!(&m[0], Media::Image { url, .. } if url == "https://media.discordapp.net/stickers/55.png?size=160"));
     }
 
     #[test]

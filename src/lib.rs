@@ -91,7 +91,7 @@ fn token_path() -> Option<PathBuf> {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Picker { Emoji, Gif }
+enum Picker { Emoji, Sticker, Gif }
 
 /// The phone layout's screens, one at a time (the desktop shows them side by side): the server rail with its channel
 /// list, a chat, and its member list. Back (key, arrow, or a swipe right) walks back along them; a swipe left, forward.
@@ -568,7 +568,7 @@ impl App {
         let (displays, windows) = (vec![(0, "Screen".to_owned())], Vec::new()); // (sharing comes later: see call.rs)
         #[cfg(not(target_os = "android"))]
         let (displays, windows) = Self::shareable();
-        let share = call::Share { source: call::Source::Display(displays[0].0), hd: self.nitro, audio: true };
+        let share = call::Share { source: call::Source::Display(displays[0].0), hd: self.nitro || self.settings.fake_nitro, audio: true };
         self.go_live = Some(GoLive { share, displays, windows });
     }
 
@@ -614,7 +614,7 @@ impl App {
                 field_label(ui, "STREAM QUALITY");
                 if radio_row(ui, !p.share.hd, "720p, 30 frames a second") { p.share.hd = false; }
                 if radio_row(ui, p.share.hd, "1080p, 60 frames a second (Nitro)") { p.share.hd = true; }
-                if p.share.hd && !self.nitro {
+                if p.share.hd && !self.nitro && !self.settings.fake_nitro {
                     ui.label(RichText::new("Discord only allows 1080p 60 with Nitro: without it, your stream may not show.").size(13.0).color(WARN));
                 }
                 ui.add_space(6.0);
@@ -1628,8 +1628,16 @@ impl App {
                 }
                 // typing `@user` or `:smi`: autocomplete popup above the box (Tab or Enter picks, up and down move)
                 let id = composer_id();
-                let customs: Vec<(&str, &str)> = self.guilds.get(self.guild).filter(|_| self.guild != 0).map_or_else(Vec::new,
-                    |g| g.emojis.iter().map(|e| (e.name.as_str(), e.code.as_str())).collect());
+                let mut customs: Vec<(&str, &str)> = Vec::new();
+                let fake = self.settings.fake_nitro;
+                let emoji_guilds = self.guilds.get(self.guild).filter(|_| self.guild != 0).map(|g| (g, true)).into_iter()
+                    .chain(self.guilds.iter().enumerate().filter(|(i, _)| (self.nitro || fake) && *i != 0 && *i != self.guild).map(|(_, g)| (g, false)));
+                for (g, local) in emoji_guilds {
+                    for e in &g.emojis {
+                        if !self.nitro && !fake && (!local || e.animated) { continue; }
+                        if !customs.iter().any(|(n, _)| *n == e.name.as_str()) { customs.push((e.name.as_str(), e.code.as_str())); }
+                    }
+                }
                 let people = if self.input.contains('@') { self.mention_candidates(&ch) } else { Vec::new() }; // only needed for @names
                 let mention_suggest = suggest_mentions(&self.input, &people, 8);
                 let suggest = if mention_suggest.is_some() { None } else { shortcodes::suggest(&self.input, &customs, 8) };
@@ -1705,6 +1713,10 @@ impl App {
                     if send {
                         let raw = std::mem::take(&mut self.input);
                         let mut text = shortcodes::expand(raw.trim_end(), &customs); // :smile: -> 😄
+                        if self.settings.fake_nitro && !self.nitro {
+                            let local = self.guilds.get(self.guild).filter(|_| self.guild != 0);
+                            text = discord::fake_nitro_rewrite(&text, |id, anim| !anim && local.is_some_and(|g| g.emojis.iter().any(|e| e.id == id)));
+                        }
                         text = expand_mentions(&text, &mention_lookup(&people, &self.usernames, &self.users)); // @username -> <@id>
                         if self.settings.clear_urls { text = plugins::clear_urls(&text); }
                         let (token, tx, ctx) = (self.token.clone().unwrap(), self.tx.clone(), self.ctx.clone());
@@ -1765,7 +1777,10 @@ impl App {
                                     let pic = Rect::from_center_size(rect.left_center() + vec2(18.0, 0.0), Vec2::splat(22.0));
                                     let image = match &s.glyph {
                                         Some(g) => discord::twemoji(g).map(|png| twemoji_image(g, png)),
-                                        None => self.guilds[self.guild].emojis.iter().find(|e| e.name == s.name).map(|e| egui::Image::new(e.url.clone())),
+                                        None => self.guilds.get(self.guild).filter(|_| self.guild != 0)
+                                            .and_then(|g| g.emojis.iter().find(|e| e.name == s.name))
+                                            .or_else(|| self.guilds.iter().skip(1).flat_map(|g| &g.emojis).find(|e| e.name == s.name))
+                                            .map(|e| egui::Image::new(e.url.clone())),
                                     };
                                     if let Some(image) = image { image.paint_at(ui, pic); }
                                     ui.painter().text(rect.left_center() + vec2(40.0, 0.0), Align2::LEFT_CENTER, format!(":{}:", s.name), FontId::proportional(15.0), TEXT);
@@ -2939,24 +2954,25 @@ impl App {
             .show(&ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut self.picker, Some(Picker::Emoji), "Emoji");
+                    ui.selectable_value(&mut self.picker, Some(Picker::Sticker), "Stickers");
                     ui.selectable_value(&mut self.picker, Some(Picker::Gif), "GIFs");
                 });
                 ui.separator();
                 match tab {
                     Picker::Emoji => { ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                         let mut pick = None;
-                        // FakeNitro lists every server's emoji; normally only this server's
+                        // FakeNitro (and real Nitro) lists every server's emoji; normally only this server's
                         let here = self.guild;
                         let fake = self.settings.fake_nitro;
-                        for (i, g) in self.guilds.iter().enumerate().filter(|(i, g)| (fake || *i == here) && !g.emojis.is_empty()) {
+                        for (i, g) in self.guilds.iter().enumerate().filter(|(i, g)| (self.nitro || fake || *i == here) && !g.emojis.is_empty()) {
                             field_label(ui, &g.name.to_uppercase());
                             ui.horizontal_wrapped(|ui| for e in &g.emojis {
-                                // without Nitro: other servers' emoji and animated ones only work as image links
+                                // without Nitro: other servers' emoji and animated ones only work via FakeNitro
                                 let usable = self.nitro || (i == here && !e.animated);
                                 if !usable && !fake { continue; }
                                 let b = egui::Button::image(egui::Image::new(e.url.as_str()).fit_to_exact_size(Vec2::splat(28.0))).frame(false);
                                 if ui.add(b).on_hover_text(format!(":{}:", e.name)).clicked() {
-                                    pick = Some(if usable { e.code.clone() } else { format!("{} ", e.link) });
+                                    pick = Some(e.code.clone());
                                 }
                             });
                             ui.add_space(6.0);
@@ -2971,6 +2987,35 @@ impl App {
                             ui.ctx().memory_mut(|m| m.request_focus(composer_id()));
                         }
                     }); }
+                    Picker::Sticker => {
+                        let (here, fake) = (self.guild, self.settings.fake_nitro);
+                        let mut send: Option<(bool, String)> = None;
+                        ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                            let mut any = false;
+                            for (i, g) in self.guilds.iter().enumerate().filter(|(i, g)| (self.nitro || fake || *i == here) && !g.stickers.is_empty()) {
+                                any = true;
+                                field_label(ui, &g.name.to_uppercase());
+                                ui.horizontal_wrapped(|ui| for st in &g.stickers {
+                                    let usable = self.nitro || i == here;
+                                    let b = egui::Button::image(egui::Image::new(st.url.as_str()).fit_to_exact_size(Vec2::splat(64.0))).frame(false);
+                                    if ui.add(b).on_hover_text(&st.name).clicked() {
+                                        send = Some((usable, if usable { st.id.clone() } else { st.link.clone() }));
+                                    }
+                                });
+                                ui.add_space(6.0);
+                            }
+                            if !any {
+                                let hint = if !self.nitro && !fake { "No stickers here. Enable FakeNitro in Settings → Plugins to use stickers from all servers." } else { "No stickers in your servers." };
+                                ui.label(RichText::new(hint).color(MUTED));
+                            }
+                        });
+                        if let Some((native, payload)) = send {
+                            let (token, reply, tx, ctx) = (self.token.clone().unwrap(), self.reply_to.take().map(|r| r.0), self.tx.clone(), self.ctx.clone());
+                            if native { discord::send_sticker(token, channel.to_owned(), payload, reply, tx, ctx); }
+                            else { discord::send_message(token, channel.to_owned(), payload, reply, tx, ctx); }
+                            self.picker = None;
+                        }
+                    }
                     Picker::Gif => {
                         let r = ui.add(TextEdit::singleline(&mut self.gif_query).hint_text("Search GIFs").desired_width(f32::INFINITY).margin(vec2(8.0, 6.0)));
                         if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !self.gif_query.trim().is_empty() {

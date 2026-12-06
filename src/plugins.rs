@@ -61,7 +61,7 @@ pub const PLUGINS: [(&str, Flag, &str, &str); 7] = [
     ("message_logger", |s| &mut s.message_logger, "MessageLogger", "Keep deleted messages (shown in red) and earlier versions of edited ones."),
     ("view_icons", |s| &mut s.view_icons, "ViewIcons", "Click avatars and banners in profiles, or right-click server icons, to see them full size."),
     ("show_me_your_name", |s| &mut s.show_me_your_name, "ShowMeYourName", "Show the @username next to display names."),
-    ("fake_nitro", |s| &mut s.fake_nitro, "FakeNitro", "Use emoji from all your servers anywhere; ones you can't use are sent as image links."),
+    ("fake_nitro", |s| &mut s.fake_nitro, "FakeNitro", "Use emoji & stickers from all servers (including :shortcodes: and inline links) and stream at 1080p 60fps."),
     ("clear_urls", |s| &mut s.clear_urls, "ClearURLs", "Remove tracking parameters (utm_*, fbclid, si, …) from links you send."),
     ("platform_indicators", |s| &mut s.platform_indicators, "PlatformIndicators", "Show whether people are on desktop, mobile or web."),
     ("silent_typing", |s| &mut s.silent_typing, "SilentTyping", "Don't let others see when you're typing."),
