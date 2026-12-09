@@ -189,6 +189,7 @@ struct App {
     playing: Option<voice::Playing>,
     uploads: Vec<discord::Upload>, // files being sent, for their progress bars
     overlay: (std::time::Instant, Option<Rect>), // when we last looked for a fullscreen game, and its screen (in points)
+    overlay_failed: bool, // drawing the game overlay failed once: off until Dancord restarts
     video: Option<video::Video>, // the one video playing in place
     video_volume: f32,           // remembered volume for inline/fullscreen video playback (0.0–1.0)
     video_prev_volume: f32,      // volume before muting
@@ -235,7 +236,7 @@ impl App {
             ring_on_join: false, call: None, incoming: None, voice_flags: HashMap::new(), sharing: None, watching: None, pending_watch: None,
             stream_frame: Arc::default(), stream_tex: None, reply_to: None, editing: None, typing: HashMap::new(),
             typing_sent: std::time::Instant::now() - Duration::from_secs(60), history_done: Default::default(), scrolled_back: HashSet::new(), loading_older: None, menu: None, profile: None, settings_tab: 0, devices: None, zoom_draft: None, dm_filter: String::new(),
-            guilds: Vec::new(), guild: 0, channel: None, msgs: HashMap::new(), input: String::new(), picker: None, pins: None, invites: HashMap::new(), joining_invites: HashSet::new(), join_box: None, go_to: None, tray: None, rang: false, emoji_pick: 0, mention_pick: 0, gif_query: String::new(), gifs: Vec::new(), playing: None, uploads: Vec::new(), overlay: (std::time::Instant::now(), None), video: None, video_volume: 1.0, video_prev_volume: 1.0, video_fullscreen: None, video_vol_drag: false, sounds: Default::default(), last_channel: HashMap::new(), unread: HashSet::new(), mentions: HashMap::new(), ctx_menu: None, paste_down: false, staged: HashMap::new(), too_big: false, msg_heights: HashMap::new(), invited: HashSet::new(), invite_box: None, server_settings: None,
+            guilds: Vec::new(), guild: 0, channel: None, msgs: HashMap::new(), input: String::new(), picker: None, pins: None, invites: HashMap::new(), joining_invites: HashSet::new(), join_box: None, go_to: None, tray: None, rang: false, emoji_pick: 0, mention_pick: 0, gif_query: String::new(), gifs: Vec::new(), playing: None, uploads: Vec::new(), overlay: (std::time::Instant::now(), None), overlay_failed: false, video: None, video_volume: 1.0, video_prev_volume: 1.0, video_fullscreen: None, video_vol_drag: false, sounds: Default::default(), last_channel: HashMap::new(), unread: HashSet::new(), mentions: HashMap::new(), ctx_menu: None, paste_down: false, staged: HashMap::new(), too_big: false, msg_heights: HashMap::new(), invited: HashSet::new(), invite_box: None, server_settings: None,
             email: String::new(), password: String::new(), mfa_ticket: None, mfa_code: String::new(),
             qr: None, qr_user: String::new(), qr_stop: Arc::default(),
             images, logo: ctx.load_texture("logo", egui::ColorImage::from_rgba_unmultiplied([128, 128], &logo::logo_rgba(128)), Default::default()) };
@@ -285,7 +286,8 @@ impl App {
         match ev {
             Ev::Ready { me, me_id, avatar, status, nitro, guilds, presences } => {
                 log(&format!("Logged in as {me}"));
-                self.presence.extend(presences);
+                // READY lists everyone online now and no one else: anyone missing went offline meanwhile, so replace, not add
+                self.presence = presences.into_iter().collect();
                 self.presence.insert(me_id.clone(), discord::Presence { status, ..Default::default() });
                 (self.me, self.me_id, self.me_avatar, self.guilds, self.nitro) = (me, me_id, avatar, guilds, nitro);
                 self.status.clear();
@@ -430,7 +432,11 @@ impl App {
                     if trim && list.len() > MAX_MSGS { list.drain(..list.len() - MAX_MSGS); }
                 }
             }
-            Ev::History(ch, mut list) => {
+            Ev::History(ch, Err(e)) => { // not loaded after all: opening the channel again tries again
+                self.msgs.remove(&ch);
+                self.handle(Ev::Status(e));
+            }
+            Ev::History(ch, Ok(mut list)) => {
                 self.remember_authors(&list);
                 self.name_all(&mut list);
                 self.msgs.insert(ch, list);
@@ -767,7 +773,7 @@ impl App {
     /// exclusive fullscreen hides it; hooking means injecting into games, which anti-cheat flags.
     #[cfg(windows)]
     fn game_overlay(&mut self, ctx: &egui::Context) {
-        let Some((_, channel)) = self.joining.clone().filter(|_| self.settings.game_overlay) else { self.overlay.1 = None; return };
+        let Some((_, channel)) = self.joining.clone().filter(|_| self.settings.game_overlay && !self.overlay_failed) else { self.overlay.1 = None; return };
         if self.overlay.0.elapsed() > Duration::from_secs(1) { // looking costs a few system calls: once a second is plenty
             let ppp = ctx.native_pixels_per_point().unwrap_or(1.0);
             self.overlay = (std::time::Instant::now(), fullscreen_game().map(|[l, t, r, b]|
@@ -782,7 +788,9 @@ impl App {
         let builder = egui::ViewportBuilder::default().with_title("Dancord overlay").with_decorations(false).with_transparent(true)
             .with_always_on_top().with_mouse_passthrough(true).with_taskbar(false).with_active(false).with_resizable(false)
             .with_position(screen.min + vec2(16.0, 16.0)).with_inner_size(vec2(240.0, 8.0 + 38.0 * people.len().max(1) as f32));
-        ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("dancord-overlay"), builder, |ui, _| {
+        // a game taking the screen can make the overlay's window fail to open or draw: that must never take Dancord
+        // (and the call) down with it, so a failure turns the overlay off until restart, and says so in the log
+        let shown = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("dancord-overlay"), builder, |ui, _| {
             CentralPanel::default().frame(Frame::NONE).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 6.0;
                 for (id, name, pic) in &people {
@@ -797,7 +805,11 @@ impl App {
                     });
                 }
             });
-        });
+        })));
+        if shown.is_err() {
+            self.overlay_failed = true;
+            log("game overlay failed to draw over a game (see the panic above): turned off until Dancord restarts");
+        }
     }
 
     /// Starts the voice connection once Discord has told us both our voice session and the server.
@@ -1883,6 +1895,7 @@ impl App {
             let mut need: Vec<String> = Vec::new(); // invites shown but not looked up yet
             let channel = self.channel.clone().unwrap_or_default();
             let mut heights = std::mem::take(&mut self.msg_heights);
+            if heights.len() > 20_000 { heights.clear(); } // every message ever drawn: forget them now and then, they're re-measured
             ScrollArea::vertical().stick_to_bottom(true).auto_shrink(false).show(ui, |ui| {
                 Frame::new().inner_margin(Margin { left: 16, right: 16, top: 4, bottom: 12 }).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
@@ -2425,16 +2438,20 @@ impl App {
 
     /// `<#id>` becomes #channel-name for channels we know.
     fn name_channels(&self, text: &mut String) {
-        while let Some(start) = text.find("<#") {
+        let mut from = 0; // past what's done: a "<#" that isn't a mention mustn't stop the ones after it
+        while let Some(at) = text[from..].find("<#") {
+            let start = from + at;
+            from = start + 2;
             let Some(len) = text[start + 2..].find('>') else { break };
             let id = &text[start + 2..start + 2 + len];
-            if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) { break; }
+            if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) { continue; }
             let name = match self.find_channel(id) {
                 Some(n) if n.starts_with("# ") => n.replacen("# ", "#", 1),
                 Some(n) => format!("#{}", n.trim_start_matches("🔊 ")),
                 None => "#unknown-channel".to_owned(),
             };
             text.replace_range(start..start + 3 + len, &name);
+            from = start + name.len();
         }
     }
 
@@ -2739,6 +2756,9 @@ impl App {
                 c.output_gain.store(self.settings.output_volume.to_bits(), Ordering::Relaxed);
                 c.echo.store(self.settings.echo_cancellation, Ordering::Relaxed);
             }
+            if let Some(c) = self.watching.as_ref().and_then(|w| w.conn.as_ref()) { // Output Volume scales a stream's sound too
+                c.output_gain.store((self.settings.stream_volume * self.settings.output_volume).to_bits(), Ordering::Relaxed);
+            }
             self.settings.save(settings_path());
         }
         if log_out { self.log_out(); }
@@ -2930,6 +2950,7 @@ impl App {
         };
         let ctx = self.ctx.clone();
         let screen = ctx.content_rect();
+        ctx.memory_mut(|m| m.surrender_focus(composer_id())); // F and Space are the player's here, not the hidden chat's
         let mut exit = ctx.input(|i| i.key_pressed(Key::Escape) || i.key_pressed(Key::F));
         if ctx.input(|i| i.key_pressed(Key::Space)) { v.paused.fetch_xor(true, Ordering::Relaxed); }
         let mut vol = (self.video_volume, self.video_prev_volume);
@@ -4576,7 +4597,7 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
         // SAFETY: the first thing the app does, before any other thread exists to read the environment
         unsafe { std::env::set_var("XDG_CONFIG_HOME", dir); } // data_dir() then is <private storage>/dancord
     }
-    std::panic::set_hook(Box::new(|p| log(&format!("panic: {p}")))); // there's no console to see it on a phone
+    log_panics(); // there's no console to see them on a phone
     let _ = ANDROID.set(app.clone());
     let options = eframe::NativeOptions { android_app: Some(app), ..Default::default() };
     if let Err(e) = eframe::run_native("Dancord", options, Box::new(|cc| Ok(Box::new(App::new(cc.egui_ctx.clone()))))) {
@@ -4587,8 +4608,23 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
     std::process::exit(0);
 }
 
+/// Writes any panic to dancord.log (what, where, on which thread) before the usual handling, so a crash that closes
+/// Dancord leaves its reason behind.
+fn log_panics() {
+    // once per launch, the log starts afresh past 5 MB (the previous one kept as dancord.old.log): it never shrinks otherwise
+    if let Some(dir) = data_dir() && std::fs::metadata(dir.join("dancord.log")).is_ok_and(|m| m.len() > 5 << 20) {
+        let _ = std::fs::rename(dir.join("dancord.log"), dir.join("dancord.old.log"));
+    }
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |p| {
+        log(&format!("panic on thread {:?}: {p}", std::thread::current().name().unwrap_or("?")));
+        default(p);
+    }));
+}
+
 /// The desktop app: one window.
 pub fn main() -> eframe::Result {
+    log_panics(); // the release build has no console: a crash would otherwise vanish without a trace
     let win = plugins::Settings::load(settings_path()).window;
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Dancord")

@@ -141,7 +141,7 @@ pub enum Ev {
     Message(Msg),
     Edit { channel_id: String, id: String, content: Option<(String, String)>, media: Option<Vec<Media>> }, // (shown, raw); None: unchanged
     Delete { channel_id: String, id: String },
-    History(String, Vec<Msg>),
+    History(String, Result<Vec<Msg>, String>), // a channel's latest messages, or why they couldn't load
     Status(String),
     Log(String), // diagnostics: written to dancord.log only
     Update(crate::update::Release), // a newer Dancord is on GitHub
@@ -720,21 +720,43 @@ fn ready_events(d: &Value) -> [Ev; 3] {
 /// send a fresh one) and replaced when that arrives; voice states aren't replayed, they'd be stale.
 pub fn run_gateway(token: String, tx: Sender<Ev>, ctx: Context, cmds: std::sync::mpsc::Receiver<String>, cache: Option<std::path::PathBuf>) {
     if let Some(d) = cache.as_ref().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice::<Value>(&b).ok()) {
-        for ev in ready_events(&d) { let _ = tx.send(ev); }
+        for mut ev in ready_events(&d) {
+            // statuses from then may be days old (everyone online back then would stay so): the live READY brings them
+            if let Ev::Ready { presences, .. } = &mut ev { presences.clear(); }
+            let _ = tx.send(ev);
+        }
         ctx.request_repaint();
     }
     let cache = cache.as_deref();
     let (mut resume, mut tries) = (None, 0u32);
+    let mut pending = Vec::new(); // commands not sent yet: a leave or mute clicked while offline goes out on reconnect
     loop {
         let mut up = false; // READY or RESUMED came: the connection worked, so the next one starts quickly again
-        match session(&token, &tx, &ctx, &cmds, cache, &mut resume, &mut up) {
+        match session(&token, &tx, &ctx, &cmds, cache, &mut resume, &mut up, &mut pending) {
             Ok(()) => return,
             Err(e) => { let _ = tx.send(Ev::Status(format!("Disconnected ({e}), reconnecting…"))); ctx.request_repaint(); }
         }
         tries = if up { 1 } else { tries + 1 };
         // back quickly (a call outlives only a short gap), slower while it keeps failing (offline): 1, 2, 4 … 30 s
-        if matches!(cmds.recv_timeout(Duration::from_secs((1u64 << (tries - 1).min(5)).min(30))), Err(std::sync::mpsc::RecvTimeoutError::Disconnected)) {
-            return;
+        let until = Instant::now() + Duration::from_secs((1u64 << (tries - 1).min(5)).min(30));
+        loop {
+            match cmds.recv_timeout(until.saturating_duration_since(Instant::now())) {
+                Ok(cmd) => pending.push(cmd),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+            }
+        }
+    }
+}
+
+/// Moves the app's waiting commands into `pending`, in order; true once the app has logged out or quit (its last
+/// commands, such as leaving the call, are still in `pending` to send).
+fn take_cmds(cmds: &std::sync::mpsc::Receiver<String>, pending: &mut Vec<String>) -> bool {
+    loop {
+        match cmds.try_recv() {
+            Ok(cmd) => pending.push(cmd),
+            Err(std::sync::mpsc::TryRecvError::Empty) => return false,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => return true,
         }
     }
 }
@@ -755,7 +777,7 @@ fn gateway_url(resume: Option<&Resume>) -> String {
 /// One gateway connection, until it drops (Err) or the app logs out (Ok). Resumes `resume`'s session if there is one,
 /// else identifies; keeps `resume` up to date, and empties it when Discord says the session can't be resumed.
 fn session(token: &str, tx: &Sender<Ev>, ctx: &Context, cmds: &std::sync::mpsc::Receiver<String>, cache: Option<&std::path::Path>,
-    resume: &mut Option<Resume>, up: &mut bool) -> Result<(), Box<dyn std::error::Error>> {
+    resume: &mut Option<Resume>, up: &mut bool, pending: &mut Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     let send = |ev| { let _ = tx.send(ev); ctx.request_repaint(); };
     // READY lists every guild and can exceed tungstenite's 16 MiB frame default on big accounts.
     let limits = tungstenite::protocol::WebSocketConfig::default()
@@ -790,13 +812,12 @@ fn session(token: &str, tx: &Sender<Ev>, ctx: &Context, cmds: &std::sync::mpsc::
             ws.send(Message::text(json!({"op": 1, "d": seq}).to_string()))?;
             (next_beat, acked) = (Instant::now() + interval, false);
         }
-        loop {
-            match cmds.try_recv() {
-                Ok(cmd) => ws.send(Message::text(cmd))?,
-                Err(std::sync::mpsc::TryRecvError::Empty) => break,
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => { let _ = ws.close(None); let _ = ws.flush(); return Ok(()); } // the app logged out or quit
-            }
+        let gone = take_cmds(cmds, pending);
+        while let Some(cmd) = pending.first() { // each leaves `pending` only once sent: a dropped connection keeps the rest
+            ws.send(Message::text(cmd.clone()))?;
+            pending.remove(0);
         }
+        if gone { let _ = ws.close(None); let _ = ws.flush(); return Ok(()); } // the app logged out or quit
         let text = match ws.read() {
             Ok(Message::Binary(b)) => match inflate(&mut z, &b)? { Some(t) => t, None => continue }, // rest of the payload to come
             Ok(Message::Text(t)) => t.to_string(),
@@ -965,8 +986,8 @@ pub fn fetch_invite(token: String, code: String, tx: Sender<Ev>, ctx: Context) {
 pub fn fetch_history(token: String, channel: String, tx: Sender<Ev>, ctx: Context) {
     std::thread::spawn(move || {
         let ev = match get(&token, &format!("/channels/{channel}/messages?limit=50")) {
-            Ok(v) => Ev::History(channel, v.as_array().into_iter().flatten().rev().map(parse_msg).collect()),
-            Err(e) => Ev::Status(format!("Couldn't load messages: {e}")),
+            Ok(v) => Ev::History(channel, Ok(v.as_array().into_iter().flatten().rev().map(parse_msg).collect())),
+            Err(e) => Ev::History(channel, Err(format!("Couldn't load messages: {e}"))),
         };
         let _ = tx.send(ev);
         ctx.request_repaint();
@@ -1346,6 +1367,19 @@ pub fn search_gifs(token: String, query: String, tx: Sender<Ev>, ctx: Context) {
 
 #[cfg(test)]
 mod tests {
+    /// Commands queue in order, and the last ones before the app goes (leaving the call on quit) aren't lost.
+    #[test]
+    fn commands_queue_until_sent() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut pending = vec!["held from before".to_owned()];
+        tx.send("a".to_owned()).unwrap();
+        assert!(!super::take_cmds(&rx, &mut pending));
+        tx.send("leave".to_owned()).unwrap();
+        drop(tx);
+        assert!(super::take_cmds(&rx, &mut pending));
+        assert_eq!(pending, ["held from before", "a", "leave"]);
+    }
+
     /// Two messages from one zlib stream, as the gateway sends them (sync flush after each).
     #[test]
     fn zlib_stream() {

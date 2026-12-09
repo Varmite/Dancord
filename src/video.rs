@@ -25,6 +25,10 @@ pub struct Video {
     pub tex: TextureHandle,
 }
 
+impl Drop for Video {
+    fn drop(&mut self) { self.done.store(true, Ordering::Relaxed); } // Log Out drops the whole App: the sound must stop with it
+}
+
 pub fn play(url: String, volume: f32, tx: Sender<Ev>, ctx: Context) -> Video {
     let tex = ctx.load_texture("video", egui::ColorImage::filled([1, 1], egui::Color32::BLACK), Default::default());
     let vol = Arc::new(AtomicU32::new(volume.clamp(0.0, 1.0).to_bits()));

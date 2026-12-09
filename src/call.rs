@@ -597,6 +597,7 @@ fn send_loop(sock: UdpSocket, tr: &Transport, ssrc: u32, sh: &Shared, me: &str, 
         ts = ts.wrapping_add(FRAME as u32);
         let rms = (frame.iter().map(|s| s * s).sum::<f32>() / FRAME as f32).sqrt();
         let quiet = sh.muted.load(Ordering::Relaxed) || sh.deafened.load(Ordering::Relaxed);
+        if quiet && hang > 0 { (hang, tail) = (0, 5); } // muting cuts the mic now, not after the 300 ms hang
         if rms > f32::from_bits(sh.gate.load(Ordering::Relaxed)) && !quiet { hang = 15; lit(sh, me, ctx); }
         let opus = if hang > 0 {
             hang -= 1;

@@ -121,7 +121,9 @@ impl Settings {
             "muted_users": self.muted_users, "input_volume": self.input_volume, "output_volume": self.output_volume, "stream_volume": self.stream_volume,
             "window": {"size": self.window.size, "pos": self.window.pos, "maximized": self.window.maximized, "fullscreen": self.window.fullscreen}});
         for (key, field) in flags() { v[key] = json!(*field(&mut copy)); }
-        let _ = std::fs::create_dir_all(p.parent().unwrap()).and_then(|_| std::fs::write(&p, v.to_string()));
+        // written beside it, then swapped in: a crash mid-write would otherwise leave a half file and every setting lost
+        let tmp = p.with_extension("json.tmp");
+        let _ = std::fs::create_dir_all(p.parent().unwrap()).and_then(|_| std::fs::write(&tmp, v.to_string())).and_then(|_| std::fs::rename(&tmp, &p));
     }
 }
 

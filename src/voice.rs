@@ -29,6 +29,10 @@ impl Playing {
     }
 }
 
+impl Drop for Playing {
+    fn drop(&mut self) { self.done.store(true, Ordering::Relaxed); } // Log Out drops the whole App: the sound must stop with it
+}
+
 pub fn play(url: String, tx: Sender<Ev>, ctx: Context) -> Playing {
     let p = Playing { url: url.clone(), done: Arc::default(), pos_ms: Arc::default(), len_ms: Arc::default(), seek: Arc::new(AtomicU64::new(NO_SEEK)) };
     let (done, pos, len, seek) = (p.done.clone(), p.pos_ms.clone(), p.len_ms.clone(), p.seek.clone());
