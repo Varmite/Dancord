@@ -413,6 +413,9 @@ impl App {
                 self.users.insert(m.author_id.clone(), (m.author.clone(), m.avatar.clone()));
                 if let Some(t) = self.typing.get_mut(&m.channel_id) { t.remove(&m.author_id); } // they sent it
                 self.name_channels(&mut m.content);
+                if m.dm { // newest conversation first, sent or received
+                    if let Some(dms) = self.guilds.first_mut() && let Some(i) = dms.channels.iter().position(|c| c.id == m.channel_id) { dms.channels[..=i].rotate_right(1); }
+                }
                 // DMs and @mentions flash the taskbar (in the background), ping, and get a red badge; muted ones stay quiet
                 let for_me = m.author_id != self.me_id && (m.dm || m.mentioned.contains(&self.me_id)) && !self.is_muted(&m.channel_id);
                 let looking = self.channel.as_deref() == Some(m.channel_id.as_str()) && self.ctx.input(|i| i.focused);
