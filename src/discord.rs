@@ -159,7 +159,7 @@ pub enum Ev {
     Relationships(Vec<(String, u8)>), // everyone we're friends with, blocked or have a request with: (user id, type), from READY
     Relationship { id: String, kind: Option<u8> }, // one changed; None: gone (unfriended, request ignored or cancelled)
     FriendRequest(Result<String, String>), // how sending one went, in words for the Add Friend page
-    VoiceState { user_id: String, channel_id: Option<String>, session_id: String, flags: VoiceFlags }, // channel None: left
+    VoiceState { user_id: String, guild_id: Option<String>, channel_id: Option<String>, session_id: String, flags: VoiceFlags }, // channel None: left; guild None: a DM call
     StreamCreate { key: String, rtc_server_id: String },          // a Go Live stream we start or watch has a media server
     StreamServer { key: String, endpoint: String, token: String },
     StreamDelete(String),
@@ -642,7 +642,7 @@ pub fn stream_delete_cmd(key: &str) -> String { json!({"op": 19, "d": {"stream_k
 
 fn voice_state(d: &Value) -> Ev {
     let on = |k: &str| d[k].as_bool() == Some(true);
-    Ev::VoiceState { user_id: s(&d["user_id"]), channel_id: d["channel_id"].as_str().map(str::to_owned), session_id: s(&d["session_id"]),
+    Ev::VoiceState { user_id: s(&d["user_id"]), guild_id: d["guild_id"].as_str().map(str::to_owned), channel_id: d["channel_id"].as_str().map(str::to_owned), session_id: s(&d["session_id"]),
         flags: VoiceFlags { muted: on("self_mute") || on("mute"), deaf: on("self_deaf") || on("deaf"), streaming: on("self_stream"), video: on("self_video") } }
 }
 

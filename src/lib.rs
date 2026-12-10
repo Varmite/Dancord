@@ -359,7 +359,7 @@ impl App {
                 if r.is_ok() { self.friend_name.clear(); }
                 self.friend_result = Some(r);
             }
-            Ev::VoiceState { user_id, channel_id, session_id, flags } => {
+            Ev::VoiceState { user_id, guild_id, channel_id, session_id, flags } => {
                 // someone coming into or leaving our call (us included, on joining) gets Discord's join / leave sound
                 let ours = self.joining.as_ref().map(|(_, c)| c.clone());
                 let was = ours.as_ref().is_some_and(|c| self.in_voice.get(c).is_some_and(|p| p.contains(&user_id)));
@@ -372,6 +372,10 @@ impl App {
                 if let Some(ch) = &channel_id { self.in_voice.entry(ch.clone()).or_default().push(user_id.clone()); }
                 self.voice_flags.insert(user_id.clone(), flags);
                 if user_id == self.me_id {
+                    log(&format!("our voice state: guild {guild_id:?} channel {channel_id:?}"));
+                    // Switching calls, Discord's word on the call we left can come after we asked for the new one:
+                    // a leave before the new channel's state, or from another server, or still placing us in the old channel.
+                    if stale_voice_state(self.joining.as_ref(), self.voice_session.is_some(), &guild_id, &channel_id) { return; }
                     match channel_id {
                         Some(_) => {
                             self.voice_session = Some(session_id);
@@ -397,7 +401,14 @@ impl App {
                 if self.sharing.as_ref().is_some_and(|s| s.key == key) { self.stop_share(); }
                 if self.watching.as_ref().is_some_and(|s| s.key == key) { self.stop_watch(); }
             }
-            Ev::VoiceServer { token, endpoint, server_id } => { self.voice_server = Some((token, endpoint, server_id)); self.try_connect(); }
+            Ev::VoiceServer { token, endpoint, server_id } => {
+                log(&format!("voice server for {server_id}: {endpoint}"));
+                // only the call we're joining: its server, or for a DM call the channel
+                if self.joining.as_ref().is_some_and(|(g, c)| server_id == *g.as_ref().unwrap_or(c)) {
+                    self.voice_server = Some((token, endpoint, server_id));
+                    self.try_connect();
+                }
+            }
             Ev::Call { channel_id, ringing } => {
                 let in_it = self.joining.as_ref().is_some_and(|(_, c)| *c == channel_id);
                 if ringing.contains(&self.me_id) && !in_it { self.incoming = Some(channel_id); }
@@ -527,7 +538,7 @@ impl App {
 
     /// Joins a DM call (`guild` None) or a server voice channel. Rings the others if nobody's in it yet.
     fn join_call(&mut self, guild: Option<String>, channel: String) {
-        self.leave_call();
+        self.end_call(); // no separate leave: joining the new call moves us out of the old one, as Discord's app does
         self.reconnect = None;
         self.ring_on_join = guild.is_none() && self.in_voice.get(&channel).is_none_or(|p| p.is_empty());
         self.gateway(discord::voice_state_cmd(guild.as_deref(), Some(&channel), false, false, false));
@@ -4611,6 +4622,15 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
     std::process::exit(0);
 }
 
+/// Whether our own VOICE_STATE_UPDATE is left over from the call we switched away from, while `joining` another:
+/// a leave before the new channel's state came (`placed` false) or from another server, or one still in the old channel.
+fn stale_voice_state(joining: Option<&(Option<String>, String)>, placed: bool, guild: &Option<String>, channel: &Option<String>) -> bool {
+    joining.is_some_and(|(g, c)| match channel {
+        None => !placed || guild != g,
+        Some(ch) => ch != c,
+    })
+}
+
 /// Writes any panic to dancord.log (what, where, on which thread) before the usual handling, so a crash that closes
 /// Dancord leaves its reason behind.
 fn log_panics() {
@@ -4648,6 +4668,18 @@ pub fn main() -> eframe::Result {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn switching_calls_ignores_the_old_one() {
+        let o = |x: &str| Some(x.to_owned());
+        let server = (o("g"), "vc".to_owned());
+        assert!(stale_voice_state(Some(&server), false, &None, &None)); // the DM call's leave, before the new channel's state
+        assert!(stale_voice_state(Some(&server), true, &None, &None)); // ... or after it
+        assert!(stale_voice_state(Some(&server), false, &None, &o("dm"))); // still placed in the DM call
+        assert!(!stale_voice_state(Some(&server), false, &o("g"), &o("vc"))); // in the new channel
+        assert!(!stale_voice_state(Some(&server), true, &o("g"), &None)); // disconnected from it for real
+        assert!(!stale_voice_state(None, true, &None, &None)); // not in a call: nothing to protect
+    }
 
     #[test]
     fn upload_time_left() {
