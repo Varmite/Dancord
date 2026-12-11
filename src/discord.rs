@@ -66,6 +66,7 @@ pub struct Msg {
     pub dm: bool,            // gateway messages: sent in a DM or group DM (REST history has no guild_id, so it says true)
     pub mentioned: Vec<String>, // user ids @mentioned
     pub media: Vec<Media>,
+    pub attachments: usize,  // how many leading entries in `media` are attachments/stickers (preserved on partial embed updates)
     pub edited: bool,
     pub deleted: bool,         // only kept (and shown) with MessageLogger
     pub history: Vec<String>,  // earlier versions, kept with MessageLogger
@@ -138,8 +139,11 @@ pub enum Ev {
     Ready { me: String, me_id: String, avatar: String, status: String, nitro: bool, guilds: Vec<Guild>, presences: Vec<(String, Presence)> },
     Presence(String, Presence), // user id
     Guild(Guild),
+    GuildUpdate(Guild),
+    ChannelUpsert { guild_id: Option<String>, channel: Channel },
+    ChannelDelete { guild_id: Option<String>, id: String },
     Message(Msg),
-    Edit { channel_id: String, id: String, content: Option<(String, String)>, media: Option<Vec<Media>> }, // (shown, raw); None: unchanged
+    Edit(Value), // raw MESSAGE_UPDATE payload (may be partial, e.g. unfurled embeds only)
     Delete { channel_id: String, id: String },
     History(String, Result<Vec<Msg>, String>), // a channel's latest messages, or why they couldn't load
     Status(String),
@@ -166,7 +170,7 @@ pub enum Ev {
     VoiceServer { token: String, endpoint: String, server_id: String },         // where to connect for our call
     Call { channel_id: String, ringing: Vec<String> }, // a DM call started or changed; `ringing`: whose phone rings
     CallEnd(String),
-    Older(String, Vec<Msg>),                          // earlier history, to put before what is loaded
+    Older(String, Result<Vec<Msg>, String>),          // earlier history, to put before what is loaded
     Profile(Profile),
     DmOpened(Channel),
     Typing { channel_id: String, user_id: String },
@@ -219,7 +223,7 @@ fn avatar_url(u: &Value) -> String {
 
 fn parse_msg(v: &Value) -> Msg {
     let when = chrono::DateTime::parse_from_rfc3339(v["timestamp"].as_str().unwrap_or_default()).map_or(0, |t| t.timestamp());
-    let (content, media) = parse_body(v);
+    let (content, media, attachments) = parse_body_parts(v);
     let r = &v["referenced_message"];
     let reply = r.is_object().then(|| (user_name(&r["author"]), name_mentions(&s(&r["content"]), &r["mentions"])));
     let reactions = v["reactions"].as_array().into_iter().flatten().map(|x| Reaction {
@@ -227,38 +231,80 @@ fn parse_msg(v: &Value) -> Msg {
     }).collect();
     Msg { id: s(&v["id"]), channel_id: s(&v["channel_id"]), author_id: s(&v["author"]["id"]), author: user_name(&v["author"]),
         username: s(&v["author"]["username"]), avatar: avatar_url(&v["author"]), content: name_mentions(&content, &v["mentions"]), raw: s(&v["content"]), when, media,
-        dm: v["guild_id"].is_null(), mentioned: v["mentions"].as_array().into_iter().flatten().map(|u| s(&u["id"])).collect(),
+        attachments, dm: v["guild_id"].is_null(), mentioned: v["mentions"].as_array().into_iter().flatten().map(|u| s(&u["id"])).collect(),
         edited: !v["edited_timestamp"].is_null(), deleted: false, history: Vec::new(), reply, reactions, kind: v["type"].as_u64().unwrap_or(0) }
 }
 
-/// A message's text and its attachments + embeds.
-fn parse_body(v: &Value) -> (String, Vec<Media>) {
-    let mut content = s(&v["content"]);
+fn parse_attachments(v: &Value) -> Vec<Media> {
     let mut media: Vec<Media> = v["attachments"].as_array().into_iter().flatten().map(parse_attachment).collect();
     for st in v["sticker_items"].as_array().into_iter().flatten() {
         if let Some(url) = sticker_url(&s(&st["id"]), st["format_type"].as_u64().unwrap_or(1)) {
             media.push(Media::Image { full: url.clone(), link: url.clone(), url, w: 160.0, h: 160.0 });
         }
     }
-    for e in v["embeds"].as_array().into_iter().flatten() {
-        let e_url = s(&e["url"]);
-        // FakeNitro emoji links render inline via `segments()`, so drop Discord's duplicate image embed.
-        if e["type"].as_str() == Some("image") && fake_emoji_url(&e_url).is_some() && content.contains(&e_url) { continue; }
-        if let Some(m) = parse_embed(e) {
-            if matches!(e["type"].as_str(), Some("gifv" | "image")) && content.trim() == e_url { content.clear(); } // the link is the picture
-            media.push(m);
-        }
-    }
-    (content, media)
+    media
 }
 
-/// MESSAGE_UPDATE can be partial (e.g. only embeds resolved later); missing parts stay as they were.
-fn parse_edit(d: &Value) -> Ev {
-    let (content, media) = parse_body(d);
-    Ev::Edit {
-        channel_id: s(&d["channel_id"]), id: s(&d["id"]),
-        content: d.get("content").map(|_| (name_mentions(&content, &d["mentions"]), s(&d["content"]))), // a real edit: Discord sends the new text
-        media: (d.get("embeds").is_some() || d.get("attachments").is_some()).then_some(media),
+fn parse_embeds(embeds: &Value, raw_content: &str) -> (bool, Vec<Media>) {
+    let (mut hide_link, mut out) = (false, Vec::new());
+    for e in embeds.as_array().into_iter().flatten() {
+        let e_url = s(&e["url"]);
+        // FakeNitro emoji links render inline via `segments()`, so drop Discord's duplicate image embed.
+        if e["type"].as_str() == Some("image") && fake_emoji_url(&e_url).is_some() && raw_content.contains(&e_url) { continue; }
+        if let Some(m) = parse_embed(e) {
+            if matches!(e["type"].as_str(), Some("gifv" | "image")) && !e_url.is_empty() && raw_content.trim() == e_url { hide_link = true; }
+            out.push(m);
+        }
+    }
+    (hide_link, out)
+}
+
+/// A message's text, its attachments + embeds, and the leading attachment/sticker count.
+fn parse_body_parts(v: &Value) -> (String, Vec<Media>, usize) {
+    let raw = s(&v["content"]);
+    let mut media = parse_attachments(v);
+    let attachments = media.len();
+    let (hide_link, embeds) = parse_embeds(&v["embeds"], &raw);
+    media.extend(embeds);
+    (if hide_link { String::new() } else { raw }, media, attachments)
+}
+
+#[cfg(test)]
+fn parse_body(v: &Value) -> (String, Vec<Media>) {
+    let (c, m, _) = parse_body_parts(v);
+    (c, m)
+}
+
+/// Applies a `MESSAGE_UPDATE` payload `d` to an existing `Msg`, handling partial embed-unfurl updates without
+/// losing attachments, falsely marking GIF embeds as `(edited)`, or leaving raw `<#id>` channel mentions.
+pub fn apply_edit(m: &mut Msg, d: &Value, keep_history: bool, mut name_channels: impl FnMut(&mut String)) {
+    if d.get("content").is_some() {
+        let new_raw = s(&d["content"]);
+        if new_raw != m.raw {
+            let mut shown = name_mentions(&new_raw, &d["mentions"]);
+            name_channels(&mut shown);
+            let old = std::mem::replace(&mut m.content, shown);
+            if keep_history && !old.is_empty() && old != m.content { m.history.push(old); }
+            m.raw = new_raw;
+            m.edited = true;
+        }
+    }
+    if !d["edited_timestamp"].is_null() { m.edited = true; }
+    let has_att = d.get("attachments").is_some() || d.get("sticker_items").is_some();
+    let has_emb = d.get("embeds").is_some();
+    if has_att || has_emb {
+        let old_embeds = m.media.split_off(m.attachments.min(m.media.len()));
+        if has_att {
+            m.media = parse_attachments(d);
+            m.attachments = m.media.len();
+        }
+        if has_emb {
+            let (hide_link, embeds) = parse_embeds(&d["embeds"], &m.raw);
+            if hide_link { m.content.clear(); }
+            m.media.extend(embeds);
+        } else {
+            m.media.extend(old_embeds);
+        }
     }
 }
 
@@ -868,8 +914,10 @@ fn session(token: &str, tx: &Sender<Ev>, ctx: &Context, cmds: &std::sync::mpsc::
                         guild_voice(d, &send);
                         if let Some(g) = parse_guild(d) { send(Ev::Guild(g)) }
                     }
+                    Some("GUILD_UPDATE") => if let Some(g) = parse_guild(d) { send(Ev::GuildUpdate(g)) },
                     // a server only down for a while also sends this, with "unavailable": it comes back with GUILD_CREATE
                     Some("GUILD_DELETE") => if d["unavailable"].as_bool() != Some(true) { send(Ev::GuildGone(s(&d["id"]))) },
+                    Some(t @ ("CHANNEL_CREATE" | "CHANNEL_UPDATE" | "CHANNEL_DELETE")) => channel_event(t, d, &send),
                     Some("PRESENCE_UPDATE") => if let Some((id, st)) = presence(d) { send(Ev::Presence(id, st)) },
                     Some("VOICE_STATE_UPDATE") => send(voice_state(d)),
                     Some("VOICE_SERVER_UPDATE") => send(Ev::VoiceServer {
@@ -886,8 +934,11 @@ fn session(token: &str, tx: &Sender<Ev>, ctx: &Context, cmds: &std::sync::mpsc::
                     Some("STREAM_SERVER_UPDATE") => send(Ev::StreamServer { key: s(&d["stream_key"]), endpoint: s(&d["endpoint"]), token: s(&d["token"]) }),
                     Some("STREAM_DELETE") => send(Ev::StreamDelete(s(&d["stream_key"]))),
                     Some("MESSAGE_CREATE") => send(Ev::Message(parse_msg(d))),
-                    Some("MESSAGE_UPDATE") => send(parse_edit(d)),
+                    Some("MESSAGE_UPDATE") => send(Ev::Edit(d.clone())),
                     Some("MESSAGE_DELETE") => send(Ev::Delete { channel_id: s(&d["channel_id"]), id: s(&d["id"]) }),
+                    Some("MESSAGE_DELETE_BULK") => for id in d["ids"].as_array().into_iter().flatten() {
+                        send(Ev::Delete { channel_id: s(&d["channel_id"]), id: s(id) });
+                    },
                     Some("TYPING_START") => send(Ev::Typing { channel_id: s(&d["channel_id"]), user_id: s(&d["user_id"]) }),
                     Some("RELATIONSHIP_ADD" | "RELATIONSHIP_UPDATE") => {
                         let u = &d["user"];
@@ -922,6 +973,24 @@ fn inflate(z: &mut flate2::write::ZlibDecoder<Vec<u8>>, data: &[u8]) -> std::io:
     if !data.ends_with(&[0, 0, 0xff, 0xff]) { return Ok(None); }
     z.flush()?;
     String::from_utf8(std::mem::take(z.get_mut())).map(Some).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+fn channel_event(t: &str, d: &Value, send: &impl Fn(Ev)) {
+    if t == "CHANNEL_DELETE" {
+        send(Ev::ChannelDelete { guild_id: d["guild_id"].as_str().map(str::to_owned), id: s(&d["id"]) });
+    } else if d["guild_id"].is_null() && matches!(d["type"].as_u64(), Some(1 | 3)) {
+        let people: Vec<_> = d["recipients"].as_array().into_iter().flatten()
+            .map(|u| (s(&u["id"]), user_name(u), s(&u["username"]), avatar_url(u))).collect();
+        if !people.is_empty() { send(Ev::Users(people)); }
+        if let Some(channel) = parse_dms(&json!({"private_channels": [d]})).channels.into_iter().next() {
+            send(Ev::ChannelUpsert { guild_id: None, channel });
+        }
+    } else if let Some(gid) = d["guild_id"].as_str() && matches!(d["type"].as_u64(), Some(0 | 2 | 5)) {
+        let voice = d["type"].as_u64() == Some(2);
+        let channel = Channel { id: s(&d["id"]), name: format!("{} {}", if voice { "🔊" } else { "#" }, s(&d["name"])),
+            icon: String::new(), user_id: String::new(), voice, members: Vec::new(), owner: String::new(), category: String::new() };
+        send(Ev::ChannelUpsert { guild_id: Some(gid.to_owned()), channel });
+    }
 }
 
 fn get(token: &str, path: &str) -> Result<Value, ureq::Error> {
@@ -1247,8 +1316,8 @@ pub fn open_dm(token: String, user: String, tx: Sender<Ev>, ctx: Context) {
 pub fn fetch_older(token: String, channel: String, before: String, tx: Sender<Ev>, ctx: Context) {
     std::thread::spawn(move || {
         let ev = match get(&token, &format!("/channels/{channel}/messages?limit=50&before={before}")) {
-            Ok(v) => Ev::Older(channel, v.as_array().into_iter().flatten().rev().map(parse_msg).collect()),
-            Err(e) => Ev::Status(format!("Couldn't load older messages: {e}")),
+            Ok(v) => Ev::Older(channel, Ok(v.as_array().into_iter().flatten().rev().map(parse_msg).collect())),
+            Err(e) => Ev::Older(channel, Err(format!("Couldn't load older messages: {e}"))),
         };
         let _ = tx.send(ev);
         ctx.request_repaint();
@@ -1581,12 +1650,27 @@ mod tests {
 
     #[test]
     fn parses_edits() {
-        let full = parse_edit(&json!({"id": "m", "channel_id": "c", "content": "new", "embeds": []}));
-        assert!(matches!(full, Ev::Edit { content: Some((c, _)), media: Some(m), .. } if c == "new" && m.is_empty()));
-        let embeds_only = parse_edit(&json!({"id": "m", "channel_id": "c", "embeds": []})); // link preview arrived later
-        assert!(matches!(embeds_only, Ev::Edit { content: None, media: Some(_), .. }));
-        let m = parse_msg(&json!({"id": "1", "author": {"username": "bob", "global_name": "Bob"}, "edited_timestamp": "2026-01-01T00:00:00+00:00"}));
-        assert!(m.edited && m.username == "bob" && m.author == "Bob");
+        // Real user edit: updates content, resolves mentions + channels, records MessageLogger history, marks edited
+        let mut m = parse_msg(&json!({"id": "m", "channel_id": "c", "content": "old", "author": {"username": "bob", "global_name": "Bob"},
+            "attachments": [{"filename": "doc.pdf", "url": "https://cdn/doc.pdf", "size": 42}]}));
+        assert!(!m.edited && m.attachments == 1 && m.media.len() == 1);
+        // Partial embed unfurl (no content, no attachments, no edited_timestamp) keeps attachments and does not mark edited
+        apply_edit(&mut m, &json!({"id": "m", "channel_id": "c", "embeds": [{"type": "link", "url": "https://x.com", "title": "X"}]}), true, |_| {});
+        assert!(!m.edited && m.history.is_empty() && m.media.len() == 2);
+        // Real text edit
+        apply_edit(&mut m, &json!({"id": "m", "channel_id": "c", "content": "new <#9>", "edited_timestamp": "2026-01-01T00:00:00+00:00"}), true,
+            |t| *t = t.replace("<#9>", "#general"));
+        assert!(m.edited && m.content == "new #general" && m.raw == "new <#9>" && m.history == ["old"] && m.media.len() == 2);
+        // Partial GIF unfurl hides raw Tenor URL without marking message edited or polluting history
+        let mut gif = parse_msg(&json!({"id": "g", "channel_id": "c", "content": "https://tenor.com/view/cat-1", "author": {"username": "a"}}));
+        apply_edit(&mut gif, &json!({"id": "g", "channel_id": "c", "embeds": [{"type": "gifv", "url": "https://tenor.com/view/cat-1",
+            "video": {"url": "https://media.tenor.com/abcAAAPo/cat.mp4", "width": 200, "height": 100}}]}), true, |_| {});
+        assert!(!gif.edited && gif.content.is_empty() && gif.history.is_empty() && gif.media.len() == 1);
+        // Partial FakeNitro emoji unfurl suppresses duplicate image embed
+        let emoji_url = "https://cdn.discordapp.com/emojis/99.webp?size=48&name=pog";
+        let mut fn_msg = parse_msg(&json!({"id": "f", "channel_id": "c", "content": format!("hi [pog]({emoji_url})"), "author": {"username": "a"}}));
+        apply_edit(&mut fn_msg, &json!({"id": "f", "channel_id": "c", "embeds": [{"type": "image", "url": emoji_url, "thumbnail": {"proxy_url": "p"}}]}), true, |_| {});
+        assert!(fn_msg.media.is_empty() && !fn_msg.edited);
     }
 
     #[test]

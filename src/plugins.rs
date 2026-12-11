@@ -123,7 +123,8 @@ impl Settings {
         for (key, field) in flags() { v[key] = json!(*field(&mut copy)); }
         // written beside it, then swapped in: a crash mid-write would otherwise leave a half file and every setting lost
         let tmp = p.with_extension("json.tmp");
-        let _ = std::fs::create_dir_all(p.parent().unwrap()).and_then(|_| std::fs::write(&tmp, v.to_string())).and_then(|_| std::fs::rename(&tmp, &p));
+        if let Some(dir) = p.parent().filter(|d| !d.as_os_str().is_empty()) { let _ = std::fs::create_dir_all(dir); }
+        let _ = std::fs::write(&tmp, v.to_string()).and_then(|_| std::fs::rename(&tmp, &p));
     }
 }
 
@@ -134,18 +135,35 @@ fn is_tracking(key: &str) -> bool {
     key.starts_with("utm_") || EXACT.contains(&key)
 }
 
+/// Splits a whitespace-free token into `(leading_punct, http_url, trailing_punct)` if it wraps an http(s) URL.
+pub fn peel_url(word: &str) -> Option<(&str, &str, &str)> {
+    let lead = word.find("http://").or_else(|| word.find("https://"))?;
+    if !word[..lead].bytes().all(|b| matches!(b, b'<' | b'(' | b'[' | b'"' | b'\'')) { return None; }
+    let rest = &word[lead..];
+    let mut end = rest.len();
+    while end > 0 {
+        let b = rest.as_bytes()[end - 1];
+        let trim = matches!(b, b'>' | b']' | b'"' | b'\'' | b',' | b'.' | b';' | b':' | b'!')
+            || (b == b')' && rest[..end - 1].bytes().filter(|&c| c == b'(').count() <= rest[..end - 1].bytes().filter(|&c| c == b')').count());
+        if !trim { break; }
+        end -= 1;
+    }
+    let scheme_len = if rest.starts_with("https://") { 8 } else { 7 };
+    (end > scheme_len).then(|| (&word[..lead], &rest[..end], &rest[end..]))
+}
+
 /// ClearURLs: strips tracking parameters from every http(s) link in `text`, leaving everything else as typed.
 pub fn clear_urls(text: &str) -> String {
     text.split_inclusive(char::is_whitespace).map(|word| {
         let (body, ws) = word.split_at(word.trim_end().len());
-        if !(body.starts_with("http://") || body.starts_with("https://")) { return word.to_owned(); }
-        let Some((base, rest)) = body.split_once('?') else { return word.to_owned() };
+        let Some((pre, url, post)) = peel_url(body) else { return word.to_owned() };
+        let Some((base, rest)) = url.split_once('?') else { return word.to_owned() };
         let (query, frag) = rest.split_once('#').map_or((rest, None), |(q, f)| (q, Some(f)));
         let kept: Vec<&str> = query.split('&').filter(|p| !p.is_empty() && !is_tracking(p.split('=').next().unwrap_or(""))).collect();
-        let mut out = base.to_owned();
+        let mut out = format!("{pre}{base}");
         if !kept.is_empty() { out = format!("{out}?{}", kept.join("&")); }
         if let Some(f) = frag { out = format!("{out}#{f}"); }
-        out + ws
+        format!("{out}{post}{ws}")
     }).collect()
 }
 
@@ -160,6 +178,9 @@ mod tests {
         assert_eq!(clear_urls("https://a.com/?fbclid=1"), "https://a.com/");
         assert_eq!(clear_urls("no links? here=1 &utm_x=2"), "no links? here=1 &utm_x=2");
         assert_eq!(clear_urls("https://a.com/?q=1\nnext"), "https://a.com/?q=1\nnext");
+        assert_eq!(clear_urls("(see https://youtu.be/abc?si=XyZ) and <https://x.com/?utm_medium=s>."),
+            "(see https://youtu.be/abc) and <https://x.com/>.");
+        assert_eq!(peel_url("https://en.wikipedia.org/wiki/Rust_(lang)"), Some(("", "https://en.wikipedia.org/wiki/Rust_(lang)", "")));
     }
 
     #[test]

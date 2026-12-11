@@ -80,7 +80,8 @@ struct Shared {
     deafened: Arc<AtomicBool>,
     speaking: Arc<Mutex<HashMap<String, Instant>>>,
     dave: Arc<Mutex<Dave>>,
-    users: Arc<Mutex<HashMap<u32, u64>>>, // ssrc -> user id, from Speaking messages
+    users: Arc<Mutex<HashMap<u32, u64>>>, // ssrc -> user id, from Speaking / op 12 / DAVE
+    rtx: Arc<Mutex<HashMap<u32, u32>>>,   // rtx_ssrc -> video_ssrc, from op 12
     gate: Arc<AtomicU32>,
     volumes: Arc<Mutex<HashMap<u64, f32>>>,
     gains: (Arc<AtomicU32>, Arc<AtomicU32>), // (input, output)
@@ -141,7 +142,7 @@ pub fn start(t: Target, gate: f32, tx: Sender<Ev>, ctx: Context) -> Call {
     std::thread::spawn(move || {
         let r = (|| -> Result<(), Box<dyn Error>> {
             let dave = Dave::new(t.user_id.parse()?, t.channel_id.parse()?).map_err(|e| e.to_string())?;
-            let sh = Shared { stop: stop.clone(), muted, deafened, speaking, dave: Arc::new(Mutex::new(dave)), users: Arc::default(),
+            let sh = Shared { stop: stop.clone(), muted, deafened, speaking, dave: Arc::new(Mutex::new(dave)), users: Arc::default(), rtx: Arc::default(),
                 gate, volumes, gains, echo, reference: Arc::default(), camera, camera_key: Arc::default(), tiles, devices: (t.mic.clone(), t.speakers.clone()), tx: tx.clone(), stats: Arc::default() };
             run(&t, sh, &connected, &ctx)
         })();
@@ -327,8 +328,13 @@ fn run(t: &Target, sh: Shared, connected: &AtomicBool, ctx: &Context) -> Result<
                     },
                     Some(12) => if let Some(user) = d["user_id"].as_str().and_then(|u| u.parse::<u64>().ok()) { // someone's video ssrcs
                         let mut users = sh.users.lock().unwrap();
+                        let mut rtx = sh.rtx.lock().unwrap();
                         for ssrc in [&d["video_ssrc"], &d["audio_ssrc"]].into_iter().chain(d["streams"].as_array().into_iter().flatten().map(|s| &s["ssrc"])) {
                             if let Some(n) = ssrc.as_u64().filter(|&n| n != 0) { users.insert(n as u32, user); }
+                        }
+                        for (v, r) in [(&d["video_ssrc"], &d["rtx_ssrc"])].into_iter()
+                            .chain(d["streams"].as_array().into_iter().flatten().map(|s| (&s["ssrc"], &s["rtx_ssrc"]))) {
+                            if let (Some(vs), Some(rs)) = (v.as_u64().filter(|&n| n != 0), r.as_u64().filter(|&n| n != 0)) { rtx.insert(rs as u32, vs as u32); }
                         }
                     },
                     Some(9) => { resumes = 0; diag(&sh, "voice: resumed"); } // the server took us back: the call carries on
@@ -639,8 +645,9 @@ fn recv_loop(sock: UdpSocket, tr: &Transport, sh: &Shared, ctx: &Context, camera
         let Ok(n) = sock.recv(&mut buf) else { continue };
         let pkt = &buf[..n];
         if n >= 8 && (200..=206).contains(&pkt[1]) { // RTCP: someone watching our camera may want a keyframe
+            let Some(rest) = tr.open(pkt, 8) else { continue };
             let mut rtcp = pkt[..8].to_vec();
-            if let Some(rest) = tr.open(pkt, 8) { rtcp.extend(rest); }
+            rtcp.extend(rest);
             if rtcp_asks_for_keyframe(&rtcp) { sh.camera_key.store(true, Ordering::Relaxed); }
             // what the server says it got of our voice, to compare with what it says of our streams' video
             if rtcp[1] == 201 && rr_logged.elapsed() > Duration::from_secs(10) {
@@ -1282,7 +1289,7 @@ fn video_send_loop(sock: UdpSocket, tr: &Transport, ssrc: u32, sh: &Shared, ctx:
                 scale_nearest(&raw, sw, sh_, w, h, &mut scaled);
                 yuv.from_rgba(&scaled, w, h);
                 if camera && n % 2 == 0 { // your own preview: small, every other frame
-                    let (pw, ph) = (320, (h * 320 / w) & !1);
+                    let (pw, ph) = (320, ((h * 320 / w) & !1).max(2));
                     scale_nearest(&scaled, w, h, pw, ph, &mut small);
                     sh.tiles.lock().unwrap().insert(me, (Some(eframe::egui::ColorImage::from_rgba_unmultiplied([pw, ph], &small)), Instant::now()));
                     ctx.request_repaint(); // only the preview needs the window redrawn; a screen share doesn't
@@ -1375,8 +1382,9 @@ fn keyframe_requests(sock: UdpSocket, tr: &Transport, sh: &Shared, wants: &Atomi
         let Ok(n) = sock.recv(&mut buf) else { continue };
         changed = true;
         if n < 8 || !(200..=206).contains(&buf[1]) { *other.entry(buf.get(1).map_or(0, |b| b & 0x7f)).or_default() += 1; continue; } // RTP, not RTCP
+        let Some(rest) = tr.open(&buf[..n], 8) else { undecryptable += 1; continue };
         let mut rtcp = buf[..8].to_vec();
-        match tr.open(&buf[..n], 8) { Some(rest) => rtcp.extend(rest), None => undecryptable += 1 }
+        rtcp.extend(rest);
         let mut rest = rtcp.as_slice();
         while rest.len() >= 4 { // every packet in a compound one
             let (kind, len) = ((rest[1], rest[0] & 0x1f), 4 * (u16::from_be_bytes([rest[2], rest[3]]) as usize + 1));
@@ -1431,6 +1439,7 @@ fn fit_even(w: usize, h: usize, max: (usize, usize)) -> (usize, usize) {
 
 /// RGBA nearest-neighbour downscale: fast, and sharp enough for text on a screen share.
 fn scale_nearest(src: &[u8], sw: usize, sh: usize, w: usize, h: usize, out: &mut Vec<u8>) {
+    if sw == 0 || sh == 0 || w == 0 || h == 0 || src.len() < sw * sh * 4 { out.clear(); return; }
     out.resize(w * h * 4, 0);
     for y in 0..h {
         let row = (y * sh / h) * sw;
@@ -1555,7 +1564,7 @@ impl VideoIn {
         // RTP padding (the P bit), as for audio: the official client pads packets, and sends padding-only ones to probe
         // bandwidth; left in, those bytes end up inside the frame and break its DAVE trailer and the decoder
         let pad = if pkt[0] & 0x20 != 0 { plain.last().copied().unwrap_or(0) as usize } else { 0 };
-        let mut payload = plain.get(skip..plain.len().saturating_sub(pad)).unwrap_or_default();
+        let mut payload = plain.get(skip..plain.len().saturating_sub(pad))?;
         let seq = if rtx { // the original's sequence number comes first; a padding-only one (bandwidth probing) carries nothing
             if payload.len() < 3 { return None; }
             let original = u16::from_be_bytes([payload[0], payload[1]]);
@@ -1619,8 +1628,17 @@ impl VideoIn {
 
     /// One whole frame: DAVE, then the decoder (skipped while waiting for a keyframe: it would only show garbage).
     fn decode(&mut self, whole: &[u8], sh: &Shared) -> Option<eframe::egui::ColorImage> {
-        let user = sh.users.lock().unwrap().get(&self.ssrc).copied().unwrap_or(0);
-        let Some(annexb) = sh.dave.lock().unwrap().decrypt(user, whole) else { self.c[3] += 1; self.need_key = true; return None };
+        let user = sh.users.lock().unwrap().get(&self.ssrc).copied();
+        let first = sh.dave.lock().unwrap().decrypt(user.unwrap_or(0), whole);
+        let annexb = match first {
+            Some(a) => Some(a),
+            None if user.is_none() => {
+                let r = sh.dave.lock().unwrap().decrypt_unknown(whole);
+                r.map(|(u, a)| { sh.users.lock().unwrap().insert(self.ssrc, u); a })
+            }
+            None => None,
+        };
+        let Some(annexb) = annexb else { self.c[3] += 1; self.need_key = true; return None };
         if self.need_key {
             if !split_annexb(&annexb).iter().any(|n| n.first().is_some_and(|b| b & 0x1f == 5)) { self.c[5] += 1; return None; }
             self.need_key = false; // a keyframe (IDR): everything after it can be shown again
@@ -1667,9 +1685,9 @@ fn header_extension(ext: &[u8], want: u8) -> Option<&[u8]> {
 fn transport_seq(pkt: &[u8], tr: &Transport) -> Option<u16> {
     if pkt.len() < 12 || pkt[0] & 0x10 == 0 { return None; }
     let header_len = 12 + 4 * (pkt[0] & 0x0f) as usize + 4;
+    let plain = tr.open(pkt, header_len)?;
     if pkt.get(header_len - 4..header_len - 2) != Some(&[0xBE, 0xDE][..]) { return None; }
     let skip = 4 * u16::from_be_bytes([pkt[header_len - 2], pkt[header_len - 1]]) as usize;
-    let plain = tr.open(pkt, header_len)?;
     header_extension(plain.get(..skip)?, TRANSPORT_SEQ).filter(|v| v.len() == 2).map(|v| u16::from_be_bytes([v[0], v[1]]))
 }
 
@@ -1873,8 +1891,9 @@ fn camera_recv_loop(packets: std::sync::mpsc::Receiver<Vec<u8>>, sock: UdpSocket
             Ok(pkt) => {
                 let ssrc = u32::from_be_bytes([pkt[8], pkt[9], pkt[10], pkt[11]]);
                 let rtx = pkt[1] & 0x7f == RTX;
-                // a retransmission comes on the sender's second ssrc (the video one plus one); only for a sender we know
-                let video = match (rtx, senders.entry(if rtx { ssrc.wrapping_sub(1) } else { ssrc })) {
+                // a retransmission comes on the sender's rtx ssrc (from op 12, else the video one plus one); only for a sender we know
+                let target = if rtx { sh.rtx.lock().unwrap().get(&ssrc).copied().unwrap_or_else(|| ssrc.wrapping_sub(1)) } else { ssrc };
+                let video = match (rtx, senders.entry(target)) {
                     (_, std::collections::hash_map::Entry::Occupied(e)) => Some(e.into_mut()),
                     (false, std::collections::hash_map::Entry::Vacant(e)) => VideoIn::new().ok().map(|v| e.insert(v)),
                     (true, _) => None,
@@ -2148,7 +2167,7 @@ mod tests {
         let mut dave = crate::dave::Dave::new(1, 2).unwrap();
         dave.test_keys(1);
         Shared { stop: Arc::default(), muted: Arc::default(), deafened: Arc::default(), speaking: Arc::default(), dave: Arc::new(Mutex::new(dave)),
-            users: Arc::new(Mutex::new(HashMap::from([(77, 1)]))), gate: Arc::default(), volumes: Arc::default(),
+            users: Arc::new(Mutex::new(HashMap::from([(77, 1)]))), rtx: Arc::default(), gate: Arc::default(), volumes: Arc::default(),
             gains: Default::default(), echo: Arc::default(), reference: Arc::default(), camera: Arc::default(), camera_key: Arc::default(),
             tiles: Arc::default(), devices: Default::default(), stats: Arc::default(), tx: std::sync::mpsc::channel().0 }
     }
@@ -2211,6 +2230,16 @@ mod tests {
         let mut video = VideoIn::new().unwrap();
         let pictures: Vec<_> = sent.iter().filter_map(|p| video.packet(p, false, &tr, &sh)).collect();
         assert_eq!((pictures.len(), video.c[3], video.c[4]), (1, 0, 0)); // a picture; no DAVE or decoder failures
+
+        // video arriving before op 12 maps its ssrc: decrypt_unknown identifies user 99 and remembers ssrc 88 -> 99
+        let mut sender99 = crate::dave::Dave::new(99, 2).unwrap();
+        sender99.test_keys(99);
+        sh.dave.lock().unwrap().test_keys(99);
+        sh.dave.lock().unwrap().version = 1;
+        let unknown_pkts = video_rtp(&sender99.encrypt_h264(&annexb).unwrap(), &mut seq, 12000, 88, &tr);
+        let mut video = VideoIn::new().unwrap();
+        assert_eq!(unknown_pkts.iter().filter_map(|p| video.packet(p, false, &tr, &sh)).count(), 1);
+        assert_eq!(sh.users.lock().unwrap().get(&88), Some(&99));
     }
 
     /// A keyframe's packets leave spread out at the rate, not all at once; a small frame isn't held back at all.
@@ -2389,6 +2418,8 @@ mod tests {
             assert_eq!(t.open(&pkt, 12).unwrap(), b"frame");
             let next = t.seal(&header, b"frame").unwrap(); // whoever sends next on the connection: a fresh nonce
             assert_eq!(&next[next.len() - 4..], &1u32.to_be_bytes());
+            // truncated RTP packets with extension flag and 0xBE 0xDE must return None, never panic
+            assert_eq!(transport_seq(&[0x90, 101, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0xBE, 0xDE], &t), None);
         }
     }
 

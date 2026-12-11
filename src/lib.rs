@@ -30,6 +30,7 @@ use std::time::Duration;
 const MAX_MSGS: usize = 200; // per channel, keeps memory flat in busy channels
 
 fn data_dir() -> Option<PathBuf> {
+    if cfg!(test) { return None; } // headless tests never touch the user's real %APPDATA%\dancord files
     let base = std::env::var_os("APPDATA").or(std::env::var_os("XDG_CONFIG_HOME")).map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
     Some(base.join("dancord"))
@@ -146,6 +147,8 @@ struct App {
     voice_session: Option<String>,
     voice_server: Option<(String, String, String)>, // (token, endpoint, server id)
     ring_on_join: bool,
+    self_mute: bool,
+    self_deaf: bool,
     call: Option<call::Call>,
     incoming: Option<String>,                  // DM channel whose call is ringing us
     voice_flags: HashMap<String, discord::VoiceFlags>, // user id -> muted / deafened / streaming
@@ -233,7 +236,7 @@ impl App {
         let mut app = App { ctx: ctx.clone(), tx, rx, token: None, token_input: String::new(), me: String::new(), me_avatar: String::new(), me_id: String::new(), presence: HashMap::new(), nitro: false,
             settings: plugins::Settings::load(settings_path()), show_settings: false, show_members: true, collapsed: HashSet::new(), pane: Pane::List, touch: Touch::default(), member_lists: HashMap::new(), relationships: HashMap::new(), friends_tab: 0, friend_name: String::new(), friend_result: None, unfriend: None, update: None, updating: None, update_note: None, camera_sent: false, tile_tex: HashMap::new(), go_live: None, share: Default::default(), viewer: None, status: String::new(),
             gw: None, gw_done: None, users: HashMap::new(), usernames: HashMap::new(), in_voice: HashMap::new(), joining: None, reconnect: None, voice_session: None, voice_server: None,
-            ring_on_join: false, call: None, incoming: None, voice_flags: HashMap::new(), sharing: None, watching: None, pending_watch: None,
+            ring_on_join: false, self_mute: false, self_deaf: false, call: None, incoming: None, voice_flags: HashMap::new(), sharing: None, watching: None, pending_watch: None,
             stream_frame: Arc::default(), stream_tex: None, reply_to: None, editing: None, typing: HashMap::new(),
             typing_sent: std::time::Instant::now() - Duration::from_secs(60), history_done: Default::default(), scrolled_back: HashSet::new(), loading_older: None, menu: None, profile: None, settings_tab: 0, devices: None, zoom_draft: None, dm_filter: String::new(),
             guilds: Vec::new(), guild: 0, channel: None, msgs: HashMap::new(), input: String::new(), picker: None, pins: None, invites: HashMap::new(), joining_invites: HashSet::new(), join_box: None, go_to: None, tray: None, rang: false, emoji_pick: 0, mention_pick: 0, gif_query: String::new(), gifs: Vec::new(), playing: None, uploads: Vec::new(), overlay: (std::time::Instant::now(), None), overlay_failed: false, video: None, video_volume: 1.0, video_prev_volume: 1.0, video_fullscreen: None, video_vol_drag: false, sounds: Default::default(), last_channel: HashMap::new(), unread: HashSet::new(), mentions: HashMap::new(), ctx_menu: None, paste_down: false, staged: HashMap::new(), too_big: false, msg_heights: HashMap::new(), invited: HashSet::new(), invite_box: None, server_settings: None,
@@ -286,10 +289,24 @@ impl App {
         match ev {
             Ev::Ready { me, me_id, avatar, status, nitro, guilds, presences } => {
                 log(&format!("Logged in as {me}"));
+                let prev_guild = self.guilds.get(self.guild).map(|g| g.id.clone());
                 // READY lists everyone online now and no one else: anyone missing went offline meanwhile, so replace, not add
                 self.presence = presences.into_iter().collect();
                 self.presence.insert(me_id.clone(), discord::Presence { status, ..Default::default() });
                 (self.me, self.me_id, self.me_avatar, self.guilds, self.nitro) = (me, me_id, avatar, guilds, nitro);
+                match prev_guild.and_then(|id| self.guilds.iter().position(|g| g.id == id)) {
+                    Some(i) => {
+                        self.guild = i;
+                        if self.channel.as_ref().is_some_and(|ch| !self.guilds[i].channels.iter().any(|c| &c.id == ch)) {
+                            self.channel = None;
+                        }
+                    }
+                    None => {
+                        self.guild = 0;
+                        self.channel = None;
+                        self.ctx_menu = None;
+                    }
+                }
                 self.status.clear();
                 self.save_token();
                 // a fresh READY (e.g. after a reconnect) re-sends who's in which call; drop what went stale meanwhile.
@@ -300,16 +317,12 @@ impl App {
                 if let Some((None, ch)) = self.reconnect.clone() { self.gateway(discord::call_connect_cmd(&ch)); }
             }
             Ev::Presence(id, p) => { self.presence.insert(id, p); }
-            Ev::Edit { channel_id, id, content, media } => {
+            Ev::Edit(d) => {
+                let (channel_id, id) = (discord::s(&d["channel_id"]), discord::s(&d["id"]));
                 let keep = self.settings.message_logger;
+                let guilds = &self.guilds;
                 if let Some(m) = self.msgs.get_mut(&channel_id).and_then(|l| l.iter_mut().find(|m| m.id == id)) {
-                    if let Some((c, raw)) = content.filter(|(c, _)| *c != m.content) {
-                        m.raw = raw;
-                        let old = std::mem::replace(&mut m.content, c);
-                        if keep && !old.is_empty() { m.history.push(old); }
-                        m.edited = true;
-                    }
-                    if let Some(media) = media { m.media = media; }
+                    discord::apply_edit(m, &d, keep, |t| name_channels_in(guilds, t));
                 }
             }
             Ev::Delete { channel_id, id } => if let Some(list) = self.msgs.get_mut(&channel_id) {
@@ -325,7 +338,44 @@ impl App {
                     Some(x) => *x = g,
                     None => self.guilds.push(g),
                 }
+                if self.guilds.get(self.guild).is_some_and(|x| x.id == id)
+                    && self.channel.as_ref().is_some_and(|ch| !self.guilds[self.guild].channels.iter().any(|c| &c.id == ch))
+                {
+                    self.channel = None;
+                }
                 if self.go_to.as_ref() == Some(&id) { self.go_to = None; self.open_guild(&id); } // the one just joined
+            }
+            Ev::GuildUpdate(mut g) => if let Some(existing) = self.guilds.iter_mut().find(|x| x.id == g.id) {
+                g.channels = std::mem::take(&mut existing.channels);
+                *existing = g;
+            },
+            Ev::ChannelUpsert { guild_id, mut channel } => match guild_id {
+                None => if let Some(dms) = self.guilds.first_mut() {
+                    match dms.channels.iter_mut().find(|c| c.id == channel.id) {
+                        Some(existing) => *existing = channel,
+                        None => dms.channels.insert(0, channel),
+                    }
+                },
+                Some(gid) => if let Some(g) = self.guilds.iter_mut().find(|g| g.id == gid) {
+                    match g.channels.iter_mut().find(|c| c.id == channel.id) {
+                        Some(existing) => {
+                            channel.category = std::mem::take(&mut existing.category);
+                            *existing = channel;
+                        }
+                        None => g.channels.push(channel),
+                    }
+                },
+            },
+            Ev::ChannelDelete { guild_id, id } => {
+                let target = match guild_id {
+                    Some(gid) => self.guilds.iter_mut().find(|g| g.id == gid),
+                    None => self.guilds.first_mut(),
+                };
+                if let Some(g) = target { g.channels.retain(|c| c.id != id); }
+                self.mark_read([&id]);
+                self.msgs.remove(&id);
+                if self.channel.as_ref() == Some(&id) { self.channel = None; }
+                if self.joining.as_ref().is_some_and(|(_, c)| *c == id) { self.end_call(); }
             }
             Ev::Invite(code, got) => { self.invites.insert(code, Some(got)); }
             Ev::InviteMade(guild, got) => if let Some((g, link)) = &mut self.invite_box { if *g == guild { *link = Some(got); } },
@@ -335,12 +385,17 @@ impl App {
                     Ok(id) => {
                         self.join_box = None;
                         // a server: open it once it's here (now, if it already is); a group DM turns up in the DMs
-                        if !id.is_empty() && !self.open_guild(&id) { self.go_to = Some(id); }
+                        if id.is_empty() { self.switch_guild(0); }
+                        else if !self.open_guild(&id) { self.go_to = Some(id); }
                     }
                     Err(e) => self.status = format!("Couldn't join: {e}"),
                 }
             }
             Ev::GuildGone(id) => if let Some(j) = self.guilds.iter().position(|g| g.id == id && g.id != "@me") {
+                let chs: Vec<String> = self.guilds[j].channels.iter().map(|c| c.id.clone()).collect();
+                self.mark_read(&chs);
+                self.member_lists.remove(&id);
+                if self.joining.as_ref().is_some_and(|(g, _)| g.as_deref() == Some(id.as_str())) { self.end_call(); }
                 self.guilds.remove(j);
                 self.ctx_menu = None; // it may point at a server by its place in the list
                 if self.guild == j { self.guild = 0; self.channel = None; } // we were in it: back to DMs
@@ -451,12 +506,20 @@ impl App {
                 self.handle(Ev::Status(e));
             }
             Ev::History(ch, Ok(mut list)) => {
+                if list.len() < 50 { self.history_done.insert(ch.clone()); }
                 self.remember_authors(&list);
                 self.name_all(&mut list);
+                if let Some(live) = self.msgs.remove(&ch) {
+                    for m in live { if !list.iter().any(|x| x.id == m.id) { list.push(m); } }
+                }
                 self.msgs.insert(ch, list);
             }
-            Ev::Older(ch, mut list) => {
-                self.loading_older = None;
+            Ev::Older(ch, Err(e)) => {
+                if self.loading_older.as_ref() == Some(&ch) { self.loading_older = None; }
+                self.handle(Ev::Status(e));
+            }
+            Ev::Older(ch, Ok(mut list)) => {
+                if self.loading_older.as_ref() == Some(&ch) { self.loading_older = None; }
                 self.scrolled_back.insert(ch.clone());
                 if list.len() < 50 { self.history_done.insert(ch.clone()); } // reached the channel's first message
                 self.remember_authors(&list);
@@ -541,7 +604,7 @@ impl App {
         self.end_call(); // no separate leave: joining the new call moves us out of the old one, as Discord's app does
         self.reconnect = None;
         self.ring_on_join = guild.is_none() && self.in_voice.get(&channel).is_none_or(|p| p.is_empty());
-        self.gateway(discord::voice_state_cmd(guild.as_deref(), Some(&channel), false, false, false));
+        self.gateway(discord::voice_state_cmd(guild.as_deref(), Some(&channel), self.self_mute, self.self_deaf, false));
         (self.voice_session, self.voice_server, self.incoming) = (None, None, None);
         save_last_call(last_call_path(), guild.as_deref(), &channel);
         self.joining = Some((guild, channel));
@@ -691,12 +754,12 @@ impl App {
         let me = self.me_id.clone();
         let frame = self.stream_frame.clone();
         let share = self.share.clone();
-        let deaf = self.call.as_ref().is_some_and(|c| c.deafened.load(Ordering::Relaxed));
+        let deaf = self.self_deaf;
         for (slot, video) in [(&mut self.sharing, call::Video::Send(share)), (&mut self.watching, call::Video::Watch(frame))] {
             let Some(s) = slot.as_mut() else { continue };
             let (Some(rtc), Some((endpoint, token)), None) = (&s.rtc, &s.server, &s.conn) else { continue };
             // a stream's DAVE group is keyed one below its media server id (as Discord's clients do)
-            let dave_channel = rtc.parse::<u64>().map_or_else(|_| rtc.clone(), |n| (n - 1).to_string());
+            let dave_channel = rtc.parse::<u64>().map_or_else(|_| rtc.clone(), |n| n.saturating_sub(1).to_string());
             let t = call::Target { endpoint: endpoint.clone(), token: token.clone(), session_id: session.clone(), server_id: rtc.clone(),
                 user_id: me.clone(), channel_id: dave_channel, mic: String::new(), speakers: self.settings.speakers.clone(), video: Some(video), volumes: HashMap::new(),
                 gains: (1.0, self.settings.stream_volume * self.settings.output_volume), echo: false };
@@ -787,6 +850,7 @@ impl App {
     /// exclusive fullscreen hides it; hooking means injecting into games, which anti-cheat flags.
     #[cfg(windows)]
     fn game_overlay(&mut self, ctx: &egui::Context) {
+        if cfg!(test) { return; }
         let Some((_, channel)) = self.joining.clone().filter(|_| self.settings.game_overlay && !self.overlay_failed) else { self.overlay.1 = None; return };
         if self.overlay.0.elapsed() > Duration::from_secs(1) { // looking costs a few system calls: once a second is plenty
             let ppp = ctx.native_pixels_per_point().unwrap_or(1.0);
@@ -835,15 +899,24 @@ impl App {
             user_id: self.me_id.clone(), channel_id: channel.clone(), mic: self.settings.mic.clone(), speakers: self.settings.speakers.clone(), video: None,
             volumes: self.settings.volumes.keys().chain(&self.settings.muted_users).filter_map(|id| Some((id.parse().ok()?, self.gain_of(id)))).collect(),
             gains: (self.settings.input_volume, self.settings.output_volume), echo: self.settings.echo_cancellation };
-        self.call = Some(call::start(t, self.settings.mic_gate, self.tx.clone(), self.ctx.clone()));
+        let c = call::start(t, self.settings.mic_gate, self.tx.clone(), self.ctx.clone());
+        c.muted.store(self.self_mute, Ordering::Relaxed);
+        c.deafened.store(self.self_deaf, Ordering::Relaxed);
+        self.call = Some(c);
         if std::mem::take(&mut self.ring_on_join) { discord::ring(self.token.clone().unwrap(), channel.clone()); }
     }
 
-    /// Mute / deafen: stops our audio locally and shows the icon to others.
+    /// Mute / deafen: stops our audio locally (even before joining or across channel switches) and shows the icon to others.
     fn set_voice_flags(&mut self, mute: bool, deaf: bool) {
-        let Some(c) = &self.call else { return };
-        c.muted.store(mute, Ordering::Relaxed);
-        c.deafened.store(deaf, Ordering::Relaxed);
+        (self.self_mute, self.self_deaf) = (mute, deaf);
+        if !self.me_id.is_empty() {
+            let f = self.voice_flags.entry(self.me_id.clone()).or_default();
+            (f.muted, f.deaf) = (mute, deaf);
+        }
+        if let Some(c) = &self.call {
+            c.muted.store(mute, Ordering::Relaxed);
+            c.deafened.store(deaf, Ordering::Relaxed);
+        }
         if let Some(w) = self.watching.as_ref().and_then(|w| w.conn.as_ref()) { w.deafened.store(deaf, Ordering::Relaxed); } // a stream's sound too
         if let Some((guild, channel)) = self.joining.clone() {
             self.gateway(discord::voice_state_cmd(guild.as_deref(), Some(&channel), mute, deaf, self.camera_sent));
@@ -864,7 +937,7 @@ impl App {
         let mut clicks = CallClicks::default();
         let Some((_, channel)) = self.joining.clone() else { return clicks };
         let connected = self.call.as_ref().is_some_and(|c| c.connected.load(Ordering::Relaxed));
-        let (muted, deaf) = self.call.as_ref().map_or((false, false), |c| (c.muted.load(Ordering::Relaxed), c.deafened.load(Ordering::Relaxed)));
+        let (muted, deaf) = (self.self_mute, self.self_deaf);
         let speaking = self.call.as_ref().map(|c| c.speaking.lock().unwrap().clone()).unwrap_or_default();
         Frame::new().fill(PANEL).corner_radius(8).stroke(Stroke::new(1.0, CARD_EDGE)).outer_margin(Margin { left: 8, right: 8, top: 0, bottom: 0 }).inner_margin(10).show(ui, |ui| {
             ui.label(RichText::new(if connected { "Voice Connected" } else { "Connecting…" }).strong().color(if connected { ONLINE } else { WARN }));
@@ -911,11 +984,9 @@ impl App {
 
     /// Discord's rules: unmuting also undeafens; deafening mutes, undeafening unmutes.
     fn apply_call_clicks(&mut self, c: CallClicks) {
-        if let Some(call) = &self.call {
-            let (muted, deafened) = (call.muted.load(Ordering::Relaxed), call.deafened.load(Ordering::Relaxed));
-            if c.mute { self.set_voice_flags(!muted, deafened && !muted); self.sounds.play(if muted { Sfx::Unmute } else { Sfx::Mute }); }
-            if c.deaf { self.set_voice_flags(!deafened, !deafened); self.sounds.play(if deafened { Sfx::Undeafen } else { Sfx::Deafen }); }
-        }
+        let (muted, deafened) = (self.self_mute, self.self_deaf);
+        if c.mute { self.set_voice_flags(!muted, deafened && !muted); self.sounds.play(if muted { Sfx::Unmute } else { Sfx::Mute }); }
+        else if c.deaf { self.set_voice_flags(!deafened, !deafened); self.sounds.play(if deafened { Sfx::Undeafen } else { Sfx::Deafen }); }
         if c.share { if self.sharing.is_some() { self.stop_share() } else { self.open_picker() } }
         // the camera button, or the call turning the camera back off (none found): tell Discord either way
         if let Some(call) = &self.call {
@@ -923,8 +994,7 @@ impl App {
             let on = call.camera.load(Ordering::Relaxed);
             if on != self.camera_sent {
                 self.camera_sent = on;
-                let (muted, deaf) = (call.muted.load(Ordering::Relaxed), call.deafened.load(Ordering::Relaxed));
-                self.set_voice_flags(muted, deaf);
+                self.set_voice_flags(self.self_mute, self.self_deaf);
             }
         }
         if let (Some(user), Some((guild, channel))) = (c.watch, self.joining.clone()) { self.watch(guild, channel, &user); }
@@ -956,7 +1026,8 @@ impl App {
     fn save_token(&self) {
         // shortcut: token is stored in plain text; move to the OS keyring if this ever ships to others.
         if let (Some(p), Some(t)) = (token_path(), &self.token) {
-            let _ = std::fs::create_dir_all(p.parent().unwrap()).and_then(|_| std::fs::write(&p, t));
+            if let Some(dir) = p.parent().filter(|d| !d.as_os_str().is_empty()) { let _ = std::fs::create_dir_all(dir); }
+            let _ = std::fs::write(&p, t);
         }
     }
 
@@ -1069,6 +1140,7 @@ impl App {
     /// Files copied in Explorer, the moment Ctrl+V goes down. egui-winit swallows Ctrl+V and only passes on
     /// text or a picture, so the key is read from Windows directly.
     fn pasted_files(&mut self) -> Vec<PathBuf> {
+        if cfg!(test) || !self.ctx.input(|i| i.focused) { self.paste_down = false; return Vec::new(); }
         #[cfg(windows)] {
             use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_V};
             let down = unsafe { GetKeyState(VK_CONTROL.0 as i32) < 0 && GetKeyState(VK_V.0 as i32) < 0 };
@@ -1520,7 +1592,7 @@ impl App {
                 ui.horizontal_centered(|ui| {
                     let mine = status_of(&self.me_id).unwrap_or("online");
                     if avatar(ui, &self.me, &self.me_avatar, 32.0, Some(mine), PANEL).on_hover_text("Your profile").clicked() { profile_click = Some(self.me_id.clone()); }
-                    let (muted, deaf) = self.call.as_ref().map_or((false, false), |c| (c.muted.load(Ordering::Relaxed), c.deafened.load(Ordering::Relaxed)));
+                    let (muted, deaf) = (self.self_mute, self.self_deaf);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 0.0;
                         settings_click = icon_button(ui, "⚙", false, "User Settings").clicked();
@@ -1707,10 +1779,11 @@ impl App {
                     (None, Some((_, who))) => Some(format!("Replying to {who}")),
                     _ => None,
                 };
+                let overlay_open = self.overlay_open();
                 if let Some(text) = bar {
                     ui.horizontal(|ui| {
                         rich_text(ui, &text, 13.0, false, |t| RichText::new(t).small().color(MUTED));
-                        if ui.small_button("✕").clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
+                        if ui.small_button("✕").clicked() || (!overlay_open && ui.input(|i| i.key_pressed(Key::Escape))) {
                             if self.editing.take().is_some() { self.input.clear(); }
                             self.reply_to = None;
                         }
@@ -1923,7 +1996,7 @@ impl App {
                             }
                         });
                     }
-                    let mut prev: Option<(&str, i64)> = None; // (author, time) of the last normal message
+                    let mut prev: Option<(&str, &str, i64)> = None; // (author_id, author, time) of the last normal message
                     let mut day = None;
                     for m in list {
                         let d = chrono::DateTime::from_timestamp(m.when, 0).map(|t| t.with_timezone(&chrono::Local).date_naive());
@@ -1945,8 +2018,8 @@ impl App {
                             continue;
                         }
                         // Discord groups an author's messages unless 7+ minutes pass or one is a reply
-                        let first = !prev.is_some_and(|(a, t)| a == m.author && m.when - t < 7 * 60) || m.reply.is_some();
-                        prev = Some((&m.author, m.when));
+                        let first = !prev.is_some_and(|(id, a, t)| id == m.author_id && a == m.author && m.when - t < 7 * 60) || m.reply.is_some();
+                        prev = Some((&m.author_id, &m.author, m.when));
                         let top = ui.cursor().top();
                         if let Some(&(w, h)) = heights.get(&m.id) && w == width && (top > view.bottom() || top + h < view.top()) {
                             ui.add_space(h);
@@ -2052,8 +2125,9 @@ impl App {
                                     ui.spacing_mut().item_spacing.x = 2.0;
                                     for e in ["❤️", "👍", "🔥"] {
                                         let Some(png) = discord::twemoji(e) else { continue };
+                                        let add = !m.reactions.iter().any(|r| r.key == e && r.me);
                                         if ui.add(egui::Button::image(twemoji_image(e, png).fit_to_exact_size(Vec2::splat(18.0))).frame(false)).on_hover_text("React").clicked() {
-                                            action = Some(Action::React(m.id.clone(), e.to_owned(), true));
+                                            action = Some(Action::React(m.id.clone(), e.to_owned(), add));
                                         }
                                     }
                                     if ui.add(egui::Button::new(RichText::new("↩").size(16.0)).frame(false)).on_hover_text("Reply").clicked() {
@@ -2177,7 +2251,11 @@ impl App {
             let guild = self.guild_of(&channel).unwrap_or("@me").to_owned();
             let m = self.menu.take().unwrap();
             match what {
-                "react" => discord::react(token, channel, m.id, emoji, true, tx, c),
+                "react" => {
+                    let add = !self.msgs.get(&channel).and_then(|l| l.iter().find(|x| x.id == m.id))
+                        .is_some_and(|x| x.reactions.iter().any(|r| r.key == emoji && r.me));
+                    discord::react(token, channel, m.id, emoji, add, tx, c);
+                }
                 "open_video" => if let Some(u) = m.video_link { ctx.open_url(egui::OpenUrl::new_tab(u)); }
                 "copy_video" => if let Some(u) = m.video_link { ctx.copy_text(u); }
                 "reply" => { self.reply_to = Some((m.id, m.author)); self.editing = None; ctx.memory_mut(|mem| mem.request_focus(composer_id())); }
@@ -2317,6 +2395,7 @@ impl App {
             ("close", Target::Dm { id, .. }) => {
                 discord::close_channel(token, id.clone(), tx, ctx);
                 if let Some(dms) = self.guilds.first_mut() { dms.channels.retain(|c| c.id != id); }
+                self.mark_read([&id]);
                 if self.channel.as_ref() == Some(&id) { self.channel = None; }
             }
             ("copy_user", Target::Dm { user: id, .. } | Target::User { id }) => ctx.copy_text(id),
@@ -2341,8 +2420,9 @@ impl App {
             ("message", Target::User { id }) => discord::open_dm(token, id, tx, ctx),
             ("mention", Target::User { id }) => {
                 let tag = self.mention_tag(&id);
+                let pad = if self.input.is_empty() || self.input.ends_with(char::is_whitespace) { "" } else { " " };
                 let at = self.input.len();
-                complete_emoji(&mut self.input, &mut self.mention_pick, &ctx, at, &format!("{tag} "));
+                complete_emoji(&mut self.input, &mut self.mention_pick, &ctx, at, &format!("{pad}{tag} "));
             }
             ("friend_add", Target::User { id }) => discord::set_friend(token, id, true, tx, ctx), // sends a request, or accepts theirs
             ("friend_drop", Target::User { id }) => discord::set_friend(token, id, false, tx, ctx),
@@ -2446,27 +2526,20 @@ impl App {
         out
     }
 
+    /// True when a modal, popup, menu, or fullscreen overlay is on top and owns the Escape key.
+    fn overlay_open(&self) -> bool {
+        self.menu.is_some() || self.ctx_menu.is_some() || self.picker.is_some() || self.pins.is_some()
+            || self.profile.is_some() || self.viewer.is_some() || self.video_fullscreen.is_some() || self.show_settings
+            || self.join_box.is_some() || self.too_big || self.invite_box.is_some() || self.server_settings.is_some() || self.go_live.is_some()
+    }
+
     fn name_all(&self, list: &mut [Msg]) {
         for m in list { self.name_channels(&mut m.content); }
     }
 
     /// `<#id>` becomes #channel-name for channels we know.
     fn name_channels(&self, text: &mut String) {
-        let mut from = 0; // past what's done: a "<#" that isn't a mention mustn't stop the ones after it
-        while let Some(at) = text[from..].find("<#") {
-            let start = from + at;
-            from = start + 2;
-            let Some(len) = text[start + 2..].find('>') else { break };
-            let id = &text[start + 2..start + 2 + len];
-            if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) { continue; }
-            let name = match self.find_channel(id) {
-                Some(n) if n.starts_with("# ") => n.replacen("# ", "#", 1),
-                Some(n) => format!("#{}", n.trim_start_matches("🔊 ")),
-                None => "#unknown-channel".to_owned(),
-            };
-            text.replace_range(start..start + 3 + len, &name);
-            from = start + name.len();
-        }
+        name_channels_in(&self.guilds, text);
     }
 
     /// In-app picture viewer: the image as large as fits, over a dimmed window. Click outside or Esc closes.
@@ -3138,7 +3211,8 @@ impl App {
                             });
                         });
                         if let Some(url) = send {
-                            discord::send_message(self.token.clone().unwrap(), channel.to_owned(), url, None, self.tx.clone(), self.ctx.clone());
+                            let reply = self.reply_to.take().map(|r| r.0);
+                            discord::send_message(self.token.clone().unwrap(), channel.to_owned(), url, reply, self.tx.clone(), self.ctx.clone());
                             self.picker = None;
                         }
                     }
@@ -3353,6 +3427,7 @@ fn suggest_mentions(text: &str, people: &[MentionCandidate], max: usize) -> Opti
     let typed = &text[at + 1..];
     if typed.chars().any(|c| c.is_whitespace() || c == '<' || c == '>') { return None; }
     let q = typed.to_lowercase();
+    if matches!(q.as_str(), "everyone" | "here") { return None; } // pressing Enter on @everyone / @here sends it as-is
     let mut ranked: Vec<(u8, usize, usize)> = people.iter().enumerate().filter_map(|(i, p)| {
         let u = p.username.to_lowercase();
         let n = p.name.to_lowercase();
@@ -3471,15 +3546,37 @@ fn rich_text(ui: &mut egui::Ui, text: &str, size: f32, wrap: bool, style: impl F
     if wrap { ui.horizontal_wrapped(row); } else { ui.horizontal(|ui| row(ui)); }
 }
 
-/// Text cut into (is a link, piece) runs: words starting http:// or https:// are links, the rest stays together.
+/// `<#id>` becomes #channel-name for channels in `guilds`.
+fn name_channels_in(guilds: &[Guild], text: &mut String) {
+    let mut from = 0; // past what's done: a "<#" that isn't a mention mustn't stop the ones after it
+    while let Some(at) = text[from..].find("<#") {
+        let start = from + at;
+        from = start + 2;
+        let Some(len) = text[start + 2..].find('>') else { break };
+        let id = &text[start + 2..start + 2 + len];
+        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) { continue; }
+        let found = guilds.iter().flat_map(|g| &g.channels).find(|c| c.id == id).map(|c| c.name.as_str());
+        let name = match found {
+            Some(n) if n.starts_with("# ") => n.replacen("# ", "#", 1),
+            Some(n) => format!("#{}", n.trim_start_matches("🔊 ")),
+            None => "#unknown-channel".to_owned(),
+        };
+        text.replace_range(start..start + 3 + len, &name);
+        from = start + name.len();
+    }
+}
+
+/// Text cut into (is a link, piece) runs: http:// and https:// links (even inside `<...>` or `(...)` or before punctuation)
+/// are split cleanly so trailing punctuation isn't part of the URL.
 fn split_links(t: &str) -> Vec<(bool, &str)> {
     let (mut out, mut start, mut at) = (Vec::new(), 0, 0);
     for word in t.split_inclusive(char::is_whitespace) {
         let w = word.trim_end();
-        if w.starts_with("https://") || w.starts_with("http://") {
-            if at > start { out.push((false, &t[start..at])); }
-            out.push((true, w));
-            start = at + w.len(); // its trailing space joins the next plain run
+        if let Some((pre, url, _)) = plugins::peel_url(w) {
+            let url_at = at + pre.len();
+            if url_at > start { out.push((false, &t[start..url_at])); }
+            out.push((true, url));
+            start = url_at + url.len(); // trailing punctuation and whitespace join the next plain run
         }
         at += word.len();
     }
@@ -4718,6 +4815,8 @@ mod tests {
         assert_eq!(split_links("see https://a.b/c now"), [(false, "see "), (true, "https://a.b/c"), (false, " now")]);
         assert_eq!(split_links("http://x"), [(true, "http://x")]);
         assert_eq!(split_links("no links"), [(false, "no links")]);
+        assert_eq!(split_links("in (https://a.b/c), or <https://d.e>!"),
+            [(false, "in ("), (true, "https://a.b/c"), (false, "), or <"), (true, "https://d.e"), (false, ">!")]);
     }
 
     /// Author names ask Noto Sans for weight 700: the variable font has to honour it (bold is wider).
@@ -4737,11 +4836,14 @@ mod tests {
         let people = vec![
             MentionCandidate { id: "111".into(), name: "Varmite".into(), username: "varmite".into(), avatar: String::new() },
             MentionCandidate { id: "222".into(), name: "John".into(), username: "john.doe".into(), avatar: String::new() },
+            MentionCandidate { id: "333".into(), name: "Everyone Bot".into(), username: "everyone_bot".into(), avatar: String::new() },
         ];
         let (at, list) = suggest_mentions("hey @va", &people, 8).unwrap();
         assert_eq!((at, list), (4, vec![0]));
         assert!(suggest_mentions("hey @", &people, 8).is_some()); // bare @ lists members
         assert!(suggest_mentions("mail@va", &people, 8).is_none()); // mid-word email
+        assert!(suggest_mentions("hey @everyone", &people, 8).is_none()); // never hijack @everyone or @here on Enter
+        assert!(suggest_mentions("hey @here", &people, 8).is_none());
 
         let table: Vec<(String, String, String)> = people.iter().map(|p| (p.id.clone(), p.username.clone(), p.name.clone())).collect();
         assert_eq!(expand_mentions("hi @varmite!", &table), "hi <@111>!");
@@ -4772,5 +4874,186 @@ mod tests {
             assert_eq!(colors, [("hi ".into(), TEXT), ("👋".into(), Color32::TRANSPARENT), ("🏽".into(), Color32::TRANSPARENT), ("!".into(), TEXT)]);
             assert_eq!(galley.text(), text); // cursor positions still match the real text
         }).textures_delta.clear();
+    }
+
+    /// Creates a completely headless `App` in memory (no window, no OpenGL, no tray icon, no network threads, no audio sink, no disk access).
+    fn headless_app() -> (App, Receiver<String>) {
+        let ctx = egui::Context::default();
+        apply_theme(&ctx);
+        install_fonts(&ctx);
+        let images = Arc::new(ImageCache::default());
+        ctx.add_texture_loader(images.clone());
+        let (tx, rx) = channel();
+        let (gw_tx, gw_rx) = channel();
+        let app = App {
+            ctx: ctx.clone(), tx, rx, token: Some("headless-token".into()), token_input: String::new(),
+            me: "Tester".into(), me_avatar: String::new(), me_id: "100".into(), presence: HashMap::new(), nitro: false,
+            settings: plugins::Settings::default(), show_settings: false, show_members: true, collapsed: HashSet::new(),
+            pane: Pane::List, touch: Touch::default(), member_lists: HashMap::new(), relationships: HashMap::new(),
+            friends_tab: 0, friend_name: String::new(), friend_result: None, unfriend: None, update: None, updating: None,
+            update_note: None, camera_sent: false, tile_tex: HashMap::new(), go_live: None, share: Default::default(),
+            viewer: None, status: String::new(), gw: Some(gw_tx), gw_done: None, users: HashMap::new(),
+            usernames: HashMap::new(), in_voice: HashMap::new(), joining: None, reconnect: None, voice_session: None,
+            voice_server: None, ring_on_join: false, self_mute: false, self_deaf: false, call: None, incoming: None,
+            voice_flags: HashMap::new(), sharing: None, watching: None, pending_watch: None, stream_frame: Arc::default(),
+            stream_tex: None, reply_to: None, editing: None, typing: HashMap::new(),
+            typing_sent: std::time::Instant::now() - Duration::from_secs(60), history_done: Default::default(),
+            scrolled_back: HashSet::new(), loading_older: None, menu: None, profile: None, settings_tab: 0, devices: None,
+            zoom_draft: None, dm_filter: String::new(), guilds: Vec::new(), guild: 0, channel: None, msgs: HashMap::new(),
+            input: String::new(), picker: None, pins: None, invites: HashMap::new(), joining_invites: HashSet::new(),
+            join_box: None, go_to: None, tray: None, rang: false, emoji_pick: 0, mention_pick: 0, gif_query: String::new(),
+            gifs: Vec::new(), playing: None, uploads: Vec::new(), overlay: (std::time::Instant::now(), None),
+            overlay_failed: false, video: None, video_volume: 1.0, video_prev_volume: 1.0, video_fullscreen: None,
+            video_vol_drag: false, sounds: Default::default(), last_channel: HashMap::new(), unread: HashSet::new(),
+            mentions: HashMap::new(), ctx_menu: None, paste_down: false, staged: HashMap::new(), too_big: false,
+            msg_heights: HashMap::new(), invited: HashSet::new(), invite_box: None, server_settings: None,
+            email: String::new(), password: String::new(), mfa_ticket: None, mfa_code: String::new(),
+            qr: None, qr_user: String::new(), qr_stop: Arc::default(), images,
+            logo: ctx.load_texture("logo", egui::ColorImage::from_rgba_unmultiplied([16, 16], &logo::logo_rgba(16)), Default::default()),
+        };
+        (app, gw_rx)
+    }
+
+    fn headless_frame(app: &mut App, mut raw: egui::RawInput) {
+        use eframe::App as _;
+        raw.screen_rect.get_or_insert(Rect::from_min_size(egui::Pos2::ZERO, vec2(1100.0, 700.0)));
+        while let Ok(ev) = app.rx.try_recv() { app.handle(ev); }
+        let ctx = app.ctx.clone();
+        app.raw_input_hook(&ctx, &mut raw);
+        ctx.run_ui(raw, |ui| {
+            if let Some(ch) = app.channel.clone().filter(|_| ui.input(|i| i.focused)) {
+                app.unread.remove(&ch);
+                app.mentions.remove(&ch);
+            }
+            app.update_bar(ui);
+            if app.token.is_some() { app.main_ui(ui); } else { app.login_ui(ui); }
+        }).textures_delta.clear();
+    }
+
+    fn test_guild(id: &str, name: &str, channels: Vec<discord::Channel>) -> Guild {
+        Guild { id: id.into(), name: name.into(), icon: String::new(), channels, emojis: Vec::new(),
+            stickers: Vec::new(), roles: HashMap::new(), owner: String::new() }
+    }
+
+    fn test_channel(id: &str, name: &str, voice: bool) -> discord::Channel {
+        discord::Channel { id: id.into(), name: name.into(), icon: String::new(), user_id: String::new(),
+            voice, members: Vec::new(), owner: String::new(), category: String::new() }
+    }
+
+    fn test_msg(id: &str, ch: &str, author_id: &str, content: &str, dm: bool) -> Msg {
+        Msg { id: id.into(), channel_id: ch.into(), author_id: author_id.into(), author: "Alice".into(),
+            username: "alice".into(), avatar: String::new(), content: content.into(), raw: content.into(),
+            when: 1_700_000_000, dm, mentioned: Vec::new(), media: Vec::new(), attachments: 0, edited: false,
+            deleted: false, history: Vec::new(), reply: None, reactions: Vec::new(), kind: 0 }
+    }
+
+    #[test]
+    fn headless_ui_preserves_edit_on_overlay_escape() {
+        let (mut app, _gw) = headless_app();
+        // Login screen renders headlessly without opening a window
+        app.token = None;
+        headless_frame(&mut app, egui::RawInput::default());
+        app.token = Some("headless-token".into());
+
+        app.handle(Ev::Ready {
+            me: "Tester".into(), me_id: "100".into(), avatar: String::new(), status: "online".into(), nitro: false,
+            guilds: vec![test_guild("@me", "Direct Messages", vec![]), test_guild("g1", "Server", vec![test_channel("c1", "# general", false)])],
+            presences: vec![],
+        });
+        app.guild = 1;
+        app.channel = Some("c1".into());
+        app.msgs.insert("c1".into(), vec![test_msg("m1", "c1", "100", "hello", false)]);
+        app.editing = Some("m1".into());
+        app.input = "draft edit in progress".into();
+        app.picker = Some(Picker::Emoji);
+
+        let esc = || {
+            let mut r = egui::RawInput { focused: true, ..Default::default() };
+            r.events.push(egui::Event::Key { key: Key::Escape, physical_key: Some(Key::Escape), pressed: true, repeat: false, modifiers: Modifiers::NONE });
+            r
+        };
+        // First Escape closes the open emoji picker without wiping the message edit
+        headless_frame(&mut app, esc());
+        assert!(app.picker.is_none());
+        assert_eq!(app.editing.as_deref(), Some("m1"));
+        assert_eq!(app.input, "draft edit in progress");
+
+        // Second Escape (with no overlay open) cancels the message edit and clears the box
+        headless_frame(&mut app, esc());
+        assert!(app.editing.is_none());
+        assert!(app.input.is_empty());
+    }
+
+    #[test]
+    fn mute_persists_before_and_across_voice_channels() {
+        let (mut app, gw) = headless_app();
+        // Pre-mute before joining any call
+        app.apply_call_clicks(CallClicks { mute: true, ..Default::default() });
+        assert!(app.self_mute && !app.self_deaf);
+
+        app.join_call(Some("g1".into()), "vc1".into());
+        let cmd1: serde_json::Value = serde_json::from_str(&gw.try_recv().unwrap()).unwrap();
+        assert_eq!((cmd1["op"].as_u64(), cmd1["d"]["channel_id"].as_str(), cmd1["d"]["self_mute"].as_bool()), (Some(4), Some("vc1"), Some(true)));
+
+        // Deafen mid-call, then switch to another voice channel: both self_mute and self_deaf stay true
+        app.apply_call_clicks(CallClicks { deaf: true, ..Default::default() });
+        assert!(app.self_mute && app.self_deaf);
+        let _ = gw.try_recv();
+        app.join_call(Some("g1".into()), "vc2".into());
+        let cmd2: serde_json::Value = serde_json::from_str(&gw.try_recv().unwrap()).unwrap();
+        assert_eq!((cmd2["d"]["channel_id"].as_str(), cmd2["d"]["self_mute"].as_bool(), cmd2["d"]["self_deaf"].as_bool()),
+            (Some("vc2"), Some(true), Some(true)));
+    }
+
+    #[test]
+    fn headless_events_new_dm_history_and_ready_reanchor() {
+        let (mut app, _gw) = headless_app();
+        app.handle(Ev::Ready {
+            me: "Tester".into(), me_id: "100".into(), avatar: String::new(), status: "online".into(), nitro: false,
+            guilds: vec![
+                test_guild("@me", "Direct Messages", vec![]),
+                test_guild("g1", "Alpha", vec![test_channel("c1", "# one", false)]),
+                test_guild("g2", "Beta", vec![test_channel("c2", "# two", false)]),
+            ],
+            presences: vec![],
+        });
+        app.guild = 2;
+        app.channel = Some("c2".into());
+
+        // Live READY where Alpha is temporarily unavailable: Beta shifts from index 2 -> 1, app.guild follows it
+        app.handle(Ev::Ready {
+            me: "Tester".into(), me_id: "100".into(), avatar: String::new(), status: "online".into(), nitro: false,
+            guilds: vec![
+                test_guild("@me", "Direct Messages", vec![]),
+                test_guild("g2", "Beta", vec![test_channel("c2", "# two", false)]),
+            ],
+            presences: vec![],
+        });
+        assert_eq!((app.guild, app.channel.as_deref()), (1, Some("c2")));
+
+        // Brand-new incoming DM via CHANNEL_CREATE + MESSAGE_CREATE appears in DMs and clears badge when viewed
+        let mut dm = test_channel("dm9", "Alice", false);
+        dm.user_id = "200".into();
+        app.handle(Ev::ChannelUpsert { guild_id: None, channel: dm });
+        assert_eq!(app.guilds[0].channels[0].id, "dm9");
+        app.handle(Ev::Message(test_msg("m1", "dm9", "200", "hey!", true)));
+        assert_eq!(app.mentions.get("dm9"), Some(&1));
+
+        app.guild = 0;
+        app.msgs.insert("dm9".into(), vec![test_msg("m1", "dm9", "200", "hey!", true)]);
+        app.channel = Some("dm9".into());
+        headless_frame(&mut app, egui::RawInput { focused: true, ..Default::default() });
+        assert!(!app.mentions.contains_key("dm9") && !app.unread.contains("dm9"));
+
+        // History arriving after a live gateway message keeps the live message, and failed Older resets loading_older
+        app.msgs.insert("c2".into(), vec![test_msg("live", "c2", "200", "arrived first", false)]);
+        app.handle(Ev::History("c2".into(), Ok(vec![test_msg("old", "c2", "200", "older", false)])));
+        let ids: Vec<&str> = app.msgs["c2"].iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["old", "live"]);
+        assert!(app.history_done.contains("c2"));
+
+        app.loading_older = Some("c2".into());
+        app.handle(Ev::Older("c2".into(), Err("offline".into())));
+        assert!(app.loading_older.is_none());
     }
 }

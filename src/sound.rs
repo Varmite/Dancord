@@ -124,6 +124,7 @@ impl Sounds {
     }
 
     fn add(&mut self, clip: Clip) {
+        if cfg!(test) { return; } // headless tests stay completely silent
         if self.sink.is_none() {
             // no speakers: stay quiet, try again next time
             self.sink = DeviceSinkBuilder::open_default_sink().ok().map(|mut s| { s.log_on_drop(false); s });

@@ -19,11 +19,13 @@ impl Yuv {
     /// From RGBA, BT.601 limited range (what openh264's own conversion makes, and what decoders assume without a VUI
     /// colour description), each 2×2 block's colour averaged. Split across the CPU's cores in bands of rows.
     pub fn from_rgba(&mut self, rgba: &[u8], w: usize, h: usize) {
-        debug_assert!(w % 2 == 0 && h % 2 == 0 && rgba.len() >= w * h * 4);
+        let (w, h) = (w & !1, h & !1);
+        debug_assert!(rgba.len() >= w * h * 4);
         (self.w, self.h) = (w, h);
         self.y.resize(w * h, 0);
         self.u.resize(w * h / 4, 0);
         self.v.resize(w * h / 4, 0);
+        if w == 0 || h == 0 || rgba.len() < w * h * 4 { return; }
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 8);
         let band = (h / 2).div_ceil(threads).max(1) * 2; // rows per thread, even
         std::thread::scope(|s| {
@@ -75,6 +77,7 @@ pub const KEYFRAME_SECONDS: u32 = 5;
 
 /// An H.264 encoder for one stream: Annex B access units out, SPS and PPS with every keyframe.
 pub struct H264 {
+    size: (usize, usize),
     fps: u32,
     bitrate: u32,
     screen: bool,
@@ -91,12 +94,16 @@ impl H264 {
     /// The graphics card's encoder if there is one that takes this size, else openh264. `screen`: tuned for screens
     /// (text, sharp edges) rather than cameras.
     pub fn new(w: usize, h: usize, fps: u32, bitrate: u32, screen: bool) -> Result<Self, Box<dyn Error>> {
-        Ok(H264 { fps, bitrate, screen, kind: Self::make(w, h, fps, bitrate, screen)? })
+        Ok(H264 { size: (w, h), fps, bitrate, screen, kind: Self::make(w, h, fps, bitrate, screen)? })
     }
 
     fn make(w: usize, h: usize, fps: u32, bitrate: u32, screen: bool) -> Result<Kind, Box<dyn Error>> {
         #[cfg(windows)]
         if let Ok(e) = card::Encoder::new(w as u32, h as u32, fps, bitrate) { return Ok(Kind::Card(e, Vec::new())); }
+        Self::make_software(fps, bitrate, screen)
+    }
+
+    fn make_software(fps: u32, bitrate: u32, screen: bool) -> Result<Kind, Box<dyn Error>> {
         use openh264::encoder::{BitRate, Encoder, EncoderConfig, FrameRate, UsageType};
         let usage = if screen { UsageType::ScreenContentRealTime } else { UsageType::CameraVideoRealTime };
         let config = EncoderConfig::new().bitrate(BitRate::from_bps(bitrate)).max_frame_rate(FrameRate::from_hz(fps as f32)).usage_type(usage);
@@ -130,14 +137,20 @@ impl H264 {
 
     /// One picture. `key`: make it a keyframe. May come back empty: the card works a frame behind (its output then
     /// arrives with the next call), and openh264 skips frames it can't fit in the bitrate.
-    pub fn encode(&mut self, yuv: &Yuv, key: bool) -> Result<Vec<u8>, Box<dyn Error>> {
+    pub fn encode(&mut self, yuv: &Yuv, mut key: bool) -> Result<Vec<u8>, Box<dyn Error>> {
+        if yuv.w < 2 || yuv.h < 2 { return Ok(Vec::new()); }
+        if self.size != (yuv.w, yuv.h) { // a resized window: a new encoder for the new size, starting with a keyframe
+            self.size = (yuv.w, yuv.h);
+            self.kind = match &self.kind {
+                #[cfg(windows)]
+                Kind::Card(..) => Self::make(yuv.w, yuv.h, self.fps, self.bitrate, self.screen)?,
+                Kind::Software(_) => Self::make_software(self.fps, self.bitrate, self.screen)?,
+            };
+            key = true;
+        }
         match &mut self.kind {
             #[cfg(windows)]
             Kind::Card(e, nv12) => {
-                if e.size != (yuv.w as u32, yuv.h as u32) { // a resized window: a new encoder for the new size
-                    self.kind = Self::make(yuv.w, yuv.h, self.fps, self.bitrate, self.screen)?;
-                    return self.encode(yuv, true);
-                }
                 yuv.nv12(nv12);
                 Ok(e.encode(nv12, key)?)
             }
@@ -199,6 +212,7 @@ impl H264Decoder {
 /// `rgba_rows`), the visible `w`×`h`. Split across the CPU's cores in bands of rows, as the other way.
 fn nv12_to_rgba(src: &[u8], stride: usize, rows: usize, w: usize, h: usize, out: &mut Vec<u8>) {
     out.resize(w * h * 4, 0);
+    if w < 2 || h < 2 { return; }
     let (y_plane, uv_plane) = src.split_at((stride * rows).min(src.len()));
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 8);
     let band = (h / 2).div_ceil(threads).max(1) * 2;
@@ -237,7 +251,6 @@ mod card {
         mft: IMFTransform,
         events: IMFMediaEventGenerator,
         codec: Option<ICodecAPI>,
-        pub size: (u32, u32),
         ids: (u32, u32),   // input and output stream ids
         wanted: u32,       // frames asked for and not yet given
         frame: i64,        // frames given, for sample times
@@ -336,7 +349,7 @@ mod card {
                 mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
                 mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
                 let events: IMFMediaEventGenerator = mft.cast()?;
-                Ok(Encoder { mft, events, codec, size: (w, h), ids, wanted: 0, frame: 0, frame_time: 10_000_000 / fps.max(1) as i64 })
+                Ok(Encoder { mft, events, codec, ids, wanted: 0, frame: 0, frame_time: 10_000_000 / fps.max(1) as i64 })
             }
         }
 
@@ -531,7 +544,7 @@ mod card {
                     let (mut p, mut len) = (std::ptr::null_mut(), 0u32);
                     buf.Lock(&mut p, None, Some(&mut len))?;
                     let src = std::slice::from_raw_parts(p, len as usize);
-                    if src.len() >= stride * rows + stride * (h / 2) && h <= rows { // a whole picture, as the layout says
+                    if w >= 2 && h >= 2 && src.len() >= stride * rows + stride * (h / 2) && h <= rows { // a whole picture, as the layout says
                         super::nv12_to_rgba(src, stride, rows, w, h, rgba);
                         got = Some((w, h));
                     }
@@ -633,5 +646,13 @@ mod tests {
             if let Ok(Some(pic)) = dec.decode(&[&[0, 0, 0, 1][..], nal].concat()) { size = Some(pic.dimensions()); }
         }
         assert_eq!(size, Some((w, h)));
+        // resizing a shared window under software encoding recreates the encoder and emits a fresh keyframe
+        let mut sw = H264 { size: (w, h), fps: 30, bitrate: 2_000_000, screen: true, kind: H264::make_software(30, 2_000_000, true).unwrap() };
+        assert!(!sw.encode(&yuv, true).unwrap().is_empty());
+        let (w2, h2) = (320, 180);
+        yuv.from_rgba(&rgba[..w2 * h2 * 4], w2, h2);
+        let resized = sw.encode(&yuv, false).unwrap();
+        let rtypes: Vec<u8> = crate::dave::nal_units(&resized).iter().filter_map(|n| n.first().map(|b| b & 0x1f)).collect();
+        assert!(rtypes.contains(&7) && rtypes.contains(&5), "resized software frame has SPS + IDR: {rtypes:?}");
     }
 }

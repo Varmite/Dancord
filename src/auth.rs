@@ -230,8 +230,9 @@ mod tests {
         let srv = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", srv.local_addr().unwrap());
         let t = std::thread::spawn(move || serve_captcha(srv, "PAGE"));
-        assert_eq!(ureq::get(&url).call().unwrap().body_mut().read_to_string().unwrap(), "PAGE");
-        ureq::get(format!("{url}/done?t=P1_abc.def-g")).call().unwrap();
+        let agent = ureq::Agent::config_builder().proxy(None).build().new_agent();
+        assert_eq!(agent.get(&url).call().unwrap().body_mut().read_to_string().unwrap(), "PAGE");
+        agent.get(format!("{url}/done?t=P1_abc.def-g")).call().unwrap();
         assert_eq!(t.join().unwrap().unwrap(), "P1_abc.def-g");
     }
 }

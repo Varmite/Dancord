@@ -243,7 +243,7 @@ impl Dave {
         if opus == SILENCE { return opus.to_vec(); }
         let nonce = self.nonce;
         self.nonce = self.nonce.wrapping_add(1);
-        seal(r.key(nonce >> 24), nonce, opus, &[])
+        seal(r.key(nonce >> 24), nonce, opus, &[]).unwrap()
     }
 
     /// Encrypts one H.264 frame (Annex B) for Go Live. Start codes, NAL headers and non-video NAL units
@@ -255,7 +255,7 @@ impl Dave {
         for _ in 0..10 {
             let nonce = self.nonce;
             self.nonce = self.nonce.wrapping_add(1);
-            let out = seal(r.key(nonce >> 24), nonce, &laid, &clear);
+            let out = seal(r.key(nonce >> 24), nonce, &laid, &clear)?;
             if !start_code_in_secret(&out, laid.len(), &clear) { return Some(out); }
         }
         None
@@ -438,17 +438,17 @@ fn interleave(frame: &[u8], clear: &[(usize, usize)], secret: &[u8]) -> Vec<u8> 
 }
 
 /// frame (readable ranges in the clear) | tag(8) | ULEB128 nonce | ULEB128 (offset, length) pairs | supplemental size | 0xFAFA
-fn seal(key: [u8; 16], nonce: u32, frame: &[u8], clear: &[(usize, usize)]) -> Vec<u8> {
+fn seal(key: [u8; 16], nonce: u32, frame: &[u8], clear: &[(usize, usize)]) -> Option<Vec<u8>> {
     let (aad, mut secret) = split(frame, clear);
-    let tag = Aes128Gcm::new(&key.into()).encrypt_in_place_detached(Nonce::from_slice(&full_nonce(nonce)), &aad, &mut secret).unwrap();
+    let tag = Aes128Gcm::new(&key.into()).encrypt_in_place_detached(Nonce::from_slice(&full_nonce(nonce)), &aad, &mut secret).ok()?;
     let mut buf = interleave(frame, clear, &secret);
     let start = buf.len();
     buf.extend(&tag[..TAG]);
     uleb(nonce, &mut buf);
     for &(o, l) in clear { uleb(o as u32, &mut buf); uleb(l as u32, &mut buf); }
-    buf.push((buf.len() - start + 3) as u8);
+    buf.push(u8::try_from(buf.len() - start + 3).ok()?);
     buf.extend(MAGIC);
-    buf
+    Some(buf)
 }
 
 /// (nonce, frame, tag, readable ranges), after the spec's checks: ranges ascending, distinct, inside the frame.
@@ -472,8 +472,9 @@ fn parse_frame(f: &[u8]) -> Option<(u32, &[u8], &[u8], Vec<(usize, usize)>)> {
     let mut end = 0;
     while rest.len() > 3 {
         let (o, l) = (read(&mut rest)? as usize, read(&mut rest)? as usize);
-        if o < end || o + l > body.len() { return None; }
-        end = o + l;
+        let next = o.checked_add(l)?;
+        if o < end || next > body.len() { return None; }
+        end = next;
         clear.push((o, l));
     }
     (rest.len() == 3).then_some((nonce, body, tag, clear))
@@ -500,7 +501,7 @@ mod tests {
     fn frames_round_trip() {
         let mut tx = Ratchet::new(vec![7; 16]);
         let mut rx = tx.clone();
-        let frame = seal(tx.key(0), 300, b"opus bytes", &[]);
+        let frame = seal(tx.key(0), 300, b"opus bytes", &[]).unwrap();
         assert!(frame.ends_with(&MAGIC));
         let (nonce, body, tag, clear) = parse_frame(&frame).unwrap();
         assert_eq!(nonce, 300);
@@ -510,6 +511,16 @@ mod tests {
         let (n, b, t, c) = parse_frame(&bad).unwrap();
         assert!(open(rx.key(0), n, b, t, &c).is_none()); // tampering is caught
         assert_ne!(tx.key(1), tx.key(0));
+        // malformed supplemental range overflowing u32::MAX is rejected cleanly
+        let mut overflow = b"abcd".to_vec();
+        overflow.extend([0u8; TAG]);
+        uleb(1, &mut overflow);
+        uleb(2, &mut overflow);
+        uleb(u32::MAX, &mut overflow);
+        let supp = (overflow.len() - 4 + 3) as u8;
+        overflow.push(supp);
+        overflow.extend(MAGIC);
+        assert!(parse_frame(&overflow).is_none());
     }
 
     #[test]
@@ -534,7 +545,7 @@ mod tests {
         assert_eq!(clear, [(0, 8 + 7 + 4 + 1 + 4)]);
         let mut tx = Ratchet::new(vec![1; 16]);
         let mut rx = tx.clone();
-        let out = seal(tx.key(0), 7, &laid, &clear);
+        let out = seal(tx.key(0), 7, &laid, &clear).unwrap();
         assert_eq!(&out[..24], &laid[..24]); // readable as-is
         assert_ne!(&out[24..26], &laid[24..26]); // slice data encrypted
         let (n, body, tag, c) = parse_frame(&out).unwrap();
