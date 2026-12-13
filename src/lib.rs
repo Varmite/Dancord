@@ -2251,7 +2251,7 @@ impl App {
                 "edit" => self.start_edit(&channel, &m.id),
                 _ => discord::delete_message(token, channel, m.id, tx, c),
             }
-        } else if ctx.input(|i| i.pointer.any_pressed() || i.key_pressed(Key::Escape)) && !card.response.contains_pointer() { self.menu = None; }
+        } else if menu_dismissed(&card.response) { self.menu = None; }
     }
 
     /// The right-click menus for DMs, server channels, servers and people, as in Discord.
@@ -2352,7 +2352,7 @@ impl App {
         }
         if settled { self.settings.save(settings_path()); } // once, not on every frame of a drag
         let Some(key) = pick else {
-            if ctx.input(|i| i.pointer.any_pressed() || i.key_pressed(Key::Escape)) && !card.response.contains_pointer() { self.ctx_menu = None; }
+            if menu_dismissed(&card.response) { self.ctx_menu = None; }
             return;
         };
         let unfriending = key == "friend_drop" && rel == Some(Some(discord::FRIEND));
@@ -4001,6 +4001,12 @@ fn menu_card<R>(ctx: &egui::Context, id: &str, pos: egui::Pos2, body: impl FnOnc
     })
 }
 
+/// Escape, or a press outside the menu. `contains_pointer` won't do: it's false over the menu's own rows, so pressing one closed it unclicked.
+fn menu_dismissed(card: &egui::Response) -> bool {
+    let (pressed, escape) = card.ctx.input(|i| (i.pointer.any_pressed(), i.key_pressed(Key::Escape)));
+    escape || pressed && !card.container_contains_pointer()
+}
+
 /// One menu row; `danger` ones are red (and fill red on hover), like Leave Group.
 fn menu_item(ui: &mut egui::Ui, label: &str, danger: bool) -> bool {
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
@@ -5316,5 +5322,57 @@ mod tests {
         app.loading_older = Some("c2".into());
         app.handle(Ev::Older("c2".into(), Err("offline".into())));
         assert!(app.loading_older.is_none());
+    }
+
+    #[test]
+    fn right_click_menu_rows_click() {
+        let (mut app, _gw) = headless_app();
+        app.guilds = vec![test_guild("@me", "Direct Messages", vec![]), test_guild("g1", "Server", vec![test_channel("c1", "# general", false)])];
+        app.guild = 1;
+        app.channel = Some("c1".into());
+        app.msgs.insert("c1".into(), vec![test_msg("m1", "c1", "200", "hello", false)]);
+        let mouse = |app: &mut App, pos: egui::Pos2, pressed: Option<bool>| {
+            let mut events = vec![egui::Event::PointerMoved(pos)];
+            if let Some(pressed) = pressed { events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE }); }
+            headless_frame(app, egui::RawInput { focused: true, events, ..Default::default() });
+        };
+        // a spot in the open menu, `up` from its bottom edge, with the mouse already there
+        let hover = |app: &mut App, menu: &str, up: f32| {
+            for _ in 0..3 { mouse(app, egui::Pos2::ZERO, None); }
+            let card = app.ctx.memory(|m| m.area_rect(egui::Id::unique(menu))).unwrap();
+            let at = card.left_bottom() + vec2(40.0, -up);
+            for _ in 0..2 { mouse(app, at, None); }
+            at
+        };
+        let msg_menu = || Some(MsgMenu { id: "m1".into(), own: false, content: "hello".into(), author: "Alice".into(), pos: egui::pos2(500.0, 600.0), video_link: None });
+
+        // Reply: still open on the press, done on the release
+        app.menu = msg_menu();
+        let at = hover(&mut app, "msg-menu", 160.0);
+        mouse(&mut app, at, Some(true));
+        assert!(app.menu.is_some());
+        mouse(&mut app, at, Some(false));
+        assert!(app.menu.is_none());
+        assert_eq!(app.reply_to, Some(("m1".into(), "Alice".into())));
+
+        // a person's menu: its last row, Copy User ID
+        app.ctx_menu = Some(CtxMenu { target: Target::User { id: "200".into() }, pos: egui::pos2(500.0, 600.0), confirm: false });
+        let at = hover(&mut app, "ctx-menu", 21.0);
+        mouse(&mut app, at, Some(true));
+        assert!(app.ctx_menu.is_some());
+        mouse(&mut app, at, Some(false));
+        assert!(app.ctx_menu.is_none());
+
+        // a press outside closes it, and so does Escape with the mouse on it
+        app.menu = msg_menu();
+        hover(&mut app, "msg-menu", 160.0);
+        mouse(&mut app, egui::pos2(5.0, 5.0), None);
+        mouse(&mut app, egui::pos2(5.0, 5.0), Some(true));
+        assert!(app.menu.is_none());
+        mouse(&mut app, egui::pos2(5.0, 5.0), Some(false));
+        app.menu = msg_menu();
+        hover(&mut app, "msg-menu", 160.0);
+        headless_frame(&mut app, press(Key::Escape));
+        assert!(app.menu.is_none());
     }
 }
