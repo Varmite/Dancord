@@ -1,21 +1,23 @@
 // Dancord logo, drawn in code so no image files or decoders are needed.
 // Also `include!`d by build.rs to make the .exe icon, so it must stay free of crate imports.
 
-/// Straight-alpha RGBA pixels of a `size`×`size` logo: a violet→pink circle with a white
-/// round chat bubble (softly shadowed) and a bold "D" cut out of it.
+/// Straight-alpha RGBA pixels of a `size`×`size` logo: a rounded square in Rust's red (#CE422B) with a white
+/// speech bubble shaped like a "D", and two eyes cut out of it.
 pub fn logo_rgba(size: u32) -> Vec<u8> {
-    fn triangle(x: f32, y: f32, p: [(f32, f32); 3]) -> bool {
-        let side = |(ax, ay): (f32, f32), (bx, by): (f32, f32)| (bx - ax) * (y - ay) - (by - ay) * (x - ax);
-        let (a, b, c) = (side(p[0], p[1]), side(p[1], p[2]), side(p[2], p[0]));
-        (a >= 0.0 && b >= 0.0 && c >= 0.0) || (a <= 0.0 && b <= 0.0 && c <= 0.0)
+    // distance to a box of half-size (hw, hh) around (cx, cy) with corners of radius r: negative inside
+    fn rounded(x: f32, y: f32, (cx, cy): (f32, f32), (hw, hh): (f32, f32), r: f32) -> f32 {
+        let (dx, dy) = ((x - cx).abs() - hw + r, (y - cy).abs() - hh + r);
+        dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - r
     }
     fn bubble(x: f32, y: f32) -> bool {
-        (x - 0.5).powi(2) + (y - 0.47).powi(2) <= 0.31f32.powi(2) || triangle(x, y, [(0.26, 0.60), (0.19, 0.84), (0.47, 0.74)])
+        let (left, mid, cy, r) = (0.21, 0.51, 0.475, 0.295); // a "D": straight on the left, a half disc from `mid` on
+        let d = if x < mid { rounded(x, y, (mid, cy), (mid - left, r), 0.07) <= 0.0 } else { (x - mid).hypot(y - cy) <= r };
+        // the tail: down from the straight side to a point, with a curved inner edge
+        let tail = x >= left && y >= cy && y <= 0.87 && x - left <= 0.16 * (1.0 - (y - 0.75) / 0.12).clamp(0.0, 1.0).powf(1.5);
+        d || tail
     }
-    // a "D": a straight stem from x0 to c, then a half disc of radius r around (c, 0.47), inset by `t`
-    fn d(x: f32, y: f32, t: f32) -> bool {
-        let (x0, c, cy, r) = (0.385, 0.47, 0.47, 0.145);
-        (x >= x0 + t && x <= c && (y - cy).abs() <= r - t) || (x >= c && (x - c).powi(2) + (y - cy).powi(2) <= (r - t).powi(2))
+    fn eye(x: f32, y: f32) -> bool {
+        rounded((x - 0.5).abs(), y, (0.095, 0.475), (0.05, 0.1), 0.05) <= 0.0
     }
     const SS: u32 = 4; // 4×4 supersampling for smooth edges
     let mut out = Vec::with_capacity((size * size * 4) as usize);
@@ -26,12 +28,11 @@ pub fn logo_rgba(size: u32) -> Vec<u8> {
                 for sx in 0..SS {
                     let x = (px as f32 + (sx as f32 + 0.5) / SS as f32) / size as f32;
                     let y = (py as f32 + (sy as f32 + 0.5) / SS as f32) / size as f32;
-                    if (x - 0.5).powi(2) + (y - 0.5).powi(2) > 0.25 { continue; } // the circle
-                    let t = (x * 0.6 + y * 0.4).clamp(0.0, 1.0); // gradient, mostly left to right
-                    let bg = (118.0 + 118.0 * t, 74.0 - 2.0 * t, 255.0 - 102.0 * t);
-                    let c = if bubble(x, y) && !(d(x, y, 0.0) && !d(x, y, 0.068)) { (255.0, 255.0, 255.0) }
-                        else if bubble(x - 0.012, y - 0.03) { (bg.0 * 0.8, bg.1 * 0.8, bg.2 * 0.8) } // shadow below the bubble
-                        else { bg };
+                    if rounded(x, y, (0.5, 0.5), (0.5, 0.5), 0.23) > 0.0 { continue; }
+                    let c = if bubble(x, y) && !eye(x, y) { (255.0, 255.0, 255.0) } else {
+                        let k = 1.10 - 0.20 * y; // Rust's red in the middle, a little lighter above and darker below
+                        (206.0 * k, 66.0 * k, 43.0 * k)
+                    };
                     r += c.0; g += c.1; b += c.2; a += 1.0;
                 }
             }
