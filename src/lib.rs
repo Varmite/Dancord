@@ -159,7 +159,8 @@ struct App {
     stream_tex: Option<egui::TextureHandle>,
     // messages
     reply_to: Option<(String, String)>,                    // (message id, author) the next message answers
-    editing: Option<String>,                               // id of our message being edited in the box
+    editing: HashMap<String, Edit>,                        // channel id -> our message being edited there, in place
+    delete_box: Option<(String, String)>,                  // (channel, message): "are you sure?", after an edit that left nothing
     typing: HashMap<String, HashMap<String, std::time::Instant>>, // channel -> who is typing, since when
     typing_sent: std::time::Instant,
     history_done: std::collections::HashSet<String>,       // channels scrolled back to their start
@@ -185,8 +186,9 @@ struct App {
     go_to: Option<String>, // a server just joined: opened as soon as Discord sends it
     tray: Option<Box<dyn std::any::Any>>, // the tray icon (Windows), kept alive while the app runs
     rang: bool, // an incoming call was ringing last pass: one appearing brings a hidden window back
-    emoji_pick: usize, // which :name: suggestion is highlighted (up and down change it)
-    mention_pick: usize, // which @user suggestion is highlighted (up and down change it)
+    suggest_pick: usize, // which :name: or @user suggestion is highlighted (up and down change it)
+    suggest_hidden: String, // the text Escape hid the suggestions for: they return once it changes
+    picker_edit: bool, // the emoji picker was opened from the edit box, so it fills that one
     gif_query: String,
     gifs: Vec<discord::Gif>,
     playing: Option<voice::Playing>,
@@ -237,9 +239,9 @@ impl App {
             settings: plugins::Settings::load(settings_path()), show_settings: false, show_members: true, collapsed: HashSet::new(), pane: Pane::List, touch: Touch::default(), member_lists: HashMap::new(), relationships: HashMap::new(), friends_tab: 0, friend_name: String::new(), friend_result: None, unfriend: None, update: None, updating: None, update_note: None, camera_sent: false, tile_tex: HashMap::new(), go_live: None, share: Default::default(), viewer: None, status: String::new(),
             gw: None, gw_done: None, users: HashMap::new(), usernames: HashMap::new(), in_voice: HashMap::new(), joining: None, reconnect: None, voice_session: None, voice_server: None,
             ring_on_join: false, self_mute: false, self_deaf: false, call: None, incoming: None, voice_flags: HashMap::new(), sharing: None, watching: None, pending_watch: None,
-            stream_frame: Arc::default(), stream_tex: None, reply_to: None, editing: None, typing: HashMap::new(),
+            stream_frame: Arc::default(), stream_tex: None, reply_to: None, editing: HashMap::new(), delete_box: None, typing: HashMap::new(),
             typing_sent: std::time::Instant::now() - Duration::from_secs(60), history_done: Default::default(), scrolled_back: HashSet::new(), loading_older: None, menu: None, profile: None, settings_tab: 0, devices: None, zoom_draft: None, dm_filter: String::new(),
-            guilds: Vec::new(), guild: 0, channel: None, msgs: HashMap::new(), input: String::new(), picker: None, pins: None, invites: HashMap::new(), joining_invites: HashSet::new(), join_box: None, go_to: None, tray: None, rang: false, emoji_pick: 0, mention_pick: 0, gif_query: String::new(), gifs: Vec::new(), playing: None, uploads: Vec::new(), overlay: (std::time::Instant::now(), None), overlay_failed: false, video: None, video_volume: 1.0, video_prev_volume: 1.0, video_fullscreen: None, video_vol_drag: false, sounds: Default::default(), last_channel: HashMap::new(), unread: HashSet::new(), mentions: HashMap::new(), ctx_menu: None, paste_down: false, staged: HashMap::new(), too_big: false, msg_heights: HashMap::new(), invited: HashSet::new(), invite_box: None, server_settings: None,
+            guilds: Vec::new(), guild: 0, channel: None, msgs: HashMap::new(), input: String::new(), picker: None, pins: None, invites: HashMap::new(), joining_invites: HashSet::new(), join_box: None, go_to: None, tray: None, rang: false, suggest_pick: 0, suggest_hidden: String::new(), picker_edit: false, gif_query: String::new(), gifs: Vec::new(), playing: None, uploads: Vec::new(), overlay: (std::time::Instant::now(), None), overlay_failed: false, video: None, video_volume: 1.0, video_prev_volume: 1.0, video_fullscreen: None, video_vol_drag: false, sounds: Default::default(), last_channel: HashMap::new(), unread: HashSet::new(), mentions: HashMap::new(), ctx_menu: None, paste_down: false, staged: HashMap::new(), too_big: false, msg_heights: HashMap::new(), invited: HashSet::new(), invite_box: None, server_settings: None,
             email: String::new(), password: String::new(), mfa_ticket: None, mfa_code: String::new(),
             qr: None, qr_user: String::new(), qr_stop: Arc::default(),
             images, logo: ctx.load_texture("logo", egui::ColorImage::from_rgba_unmultiplied([128, 128], &logo::logo_rgba(128)), Default::default()) };
@@ -325,13 +327,22 @@ impl App {
                     discord::apply_edit(m, &d, keep, |t| name_channels_in(guilds, t));
                 }
             }
-            Ev::Delete { channel_id, id } => if let Some(list) = self.msgs.get_mut(&channel_id) {
-                if self.settings.message_logger {
-                    if let Some(m) = list.iter_mut().find(|m| m.id == id) { m.deleted = true; }
-                } else {
-                    list.retain(|m| m.id != id);
+            Ev::Edited(d) => {
+                let (ch, id) = (discord::s(&d["channel_id"]), discord::s(&d["id"]));
+                self.handle(Ev::Edit(d)); // the gateway says so too, but maybe later: the old text mustn't flash by
+                if self.editing.get(&ch).is_some_and(|e| e.msg == id) { self.end_edit(&ch); }
+                if self.status.starts_with("Edit failed") { self.status.clear(); } // an earlier try
+            }
+            Ev::Delete { channel_id, id } => {
+                if self.editing.get(&channel_id).is_some_and(|e| e.msg == id) { self.end_edit(&channel_id); }
+                if let Some(list) = self.msgs.get_mut(&channel_id) {
+                    if self.settings.message_logger {
+                        if let Some(m) = list.iter_mut().find(|m| m.id == id) { m.deleted = true; }
+                    } else {
+                        list.retain(|m| m.id != id);
+                    }
                 }
-            },
+            }
             Ev::Guild(g) => {
                 let id = g.id.clone();
                 match self.guilds.iter_mut().find(|x| x.id == g.id) {
@@ -1096,6 +1107,45 @@ impl App {
         if ok || modal.should_close() { self.too_big = false; }
     }
 
+    /// Delete Message, asked when an edit leaves nothing of it, as in Discord. Enter deletes; Cancel goes back to the edit.
+    fn delete_box_ui(&mut self) {
+        let Some((ch, id)) = self.delete_box.clone() else { return };
+        self.blur_chat();
+        let ctx = self.ctx.clone();
+        let (mut delete, mut cancel) = (ctx.input(|i| i.key_pressed(Key::Enter)), false);
+        let modal = egui::Modal::new(egui::Id::unique("delete-message")).frame(Frame::new().fill(MAIN).corner_radius(12).inner_margin(20)).show(&ctx, |ui| {
+            ui.set_width(440.0_f32.min(ctx.content_rect().width() - 40.0));
+            ui.label(RichText::new("Delete Message").size(20.0).strong().color(TEXT));
+            ui.add_space(8.0);
+            ui.label(RichText::new("Are you sure you want to delete this message?").color(CHANNEL));
+            if let Some(m) = self.msgs.get(&ch).and_then(|l| l.iter().find(|m| m.id == id)) {
+                ui.add_space(12.0);
+                Frame::new().stroke(Stroke::new(1.0, LINE)).corner_radius(8).inner_margin(10).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        avatar(ui, &m.author, &m.avatar, 32.0, None, MAIN);
+                        rich_text(ui, &m.author, 15.0, false, |t| RichText::new(t).strong().size(15.0).color(TEXT));
+                        ui.label(RichText::new(fmt_time(m.when, self.settings.time_24h)).small().color(MUTED));
+                    });
+                    ScrollArea::vertical().max_height(200.0).show(ui, |ui| rich_text(ui, &m.content, 15.0, true, |t| RichText::new(t).size(15.0).color(TEXT)));
+                });
+            }
+            ui.add_space(16.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                delete |= ui.add(egui::Button::new(RichText::new("Delete").strong().color(Color32::WHITE)).fill(DELETED)).clicked();
+                cancel = ui.button("Cancel").clicked();
+            });
+        });
+        if cancel || modal.should_close() {
+            self.delete_box = None;
+            ctx.memory_mut(|m| m.request_focus(edit_id(&id)));
+        } else if delete {
+            self.delete_box = None;
+            self.end_edit(&ch);
+            discord::delete_message(self.token.clone().unwrap_or_default(), ch, id, self.tx.clone(), ctx);
+        }
+    }
+
     /// Join a Server: paste an invite (a link, or just its code) and see where it leads before joining, as in Discord.
     fn join_box_ui(&mut self) {
         let Some(mut text) = self.join_box.take() else { return };
@@ -1765,6 +1815,7 @@ impl App {
         if dismiss_reconnect { self.reconnect = None; }
         if let Some((g, c)) = join { self.join_call(g, c); }
         if let Some(id) = open { self.open_channel(id); self.pane = Pane::Chat; }
+        let overlay_open = self.overlay_open(); // before any of them sees this frame's Escape and closes
         if let (Some(ch), Some(name), true) = (self.channel.clone(), &channel_name, chat) {
             // files dropped onto the window wait above the message box of the open channel
             let mut files: Vec<PathBuf> = ui.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| p.is_file()).collect());
@@ -1773,62 +1824,26 @@ impl App {
                 files.extend(self.pasted_files());
                 if files.is_empty() { files.extend(ui.input(|i| i.events.iter().find_map(|e| match e { egui::Event::PasteImage(img) => pasted_png(img), _ => None }))); }
             }
+            let id = composer_id();
+            let mut text = std::mem::take(&mut self.input);
+            let suggest = self.suggest_keys(ui, &ch, id, &mut text);
+            self.input = text;
+            // Up in an empty box edits our last message, as in Discord
+            if self.input.is_empty() && ui.memory(|m| m.has_focus(id)) && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp))
+                && let Some(last) = self.msgs.get(&ch).and_then(|l| l.iter().rfind(|m| m.author_id == self.me_id && !m.deleted && system_line(m).is_none())).map(|m| m.id.clone()) {
+                self.start_edit(&ch, &last);
+            }
             Panel::bottom("input").frame(Frame::new().fill(MAIN).inner_margin(Margin { left: 8, right: 8, top: 8, bottom: 2 })).show(ui, |ui| {
-                let bar = match (&self.editing, &self.reply_to) {
-                    (Some(_), _) => Some("Editing message — Esc to cancel".to_owned()),
-                    (None, Some((_, who))) => Some(format!("Replying to {who}")),
-                    _ => None,
-                };
-                let overlay_open = self.overlay_open();
-                if let Some(text) = bar {
+                if let Some((_, who)) = &self.reply_to {
+                    let text = format!("Replying to {who}");
                     ui.horizontal(|ui| {
                         rich_text(ui, &text, 13.0, false, |t| RichText::new(t).small().color(MUTED));
-                        if ui.small_button("✕").clicked() || (!overlay_open && ui.input(|i| i.key_pressed(Key::Escape))) {
-                            if self.editing.take().is_some() { self.input.clear(); }
+                        // Escape closes an open edit first
+                        if ui.small_button("✕").clicked() || (!overlay_open && !self.editing.contains_key(&ch) && ui.input(|i| i.key_pressed(Key::Escape))) {
                             self.reply_to = None;
                         }
                     });
                 }
-                // typing `@user` or `:smi`: autocomplete popup above the box (Tab or Enter picks, up and down move)
-                let id = composer_id();
-                let mut customs: Vec<(&str, &str)> = Vec::new();
-                let fake = self.settings.fake_nitro;
-                let emoji_guilds = self.guilds.get(self.guild).filter(|_| self.guild != 0).map(|g| (g, true)).into_iter()
-                    .chain(self.guilds.iter().enumerate().filter(|(i, _)| (self.nitro || fake) && *i != 0 && *i != self.guild).map(|(_, g)| (g, false)));
-                for (g, local) in emoji_guilds {
-                    for e in &g.emojis {
-                        if !self.nitro && !fake && (!local || e.animated) { continue; }
-                        if !customs.iter().any(|(n, _)| *n == e.name.as_str()) { customs.push((e.name.as_str(), e.code.as_str())); }
-                    }
-                }
-                let people = if self.input.contains('@') { self.mention_candidates(&ch) } else { Vec::new() }; // only needed for @names
-                let mention_suggest = suggest_mentions(&self.input, &people, 8);
-                let suggest = if mention_suggest.is_some() { None } else { shortcodes::suggest(&self.input, &customs, 8) };
-                let mut chosen_mention = None;
-                let mut chosen = None;
-                if let Some((_, list)) = &mention_suggest {
-                    let focused = ui.memory(|m| m.has_focus(id));
-                    if focused && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown)) { self.mention_pick = (self.mention_pick + 1) % list.len(); }
-                    if focused && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp)) { self.mention_pick = (self.mention_pick + list.len() - 1) % list.len(); }
-                    self.mention_pick = self.mention_pick.min(list.len() - 1);
-                    if focused && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Tab) || i.consume_key(Modifiers::NONE, Key::Enter)) { chosen_mention = Some(self.mention_pick); }
-                    self.emoji_pick = 0;
-                } else if let Some((_, list)) = &suggest {
-                    let focused = ui.memory(|m| m.has_focus(id));
-                    if focused && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown)) { self.emoji_pick = (self.emoji_pick + 1) % list.len(); }
-                    if focused && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp)) { self.emoji_pick = (self.emoji_pick + list.len() - 1) % list.len(); }
-                    self.emoji_pick = self.emoji_pick.min(list.len() - 1);
-                    if focused && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Tab) || i.consume_key(Modifiers::NONE, Key::Enter)) { chosen = Some(self.emoji_pick); }
-                    self.mention_pick = 0;
-                } else {
-                    (self.emoji_pick, self.mention_pick) = (0, 0);
-                }
-                if let (Some(i), Some((at, list))) = (chosen_mention, &mention_suggest) {
-                    let m = &people[list[i]];
-                    let insert = if !m.username.is_empty() { format!("@{} ", m.username) } else { format!("<@{}> ", m.id) };
-                    complete_emoji(&mut self.input, &mut self.mention_pick, ui.ctx(), *at, &insert);
-                }
-                if let (Some(i), Some((at, list))) = (chosen, &suggest) { complete_emoji(&mut self.input, &mut self.emoji_pick, ui.ctx(), *at, &list[i].insert); } // before the box draws
                 let mut unstage = None;
                 for u in self.uploads.iter().filter(|u| u.channel == ch) { upload_bar(ui, u); }
                 let composer = Frame::new().fill(INPUT).stroke(Stroke::new(1.0, CARD_EDGE)).corner_radius(8).inner_margin(Margin::symmetric(14, 15)).show(ui, |ui| ui.vertical(|ui| {
@@ -1863,7 +1878,7 @@ impl App {
                             .hint_text(format!("Message {name}")).layouter(&mut layouter).show(ui);
                         paint_input_emoji(ui, &out.galley, out.galley_pos, &self.input);
                         // others see "… is typing"; Discord shows it ~10 s per ping
-                        if out.response.changed() && !self.input.is_empty() && self.editing.is_none() && !self.settings.silent_typing && self.typing_sent.elapsed() > Duration::from_secs(8) {
+                        if out.response.changed() && !self.input.is_empty() && !self.settings.silent_typing && self.typing_sent.elapsed() > Duration::from_secs(8) {
                             self.typing_sent = std::time::Instant::now();
                             discord::typing(self.token.clone().unwrap(), ch.clone(), self.tx.clone(), self.ctx.clone());
                         }
@@ -1871,22 +1886,15 @@ impl App {
                     for (tab, label) in [(Picker::Gif, "GIF"), (Picker::Emoji, "🙂")] {
                         let on = self.picker == Some(tab);
                         if ui.add(egui::Button::new(RichText::new(label).size(18.0).strong().color(if on { TEXT } else { CHANNEL })).frame(false)).clicked() {
-                            self.picker = if on { None } else { Some(tab) };
+                            self.picker = if on && !self.picker_edit { None } else { Some(tab) };
+                            self.picker_edit = false;
                         }
                     }
                     if send {
                         let raw = std::mem::take(&mut self.input);
-                        let mut text = shortcodes::expand(raw.trim_end(), &customs); // :smile: -> 😄
-                        if self.settings.fake_nitro && !self.nitro {
-                            let local = self.guilds.get(self.guild).filter(|_| self.guild != 0);
-                            text = discord::fake_nitro_rewrite(&text, |id, anim| !anim && local.is_some_and(|g| g.emojis.iter().any(|e| e.id == id)));
-                        }
-                        text = expand_mentions(&text, &mention_lookup(&people, &self.usernames, &self.users)); // @username -> <@id>
-                        if self.settings.clear_urls { text = plugins::clear_urls(&text); }
+                        let text = self.outgoing(&ch, &raw);
                         let (token, tx, ctx) = (self.token.clone().unwrap(), self.tx.clone(), self.ctx.clone());
-                        if let Some(msg) = self.editing.take() {
-                            if !text.trim().is_empty() { discord::edit_message(token, ch.clone(), msg, text, tx, ctx); }
-                        } else if let Some(staged) = self.staged.remove(&ch).filter(|l| !l.is_empty()) {
+                        if let Some(staged) = self.staged.remove(&ch).filter(|l| !l.is_empty()) {
                             for p in &staged { ui.ctx().forget_image(&staged_uri(p)); }
                             self.uploads.push(discord::upload(token, ch.clone(), text, staged, self.reply_to.take().map(|r| r.0), tx, ctx));
                         } else if !text.trim().is_empty() {
@@ -1896,64 +1904,9 @@ impl App {
                     });
                 })).response.rect;
                 if let Some(i) = unstage && let Some(list) = self.staged.get_mut(&ch) { ui.ctx().forget_image(&staged_uri(&list.remove(i))); }
-                // the suggestions float just above the box, over the messages (as Discord's do): nothing shifts or jumps
-                if let Some((at, list)) = &mention_suggest {
-                    let mut clicked = None;
-                    let q = &self.input[*at + 1..];
-                    egui::Area::new(egui::Id::unique("mention-suggest")).order(egui::Order::Foreground)
-                        .fixed_pos(composer.left_top() - vec2(0.0, 6.0)).pivot(Align2::LEFT_BOTTOM).show(ui.ctx(), |ui| {
-                            Frame::new().fill(MENU).stroke(Stroke::new(1.0, BORDER)).corner_radius(8).inner_margin(6).show(ui, |ui| {
-                                ui.set_width(composer.width() - 12.0);
-                                field_label(ui, &if q.is_empty() { "MEMBERS".into() } else { format!("MEMBERS MATCHING @{q}") });
-                                for (i, &idx) in list.iter().enumerate() {
-                                    let m = &people[idx];
-                                    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
-                                    if i == self.mention_pick || resp.hovered() { ui.painter().rect_filled(rect, 4.0, SELECTED); }
-                                    let mut row_ui = ui.new_child(UiBuilder::new().max_rect(rect.shrink2(vec2(6.0, 0.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
-                                    avatar(&mut row_ui, &m.name, &m.avatar, 24.0, None, MENU);
-                                    row_ui.add_space(2.0);
-                                    row_ui.label(RichText::new(&m.name).size(14.5).color(TEXT));
-                                    if !m.username.is_empty() && m.username != m.name {
-                                        row_ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                            ui.label(RichText::new(format!("@{}", m.username)).size(13.0).color(MUTED));
-                                        });
-                                    }
-                                    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() { clicked = Some(i); }
-                                }
-                            });
-                        });
-                    if let Some(i) = clicked {
-                        let m = &people[list[i]];
-                        let insert = if !m.username.is_empty() { format!("@{} ", m.username) } else { format!("<@{}> ", m.id) };
-                        complete_emoji(&mut self.input, &mut self.mention_pick, ui.ctx(), *at, &insert);
-                    }
-                }
-                if let Some((at, list)) = &suggest {
-                    let mut clicked = None;
-                    egui::Area::new(egui::Id::unique("emoji-suggest")).order(egui::Order::Foreground)
-                        .fixed_pos(composer.left_top() - vec2(0.0, 6.0)).pivot(Align2::LEFT_BOTTOM).show(ui.ctx(), |ui| {
-                            Frame::new().fill(MENU).stroke(Stroke::new(1.0, BORDER)).corner_radius(8).inner_margin(6).show(ui, |ui| {
-                                ui.set_width(composer.width() - 12.0);
-                                field_label(ui, &format!("EMOJI MATCHING :{}", &self.input[*at + 1..]));
-                                for (i, s) in list.iter().enumerate() {
-                                    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::click());
-                                    if i == self.emoji_pick || resp.hovered() { ui.painter().rect_filled(rect, 4.0, SELECTED); }
-                                    let pic = Rect::from_center_size(rect.left_center() + vec2(18.0, 0.0), Vec2::splat(22.0));
-                                    let image = match &s.glyph {
-                                        Some(g) => discord::twemoji(g).map(|png| twemoji_image(g, png)),
-                                        None => self.guilds.get(self.guild).filter(|_| self.guild != 0)
-                                            .and_then(|g| g.emojis.iter().find(|e| e.name == s.name))
-                                            .or_else(|| self.guilds.iter().skip(1).flat_map(|g| &g.emojis).find(|e| e.name == s.name))
-                                            .map(|e| egui::Image::new(e.url.clone())),
-                                    };
-                                    if let Some(image) = image { image.paint_at(ui, pic); }
-                                    ui.painter().text(rect.left_center() + vec2(40.0, 0.0), Align2::LEFT_CENTER, format!(":{}:", s.name), FontId::proportional(15.0), TEXT);
-                                    if resp.clicked() { clicked = Some(i); }
-                                }
-                            });
-                        });
-                    if let Some(i) = clicked { complete_emoji(&mut self.input, &mut self.emoji_pick, ui.ctx(), *at, &list[i].insert); }
-                }
+                let mut text = std::mem::take(&mut self.input);
+                self.suggest_popup(ui, suggest, id, &mut text, composer);
+                self.input = text;
                 let typers = self.typers(&ch);
                 ui.add_space(2.0);
                 ui.label(RichText::new(typers).small().color(MUTED)); // always takes a line, so the box doesn't jump
@@ -1962,12 +1915,21 @@ impl App {
                 self.stage(&ch, files);
                 ui.memory_mut(|m| m.request_focus(composer_id())); // straight on to typing the message that goes with it
             }
-            self.picker_ui(&ch);
         }
         if pins_click { self.toggle_pins(); }
         self.pins_ui();
         if chat { CentralPanel::default().frame(Frame::new().fill(MAIN)).show(ui, |ui| {
             if self.guild == 0 && self.channel.is_none() { self.friends_ui(ui); return; } // the DM home: Friends, as in Discord
+            let channel = self.channel.clone().unwrap_or_default();
+            let mut action = None;
+            let mut edit = self.editing.remove(&channel); // back in its place below
+            let (mut edit_rect, mut suggest) = (None, None);
+            if let Some(e) = &mut edit {
+                let id = edit_id(&e.msg);
+                suggest = self.suggest_keys(ui, &channel, id, &mut e.text);
+                if ui.memory(|m| m.has_focus(id)) && ui.input_mut(|i| !i.modifiers.shift && i.consume_key(Modifiers::NONE, Key::Enter)) { action = Some(Action::EditSave); }
+                else if !overlay_open && ui.input(|i| i.key_pressed(Key::Escape)) { action = Some(Action::EditCancel); }
+            }
             let Some(list) = self.channel.as_ref().and_then(|c| self.msgs.get(c)) else {
                 ui.centered_and_justified(|ui| ui.label(RichText::new("Pick a channel to start chatting").size(16.0).color(MUTED)));
                 return;
@@ -1978,9 +1940,7 @@ impl App {
             let vid_drag = self.video_vol_drag;
             let mut vid_drag_now = false;
             let set = self.settings.clone();
-            let mut action = None;
             let mut need: Vec<String> = Vec::new(); // invites shown but not looked up yet
-            let channel = self.channel.clone().unwrap_or_default();
             let mut heights = std::mem::take(&mut self.msg_heights);
             if heights.len() > 20_000 { heights.clear(); } // every message ever drawn: forget them now and then, they're re-measured
             ScrollArea::vertical().stick_to_bottom(true).auto_shrink(false).show(ui, |ui| {
@@ -2021,7 +1981,8 @@ impl App {
                         let first = !prev.is_some_and(|(id, a, t)| id == m.author_id && a == m.author && m.when - t < 7 * 60) || m.reply.is_some();
                         prev = Some((&m.author_id, &m.author, m.when));
                         let top = ui.cursor().top();
-                        if let Some(&(w, h)) = heights.get(&m.id) && w == width && (top > view.bottom() || top + h < view.top()) {
+                        let editing = edit.as_ref().is_some_and(|e| e.msg == m.id); // always laid out: its box would lose the focus
+                        if !editing && let Some(&(w, h)) = heights.get(&m.id) && w == width && (top > view.bottom() || top + h < view.top()) {
                             ui.add_space(h);
                             continue;
                         }
@@ -2064,12 +2025,16 @@ impl App {
                                 for old in &m.history { // MessageLogger: earlier versions, oldest first
                                     ui.label(RichText::new(format!("{old}  (edited)")).color(MUTED).small().strikethrough());
                                 }
-                                if !m.content.is_empty() || m.edited || m.deleted {
+                                if let Some(e) = edit.as_mut().filter(|_| editing) {
+                                    let (rect, act) = edit_box(ui, e);
+                                    edit_rect = Some(rect);
+                                    if act.is_some() { action = act; }
+                                } else if !m.content.is_empty() || m.edited.is_some() || m.deleted {
                                     let color = if m.deleted { DELETED } else { TEXT };
                                     ui.horizontal_wrapped(|ui| {
                                         if !m.content.is_empty() { rich_text(ui, &m.content, 16.0, true, |t| RichText::new(t).size(16.0).color(color)); }
                                         if m.deleted { ui.label(RichText::new("(deleted)").small().color(DELETED)); }
-                                        else if m.edited { ui.label(RichText::new("(edited)").small().color(MUTED)); }
+                                        else if let Some(at) = m.edited { ui.label(RichText::new("(edited)").small().color(MUTED)).on_hover_text(fmt_full(at, set.time_24h)); }
                                     });
                                 }
                                 for code in discord::invite_codes(&m.content) { // invite links: a card each, as in Discord
@@ -2084,8 +2049,8 @@ impl App {
                                     match media_ui(ui, media, playing, video, &mut vid_vol, vid_drag, &mut vid_drag_now) {
                                         Some(Action::VideoMenu(link)) => {
                                             let pos = ui.input(|i| i.pointer.interact_pos()).unwrap_or_default();
-                                            action = Some(Action::Menu(MsgMenu { id: m.id.clone(), own: m.author_id == self.me_id, content: m.content.clone(),
-                                                raw: m.raw.clone(), author: m.author.clone(), pos, video_link: Some(link) }));
+                                            action = Some(Action::Menu(MsgMenu { id: m.id.clone(), own: m.author_id == self.me_id && !m.deleted, content: m.content.clone(),
+                                                author: m.author.clone(), pos, video_link: Some(link) }));
                                         }
                                         Some(a) => action = Some(a),
                                         None => {}
@@ -2117,9 +2082,12 @@ impl App {
                             Some(l) if l == ui.layer_id() => row_rect.contains(p),
                             _ => false,
                         });
+                        let own = m.author_id == self.me_id && !m.deleted;
                         if hovered {
                             ui.painter().set(hover_bg, egui::Shape::rect_filled(rect.expand2(vec2(16.0, 2.0)), 0.0, MSG_HOVER));
-                            let at = egui::pos2(rect.right() - 170.0, rect.top() - 14.0).max(ui.clip_rect().min);
+                        }
+                        if hovered && !editing {
+                            let at = egui::pos2(rect.right() - if own { 190.0 } else { 170.0 }, rect.top() - 14.0).max(ui.clip_rect().min);
                             egui::Area::new(tools).fixed_pos(at).order(egui::Order::Foreground).show(ui.ctx(), |ui| {
                                 Frame::new().fill(INPUT).corner_radius(8).inner_margin(4).stroke(Stroke::new(1.0, CARD_EDGE)).show(ui, |ui| ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 2.0;
@@ -2130,12 +2098,15 @@ impl App {
                                             action = Some(Action::React(m.id.clone(), e.to_owned(), add));
                                         }
                                     }
+                                    if own && ui.add(egui::Button::new(RichText::new("✏").size(16.0)).frame(false)).on_hover_text("Edit").clicked() {
+                                        action = Some(Action::EditStart(m.id.clone()));
+                                    }
                                     if ui.add(egui::Button::new(RichText::new("↩").size(16.0)).frame(false)).on_hover_text("Reply").clicked() {
                                         action = Some(Action::Reply(m.id.clone(), m.author.clone()));
                                     }
                                     let more = ui.add(egui::Button::new(RichText::new("⋯").size(16.0)).frame(false)).on_hover_text("More");
                                     if more.clicked() {
-                                        action = Some(Action::Menu(MsgMenu { id: m.id.clone(), own: m.author_id == self.me_id, content: m.content.clone(), raw: m.raw.clone(),
+                                        action = Some(Action::Menu(MsgMenu { id: m.id.clone(), own: m.author_id == self.me_id && !m.deleted, content: m.content.clone(),
                                             author: m.author.clone(), pos: more.rect.left_bottom(), video_link: None }));
                                     }
                                 }));
@@ -2144,13 +2115,17 @@ impl App {
                         // right-click a message for its menu
                         if action.is_none() && ui.input(|i| i.pointer.secondary_clicked()) && ui.rect_contains_pointer(rect) { // the author has their own menu
                             let pos = ui.input(|i| i.pointer.interact_pos()).unwrap_or_default();
-                            action = Some(Action::Menu(MsgMenu { id: m.id.clone(), own: m.author_id == self.me_id, content: m.content.clone(), raw: m.raw.clone(), author: m.author.clone(), pos, video_link: None }));
+                            action = Some(Action::Menu(MsgMenu { id: m.id.clone(), own: m.author_id == self.me_id && !m.deleted, content: m.content.clone(), author: m.author.clone(), pos, video_link: None }));
                         }
                         heights.insert(m.id.clone(), (width, ui.cursor().top() - top));
                     }
                 });
             });
             self.msg_heights = heights;
+            if let Some(mut e) = edit {
+                if let Some(rect) = edit_rect { self.suggest_popup(ui, suggest, edit_id(&e.msg), &mut e.text, rect); }
+                self.editing.insert(channel.clone(), e);
+            }
             for code in need { // each looked up once; its card shows "Loading" meanwhile
                 self.invites.insert(code.clone(), None);
                 discord::fetch_invite(self.token.clone().unwrap_or_default(), code, self.tx.clone(), self.ctx.clone());
@@ -2185,10 +2160,19 @@ impl App {
                     let pos = ui.input(|i| i.pointer.interact_pos()).unwrap_or_default();
                     self.ctx_menu = Some(CtxMenu { target: Target::User { id }, pos, confirm: false });
                 }
-                Some(Action::Reply(id, author)) => { self.reply_to = Some((id, author)); self.editing = None; self.ctx.memory_mut(|m| m.request_focus(composer_id())); }
+                Some(Action::Reply(id, author)) => { self.reply_to = Some((id, author)); self.ctx.memory_mut(|m| m.request_focus(composer_id())); }
+                Some(Action::EditStart(id)) => self.start_edit(&channel, &id),
+                Some(Action::EditSave) => self.save_edit(&channel),
+                Some(Action::EditCancel) => self.end_edit(&channel),
+                Some(Action::EditEmoji) => {
+                    self.picker = if self.picker.is_some() && self.picker_edit { None } else { Some(Picker::Emoji) };
+                    self.picker_edit = true;
+                }
                 None => {}
             }
         }); }
+        // after the messages: the click that picks an emoji takes the focus off the edit box, and this gives it back
+        if let Some(ch) = self.channel.clone().filter(|_| chat) { self.picker_ui(&ch); }
         self.message_menu();
         self.ctx_menu_ui();
         self.profile_ui();
@@ -2197,6 +2181,7 @@ impl App {
         self.settings_ui();
         self.join_box_ui();
         self.too_big_ui();
+        self.delete_box_ui();
         self.invite_box_ui();
         self.server_settings_ui();
         self.stream_ui();
@@ -2258,17 +2243,12 @@ impl App {
                 }
                 "open_video" => if let Some(u) = m.video_link { ctx.open_url(egui::OpenUrl::new_tab(u)); }
                 "copy_video" => if let Some(u) = m.video_link { ctx.copy_text(u); }
-                "reply" => { self.reply_to = Some((m.id, m.author)); self.editing = None; ctx.memory_mut(|mem| mem.request_focus(composer_id())); }
+                "reply" => { self.reply_to = Some((m.id, m.author)); ctx.memory_mut(|mem| mem.request_focus(composer_id())); }
                 "pin" => discord::pin(token, channel, m.id, tx, c),
                 "copy" => ctx.copy_text(m.content),
                 "link" => ctx.copy_text(format!("https://discord.com/channels/{guild}/{channel}/{}", m.id)),
                 "id" => ctx.copy_text(m.id),
-                "edit" => {
-                    self.input = self.raw_to_editable(&m.raw);
-                    self.editing = Some(m.id);
-                    self.reply_to = None;
-                    ctx.memory_mut(|mem| mem.request_focus(composer_id()));
-                }
+                "edit" => self.start_edit(&channel, &m.id),
                 _ => discord::delete_message(token, channel, m.id, tx, c),
             }
         } else if ctx.input(|i| i.pointer.any_pressed() || i.key_pressed(Key::Escape)) && !card.response.contains_pointer() { self.menu = None; }
@@ -2422,7 +2402,7 @@ impl App {
                 let tag = self.mention_tag(&id);
                 let pad = if self.input.is_empty() || self.input.ends_with(char::is_whitespace) { "" } else { " " };
                 let at = self.input.len();
-                complete_emoji(&mut self.input, &mut self.mention_pick, &ctx, at, &format!("{pad}{tag} "));
+                complete_emoji(&mut self.input, &mut self.suggest_pick, &ctx, composer_id(), at, &format!("{pad}{tag} "));
             }
             ("friend_add", Target::User { id }) => discord::set_friend(token, id, true, tx, ctx), // sends a request, or accepts theirs
             ("friend_drop", Target::User { id }) => discord::set_friend(token, id, false, tx, ctx),
@@ -2453,6 +2433,148 @@ impl App {
             Some(u) => format!("@{u}"),
             None => format!("<@{id}>"),
         }
+    }
+
+    /// Opens one of our messages for editing, right where it is, with the cursor at its end.
+    fn start_edit(&mut self, ch: &str, id: &str) {
+        let Some(m) = self.msgs.get(ch).and_then(|l| l.iter().find(|m| m.id == id)) else { return };
+        // custom emoji by name, unless sending that wouldn't give the same message back (one in a code block)
+        let customs = self.customs();
+        let named = customs.iter().fold(m.raw.clone(), |t, (name, code)| t.replace(code, &format!(":{name}:")));
+        let mut text = self.raw_to_editable(if shortcodes::expand(&named, &customs) == m.raw { &named } else { &m.raw });
+        self.editing.insert(ch.to_owned(), Edit { msg: id.to_owned(), start: text.clone(), text: text.clone() });
+        egui::text_edit::TextEditState::default().store(&self.ctx, edit_id(id));
+        let at = text.len();
+        complete_emoji(&mut text, &mut self.suggest_pick, &self.ctx, edit_id(id), at, "");
+    }
+
+    /// Enter in the edit box. It stays open until Discord has the change (Ev::Edited), so a failed one loses nothing.
+    fn save_edit(&mut self, ch: &str) {
+        let Some(e) = self.editing.get(ch) else { return };
+        if e.text.trim() == e.start.trim() { return self.end_edit(ch); }
+        let text = self.outgoing(ch, &e.text);
+        let files = self.msgs.get(ch).and_then(|l| l.iter().find(|m| m.id == e.msg)).is_some_and(|m| m.attachments > 0);
+        if text.trim().is_empty() && !files { self.delete_box = Some((ch.to_owned(), e.msg.clone())); } // nothing left: delete it?
+        else { discord::edit_message(self.token.clone().unwrap_or_default(), ch.to_owned(), e.msg.clone(), text, self.tx.clone(), self.ctx.clone()); }
+    }
+
+    /// Closes the channel's edit box and goes back to the message box, unless something else was clicked meanwhile.
+    fn end_edit(&mut self, ch: &str) {
+        let Some(e) = self.editing.remove(ch) else { return };
+        if self.channel.as_deref() != Some(ch) { return; }
+        self.ctx.memory_mut(|m| if m.focused().is_none_or(|f| f == edit_id(&e.msg)) { m.request_focus(composer_id()); });
+    }
+
+    /// Typing (and Enter) mustn't reach the chat underneath whatever covers it.
+    fn blur_chat(&self) {
+        self.ctx.memory_mut(|m| {
+            m.surrender_focus(composer_id());
+            for e in self.editing.values() { m.surrender_focus(edit_id(&e.msg)); }
+        });
+    }
+
+    /// The custom emoji we can type by name here: (name, code), this server's first.
+    fn customs(&self) -> Vec<shortcodes::Custom<'_>> {
+        let mut customs: Vec<shortcodes::Custom> = Vec::new();
+        let fake = self.settings.fake_nitro;
+        let emoji_guilds = self.guilds.get(self.guild).filter(|_| self.guild != 0).map(|g| (g, true)).into_iter()
+            .chain(self.guilds.iter().enumerate().filter(|(i, _)| (self.nitro || fake) && *i != 0 && *i != self.guild).map(|(_, g)| (g, false)));
+        for (g, local) in emoji_guilds {
+            for e in &g.emojis {
+                if !self.nitro && !fake && (!local || e.animated) { continue; }
+                if !customs.iter().any(|(n, _)| *n == e.name.as_str()) { customs.push((e.name.as_str(), e.code.as_str())); }
+            }
+        }
+        customs
+    }
+
+    /// Typed text as Discord wants it: emoji and mentions written out, and what the plugins do to it.
+    fn outgoing(&self, ch: &str, raw: &str) -> String {
+        let mut text = shortcodes::expand(raw.trim_end(), &self.customs()); // :smile: -> 😄
+        if self.settings.fake_nitro && !self.nitro {
+            let local = self.guilds.get(self.guild).filter(|_| self.guild != 0);
+            text = discord::fake_nitro_rewrite(&text, |id, anim| !anim && local.is_some_and(|g| g.emojis.iter().any(|e| e.id == id)));
+        }
+        if text.contains('@') { text = expand_mentions(&text, &mention_lookup(&self.mention_candidates(ch), &self.usernames, &self.users)); } // @username -> <@id>
+        if self.settings.clear_urls { text = plugins::clear_urls(&text); }
+        text
+    }
+
+    /// Autocomplete for a text box ending in `@user` or `:smi`. Call before the box draws: the keys for it (up and down
+    /// move, Tab or Enter picks, Escape hides it) are taken first. `suggest_popup` then shows what this returns.
+    fn suggest_keys(&mut self, ui: &egui::Ui, ch: &str, id: egui::Id, text: &mut String) -> Option<Suggest> {
+        if !ui.memory(|m| m.has_focus(id)) { return None; }
+        if *text != self.suggest_hidden { self.suggest_hidden.clear(); }
+        let people = if text.contains('@') { self.mention_candidates(ch) } else { Vec::new() }; // only needed for @names
+        let s = match suggest_mentions(text, &people, 8) {
+            Some((at, list)) => Some(Suggest { at, people: list.into_iter().map(|i| people[i].clone()).collect(), emoji: Vec::new() }),
+            None => shortcodes::suggest(text, &self.customs(), 8).map(|(at, emoji)| Suggest { at, people: Vec::new(), emoji }),
+        };
+        let Some(s) = s.filter(|_| self.suggest_hidden.is_empty()) else { self.suggest_pick = 0; return None; };
+        let n = s.people.len() + s.emoji.len();
+        let key = |k| ui.input_mut(|i| i.consume_key(Modifiers::NONE, k));
+        if key(Key::Escape) { self.suggest_hidden = text.clone(); return None; }
+        if key(Key::ArrowDown) { self.suggest_pick = (self.suggest_pick + 1) % n; }
+        if key(Key::ArrowUp) { self.suggest_pick = (self.suggest_pick + n - 1) % n; }
+        self.suggest_pick = self.suggest_pick.min(n - 1);
+        if key(Key::Tab) || key(Key::Enter) {
+            let insert = s.insert(self.suggest_pick);
+            complete_emoji(text, &mut self.suggest_pick, ui.ctx(), id, s.at, &insert);
+            return None;
+        }
+        Some(s)
+    }
+
+    /// The suggestions float just above the box, over the messages (as Discord's do): nothing shifts or jumps.
+    /// Below it instead for an edit near the top, where they'd cover what's being typed.
+    fn suggest_popup(&mut self, ui: &egui::Ui, s: Option<Suggest>, id: egui::Id, text: &mut String, bx: Rect) {
+        let Some(s) = s else { return };
+        // while it's open Escape is the popup's, not egui's way out of the box
+        ui.memory_mut(|m| m.set_focus_lock_filter(id, egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true }));
+        let q = text.get(s.at + 1..).unwrap_or_default(); // the box may have changed it since
+        let screen = ui.ctx().content_rect();
+        let (at, pivot) = if bx.top() - screen.top() >= screen.bottom() - bx.bottom() { (bx.left_top() - vec2(0.0, 6.0), Align2::LEFT_BOTTOM) } else { (bx.left_bottom() + vec2(0.0, 6.0), Align2::LEFT_TOP) };
+        let mut clicked = None;
+        egui::Area::new(egui::Id::unique("suggest")).order(egui::Order::Foreground)
+            .fixed_pos(at).pivot(pivot).show(ui.ctx(), |ui| {
+                Frame::new().fill(MENU).stroke(Stroke::new(1.0, BORDER)).corner_radius(8).inner_margin(6).show(ui, |ui| {
+                    ui.set_width(bx.width() - 12.0);
+                    let mut row = |ui: &mut egui::Ui, i: usize, h: f32| {
+                        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::click());
+                        if i == self.suggest_pick || resp.hovered() { ui.painter().rect_filled(rect, 4.0, SELECTED); }
+                        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() { clicked = Some(i); }
+                        rect
+                    };
+                    if s.emoji.is_empty() { field_label(ui, &if q.is_empty() { "MEMBERS".into() } else { format!("MEMBERS MATCHING @{q}") }); }
+                    else { field_label(ui, &format!("EMOJI MATCHING :{q}")); }
+                    for (i, m) in s.people.iter().enumerate() {
+                        let rect = row(ui, i, 34.0);
+                        let mut row_ui = ui.new_child(UiBuilder::new().max_rect(rect.shrink2(vec2(6.0, 0.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
+                        avatar(&mut row_ui, &m.name, &m.avatar, 24.0, None, MENU);
+                        row_ui.add_space(2.0);
+                        row_ui.label(RichText::new(&m.name).size(14.5).color(TEXT));
+                        if !m.username.is_empty() && m.username != m.name {
+                            row_ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.label(RichText::new(format!("@{}", m.username)).size(13.0).color(MUTED));
+                            });
+                        }
+                    }
+                    for (i, s) in s.emoji.iter().enumerate() {
+                        let rect = row(ui, i, 32.0);
+                        let pic = Rect::from_center_size(rect.left_center() + vec2(18.0, 0.0), Vec2::splat(22.0));
+                        let image = match &s.glyph {
+                            Some(g) => discord::twemoji(g).map(|png| twemoji_image(g, png)),
+                            None => self.guilds.get(self.guild).filter(|_| self.guild != 0)
+                                .and_then(|g| g.emojis.iter().find(|e| e.name == s.name))
+                                .or_else(|| self.guilds.iter().skip(1).flat_map(|g| &g.emojis).find(|e| e.name == s.name))
+                                .map(|e| egui::Image::new(e.url.clone())),
+                        };
+                        if let Some(image) = image { image.paint_at(ui, pic); }
+                        ui.painter().text(rect.left_center() + vec2(40.0, 0.0), Align2::LEFT_CENTER, format!(":{}:", s.name), FontId::proportional(15.0), TEXT);
+                    }
+                });
+            });
+        if let Some(i) = clicked { complete_emoji(text, &mut self.suggest_pick, ui.ctx(), id, s.at, &s.insert(i)); }
     }
 
     /// Turns `<@id>` mentions in a message being edited into `@username` when we know their handle.
@@ -2530,7 +2652,7 @@ impl App {
     fn overlay_open(&self) -> bool {
         self.menu.is_some() || self.ctx_menu.is_some() || self.picker.is_some() || self.pins.is_some()
             || self.profile.is_some() || self.viewer.is_some() || self.video_fullscreen.is_some() || self.show_settings
-            || self.join_box.is_some() || self.too_big || self.invite_box.is_some() || self.server_settings.is_some() || self.go_live.is_some()
+            || self.join_box.is_some() || self.too_big || self.delete_box.is_some() || self.invite_box.is_some() || self.server_settings.is_some() || self.go_live.is_some()
     }
 
     fn name_all(&self, list: &mut [Msg]) {
@@ -2776,7 +2898,7 @@ impl App {
         if !self.show_settings { return; }
         let (ctx, before) = (self.ctx.clone(), self.settings.clone());
         let (mut close, mut log_out) = (ctx.input(|i| i.key_pressed(Key::Escape)) && self.ctx_menu.is_none() && self.menu.is_none(), false);
-        ctx.memory_mut(|m| m.surrender_focus(composer_id())); // typing (and Enter) mustn't reach the chat underneath
+        self.blur_chat(); // typing (and Enter) mustn't reach the chat underneath
         const NAV: [(&str, &[(usize, &str)]); 3] = [
             ("USER SETTINGS", &[(0, "My Account")]),
             ("APP SETTINGS", &[(1, "Appearance"), (2, "Voice & Video"), (3, "Notifications"), (4, "Privacy & Safety"), (6, "Windows Settings")]),
@@ -3037,7 +3159,7 @@ impl App {
         };
         let ctx = self.ctx.clone();
         let screen = ctx.content_rect();
-        ctx.memory_mut(|m| m.surrender_focus(composer_id())); // F and Space are the player's here, not the hidden chat's
+        self.blur_chat(); // F and Space are the player's here, not the hidden chat's
         let mut exit = ctx.input(|i| i.key_pressed(Key::Escape) || i.key_pressed(Key::F));
         if ctx.input(|i| i.key_pressed(Key::Space)) { v.paused.fetch_xor(true, Ordering::Relaxed); }
         let mut vol = (self.video_volume, self.video_prev_volume);
@@ -3163,8 +3285,12 @@ impl App {
                             if ui.add(egui::Button::image(twemoji_image(e, png).fit_to_exact_size(Vec2::splat(28.0))).frame(false)).on_hover_text(e).clicked() { pick = Some(e.to_owned()); }
                         });
                         if let Some(code) = pick {
-                            self.input.push_str(&code);
-                            ui.ctx().memory_mut(|m| m.request_focus(composer_id()));
+                            let (text, id) = match self.editing.get_mut(channel).filter(|_| self.picker_edit) {
+                                Some(e) => (&mut e.text, edit_id(&e.msg)),
+                                None => (&mut self.input, composer_id()),
+                            };
+                            let at = text.len();
+                            complete_emoji(text, &mut self.suggest_pick, ui.ctx(), id, at, &code);
                         }
                     }); }
                     Picker::Sticker => {
@@ -3399,6 +3525,7 @@ fn initials(name: &str) -> String {
     }
 }
 
+#[derive(Clone)]
 struct MentionCandidate {
     id: String,
     name: String,
@@ -3492,11 +3619,10 @@ fn expand_mentions_text(text: &str, people: &[(String, String, String)]) -> Stri
 
 /// Swaps the typed `:smi` (from `at`) for the picked emoji, then puts the cursor after it and the focus back in the box.
 /// Free (not a method) so it can run while the server's emoji list is still borrowed.
-fn complete_emoji(input: &mut String, pick: &mut usize, ctx: &egui::Context, at: usize, insert: &str) {
+fn complete_emoji(input: &mut String, pick: &mut usize, ctx: &egui::Context, id: egui::Id, at: usize, insert: &str) {
     input.truncate(at);
     input.push_str(insert);
     *pick = 0;
-    let id = composer_id();
     if let Some(mut state) = TextEdit::load_state(ctx, id) {
         state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(input.chars().count()))));
         state.store(ctx, id);
@@ -3506,6 +3632,62 @@ fn complete_emoji(input: &mut String, pick: &mut usize, ctx: &egui::Context, at:
 
 fn composer_id() -> egui::Id {
     egui::Id::unique("composer")
+}
+
+/// The edit box of this message: its own id, so undo can't bring back another message's text.
+fn edit_id(msg: &str) -> egui::Id {
+    egui::Id::unique("edit").with(msg)
+}
+
+/// One of our messages being edited.
+struct Edit {
+    msg: String,
+    start: String, // what the box opened with: saving that again changes nothing
+    text: String,
+}
+
+/// What a message's text turns into while it's edited, as in Discord: a box with an emoji button, and how to finish below it.
+fn edit_box(ui: &mut egui::Ui, e: &mut Edit) -> (Rect, Option<Action>) {
+    let mut act = None;
+    let frame = Frame::new().fill(INPUT).stroke(Stroke::new(1.0, CARD_EDGE)).corner_radius(8).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| ui.horizontal(|ui| {
+        let text_w = ui.available_width() - 40.0;
+        let new = ScrollArea::vertical().id_salt("edit").max_height(ui.ctx().content_rect().height() / 2.0).min_scrolled_height(0.0).max_width(text_w).show(ui, |ui| {
+            let mut layouter = emoji_layouter;
+            let out = TextEdit::multiline(&mut e.text).id(edit_id(&e.msg)).frame(Frame::NONE).desired_rows(1).desired_width(text_w).layouter(&mut layouter).show(ui);
+            paint_input_emoji(ui, &out.galley, out.galley_pos, &e.text);
+            out.response.gained_focus()
+        }).inner;
+        if ui.add(egui::Button::new(RichText::new("🙂").size(18.0).strong().color(CHANNEL)).frame(false)).clicked() { act = Some(Action::EditEmoji); }
+        new
+    }).inner);
+    let rect = frame.response.rect;
+    if frame.inner { ui.scroll_to_rect(rect, None); } // Up can open one that's scrolled out of view
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        let small = |t: &str, color| RichText::new(t).size(12.0).color(color);
+        ui.label(small("escape to ", TEXT));
+        if ui.link(small("cancel", LINK)).clicked() { act = Some(Action::EditCancel); }
+        ui.label(small(" • enter to ", TEXT));
+        if ui.link(small("save", LINK)).clicked() { act = Some(Action::EditSave); }
+    });
+    (rect, act)
+}
+
+/// What a text box's autocomplete offers: people or emoji, whichever was being typed from `at`.
+struct Suggest {
+    at: usize,
+    people: Vec<MentionCandidate>,
+    emoji: Vec<shortcodes::Suggestion>,
+}
+
+impl Suggest {
+    fn insert(&self, i: usize) -> String {
+        match self.people.get(i) {
+            Some(m) if !m.username.is_empty() => format!("@{} ", m.username),
+            Some(m) => format!("<@{}> ", m.id),
+            None => self.emoji[i].insert.clone(),
+        }
+    }
 }
 
 const EMOJI: &str = "😀 😃 😄 😁 😆 😅 😂 🤣 😊 😇 🙂 😉 😌 😍 🥰 😘 😋 😛 😜 🤪 😎 🤩 🥳 😏 😒 😞 😔 😟 😕 🙁 😣 😖 😫 😩 🥺 😢 😭 😤 😠 😡 🤯 😳 🥵 🥶 😱 😨 😰 😓 🤗 🤔 🤭 🤫 🤥 😶 😐 😑 😬 🙄 😯 😦 😮 😲 🥱 😴 🤤 😪 😵 🤐 🥴 🤢 🤮 🤧 😷 🤒 🤕 🤑 🤠 😈 👿 💀 ☠️ 💩 🤡 👻 👽 🤖 🎃 😺 😸 😹 😻 😼 😽 🙀 😿 😾 \
@@ -3637,6 +3819,12 @@ fn fmt_time(when: i64, h24: bool) -> String {
         1 => format!("Yesterday at {clock}"),
         _ => format!("{}, {clock}", t.format("%b %-d")),
     }
+}
+
+/// "Sunday, December 13, 2026 at 2:05 PM", in local time.
+fn fmt_full(when: i64, h24: bool) -> String {
+    let Some(t) = chrono::DateTime::from_timestamp(when, 0) else { return String::new() };
+    t.with_timezone(&chrono::Local).format(if h24 { "%A, %B %-d, %Y at %H:%M" } else { "%A, %B %-d, %Y at %-I:%M %p" }).to_string()
 }
 
 fn fmt_size(bytes: u64) -> String {
@@ -3774,7 +3962,6 @@ struct MsgMenu {
     id: String,
     own: bool,
     content: String, // as shown: what Copy Text copies
-    raw: String,     // as sent: what Edit starts from
     author: String,
     pos: egui::Pos2,
     video_link: Option<String>, // set when right-clicking a video attachment/embed
@@ -3844,6 +4031,10 @@ enum Action {
     Reply(String, String),       // (message, author): answer it
     UserMenu(String),            // right-clicked an author: their menu
     Join(String),                // join by this invite code
+    EditStart(String),           // edit this message of ours
+    EditSave,                    // the open edit: save it
+    EditCancel,                  // … or drop it
+    EditEmoji,                   // … or pick an emoji for it
     GoTo(String),                // open this server (an invite to one already joined)
 }
 
@@ -4896,12 +5087,12 @@ mod tests {
             usernames: HashMap::new(), in_voice: HashMap::new(), joining: None, reconnect: None, voice_session: None,
             voice_server: None, ring_on_join: false, self_mute: false, self_deaf: false, call: None, incoming: None,
             voice_flags: HashMap::new(), sharing: None, watching: None, pending_watch: None, stream_frame: Arc::default(),
-            stream_tex: None, reply_to: None, editing: None, typing: HashMap::new(),
+            stream_tex: None, reply_to: None, editing: HashMap::new(), delete_box: None, typing: HashMap::new(),
             typing_sent: std::time::Instant::now() - Duration::from_secs(60), history_done: Default::default(),
             scrolled_back: HashSet::new(), loading_older: None, menu: None, profile: None, settings_tab: 0, devices: None,
             zoom_draft: None, dm_filter: String::new(), guilds: Vec::new(), guild: 0, channel: None, msgs: HashMap::new(),
             input: String::new(), picker: None, pins: None, invites: HashMap::new(), joining_invites: HashSet::new(),
-            join_box: None, go_to: None, tray: None, rang: false, emoji_pick: 0, mention_pick: 0, gif_query: String::new(),
+            join_box: None, go_to: None, tray: None, rang: false, suggest_pick: 0, suggest_hidden: String::new(), picker_edit: false, gif_query: String::new(),
             gifs: Vec::new(), playing: None, uploads: Vec::new(), overlay: (std::time::Instant::now(), None),
             overlay_failed: false, video: None, video_volume: 1.0, video_prev_volume: 1.0, video_fullscreen: None,
             video_vol_drag: false, sounds: Default::default(), last_channel: HashMap::new(), unread: HashSet::new(),
@@ -4943,7 +5134,7 @@ mod tests {
     fn test_msg(id: &str, ch: &str, author_id: &str, content: &str, dm: bool) -> Msg {
         Msg { id: id.into(), channel_id: ch.into(), author_id: author_id.into(), author: "Alice".into(),
             username: "alice".into(), avatar: String::new(), content: content.into(), raw: content.into(),
-            when: 1_700_000_000, dm, mentioned: Vec::new(), media: Vec::new(), attachments: 0, edited: false,
+            when: 1_700_000_000, dm, mentioned: Vec::new(), media: Vec::new(), attachments: 0, edited: None,
             deleted: false, history: Vec::new(), reply: None, reactions: Vec::new(), kind: 0 }
     }
 
@@ -4963,25 +5154,95 @@ mod tests {
         app.guild = 1;
         app.channel = Some("c1".into());
         app.msgs.insert("c1".into(), vec![test_msg("m1", "c1", "100", "hello", false)]);
-        app.editing = Some("m1".into());
-        app.input = "draft edit in progress".into();
+        app.input = "a draft".into();
+        app.start_edit("c1", "m1");
+        app.editing.get_mut("c1").unwrap().text = "draft edit in progress".into();
         app.picker = Some(Picker::Emoji);
 
-        let esc = || {
-            let mut r = egui::RawInput { focused: true, ..Default::default() };
-            r.events.push(egui::Event::Key { key: Key::Escape, physical_key: Some(Key::Escape), pressed: true, repeat: false, modifiers: Modifiers::NONE });
-            r
-        };
         // First Escape closes the open emoji picker without wiping the message edit
-        headless_frame(&mut app, esc());
+        headless_frame(&mut app, press(Key::Escape));
         assert!(app.picker.is_none());
-        assert_eq!(app.editing.as_deref(), Some("m1"));
-        assert_eq!(app.input, "draft edit in progress");
+        assert_eq!(app.editing["c1"].text, "draft edit in progress");
 
-        // Second Escape (with no overlay open) cancels the message edit and clears the box
-        headless_frame(&mut app, esc());
-        assert!(app.editing.is_none());
+        // Second Escape (with no overlay open) cancels the message edit; what was typed in the message box stays
+        headless_frame(&mut app, press(Key::Escape));
+        assert!(app.editing.is_empty());
+        assert_eq!(app.input, "a draft");
+    }
+
+    fn press(key: Key) -> egui::RawInput {
+        let mut r = egui::RawInput { focused: true, ..Default::default() };
+        r.events.push(egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers: Modifiers::NONE });
+        r
+    }
+
+    fn type_text(text: &str) -> egui::RawInput {
+        egui::RawInput { focused: true, events: vec![egui::Event::Text(text.into())], ..Default::default() }
+    }
+
+    #[test]
+    fn edits_in_place_like_discord() {
+        let (mut app, _gw) = headless_app();
+        let focused = |app: &App| app.ctx.memory(|m| m.focused());
+        let idle = || egui::RawInput { focused: true, ..Default::default() };
+        app.guilds = vec![test_guild("@me", "Direct Messages", vec![]), test_guild("g1", "Server", vec![test_channel("c1", "# general", false)])];
+        app.guild = 1;
+        app.channel = Some("c1".into());
+        app.usernames.insert("200".into(), "alice".into());
+        app.msgs.insert("c1".into(), vec![test_msg("m1", "c1", "100", "first", false), test_msg("m2", "c1", "100", "hi <@200>", false), test_msg("m3", "c1", "200", "yo", false)]);
+        headless_frame(&mut app, idle());
+        app.ctx.memory_mut(|m| m.request_focus(composer_id()));
+        headless_frame(&mut app, idle());
+
+        // Up in the empty message box: our last message, focused, cursor at its end
+        headless_frame(&mut app, press(Key::ArrowUp));
+        assert_eq!((app.editing["c1"].msg.as_str(), app.editing["c1"].text.as_str()), ("m2", "hi @alice"));
+        assert_eq!(focused(&app), Some(edit_id("m2")));
+        headless_frame(&mut app, idle());
+        headless_frame(&mut app, type_text(" :smi"));
+        assert_eq!(app.editing["c1"].text, "hi @alice :smi");
         assert!(app.input.is_empty());
+
+        // Escape hides the emoji suggestions first, and the edit goes on; once the text changes they're back and Enter picks one
+        headless_frame(&mut app, idle());
+        headless_frame(&mut app, press(Key::Escape));
+        assert_eq!((app.suggest_hidden.as_str(), focused(&app)), ("hi @alice :smi", Some(edit_id("m2"))));
+        headless_frame(&mut app, type_text("l"));
+        headless_frame(&mut app, press(Key::Enter));
+        assert!(!app.editing["c1"].text.contains(":smil") && app.editing["c1"].text.ends_with(' '), "{}", app.editing["c1"].text);
+        assert_eq!(app.outgoing("c1", "hi @alice"), "hi <@200>");
+
+        // Discord has it: the new text shows, the box closes, and the focus is back in the message box
+        app.handle(Ev::Edited(serde_json::json!({"id": "m2", "channel_id": "c1", "content": "new", "edited_timestamp": "2026-01-01T00:00:00+00:00"})));
+        assert!(app.editing.is_empty() && app.msgs["c1"][1].content == "new" && app.msgs["c1"][1].edited.is_some());
+        assert_eq!(focused(&app), Some(composer_id()));
+
+        // Enter with nothing changed just closes it
+        app.start_edit("c1", "m1");
+        headless_frame(&mut app, idle());
+        headless_frame(&mut app, press(Key::Enter));
+        assert!(app.editing.is_empty() && app.delete_box.is_none());
+
+        // Nothing left: asks before deleting, and Escape there goes back to the edit
+        app.start_edit("c1", "m1");
+        app.editing.get_mut("c1").unwrap().text.clear();
+        headless_frame(&mut app, idle());
+        headless_frame(&mut app, press(Key::Enter));
+        assert_eq!(app.delete_box, Some(("c1".into(), "m1".into())));
+        headless_frame(&mut app, press(Key::Escape));
+        assert!(app.delete_box.is_none() && app.editing.contains_key("c1"));
+        assert_eq!(focused(&app), Some(edit_id("m1")));
+
+        // deleted meanwhile, from another device
+        app.handle(Ev::Delete { channel_id: "c1".into(), id: "m1".into() });
+        assert!(app.editing.is_empty());
+
+        // a custom emoji is edited by its name
+        app.guilds[1].emojis.push(discord::Emoji { name: "pog".into(), id: "5".into(), code: "<:pog:5>".into(), url: String::new(), animated: false });
+        app.msgs.get_mut("c1").unwrap()[0].raw = "a <:pog:5>".into();
+        app.start_edit("c1", "m2");
+        assert_eq!(app.editing["c1"].text, "a :pog:");
+        assert_eq!(app.outgoing("c1", "a :pog:"), "a <:pog:5>");
     }
 
     #[test]

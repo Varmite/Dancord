@@ -67,7 +67,7 @@ pub struct Msg {
     pub mentioned: Vec<String>, // user ids @mentioned
     pub media: Vec<Media>,
     pub attachments: usize,  // how many leading entries in `media` are attachments/stickers (preserved on partial embed updates)
-    pub edited: bool,
+    pub edited: Option<i64>, // unix seconds of the last edit
     pub deleted: bool,         // only kept (and shown) with MessageLogger
     pub history: Vec<String>,  // earlier versions, kept with MessageLogger
     pub reply: Option<(String, String)>, // the message this answers: (author, text)
@@ -144,6 +144,7 @@ pub enum Ev {
     ChannelDelete { guild_id: Option<String>, id: String },
     Message(Msg),
     Edit(Value), // raw MESSAGE_UPDATE payload (may be partial, e.g. unfurled embeds only)
+    Edited(Value), // our own edit went through: the message as it is now
     Delete { channel_id: String, id: String },
     History(String, Result<Vec<Msg>, String>), // a channel's latest messages, or why they couldn't load
     Status(String),
@@ -221,8 +222,12 @@ fn avatar_url(u: &Value) -> String {
     format!("https://cdn.discordapp.com/embed/avatars/{n}.png")
 }
 
+fn unix(v: &Value) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(v.as_str()?).ok().map(|t| t.timestamp())
+}
+
 fn parse_msg(v: &Value) -> Msg {
-    let when = chrono::DateTime::parse_from_rfc3339(v["timestamp"].as_str().unwrap_or_default()).map_or(0, |t| t.timestamp());
+    let when = unix(&v["timestamp"]).unwrap_or(0);
     let (content, media, attachments) = parse_body_parts(v);
     let r = &v["referenced_message"];
     let reply = r.is_object().then(|| (user_name(&r["author"]), name_mentions(&s(&r["content"]), &r["mentions"])));
@@ -232,7 +237,7 @@ fn parse_msg(v: &Value) -> Msg {
     Msg { id: s(&v["id"]), channel_id: s(&v["channel_id"]), author_id: s(&v["author"]["id"]), author: user_name(&v["author"]),
         username: s(&v["author"]["username"]), avatar: avatar_url(&v["author"]), content: name_mentions(&content, &v["mentions"]), raw: s(&v["content"]), when, media,
         attachments, dm: v["guild_id"].is_null(), mentioned: v["mentions"].as_array().into_iter().flatten().map(|u| s(&u["id"])).collect(),
-        edited: !v["edited_timestamp"].is_null(), deleted: false, history: Vec::new(), reply, reactions, kind: v["type"].as_u64().unwrap_or(0) }
+        edited: unix(&v["edited_timestamp"]), deleted: false, history: Vec::new(), reply, reactions, kind: v["type"].as_u64().unwrap_or(0) }
 }
 
 fn parse_attachments(v: &Value) -> Vec<Media> {
@@ -286,10 +291,10 @@ pub fn apply_edit(m: &mut Msg, d: &Value, keep_history: bool, mut name_channels:
             let old = std::mem::replace(&mut m.content, shown);
             if keep_history && !old.is_empty() && old != m.content { m.history.push(old); }
             m.raw = new_raw;
-            m.edited = true;
+            m.edited.get_or_insert(chrono::Utc::now().timestamp());
         }
     }
-    if !d["edited_timestamp"].is_null() { m.edited = true; }
+    if let Some(t) = unix(&d["edited_timestamp"]) { m.edited = Some(t); }
     let has_att = d.get("attachments").is_some() || d.get("sticker_items").is_some();
     let has_emb = d.get("embeds").is_some();
     if has_att || has_emb {
@@ -1087,8 +1092,14 @@ pub fn send_dm(token: String, user: String, content: String, tx: Sender<Ev>, ctx
     });
 }
 
+/// Ev::Edited once Discord has it. If that fails the edit box is still open, text and all.
 pub fn edit_message(token: String, channel: String, id: String, content: String, tx: Sender<Ev>, ctx: Context) {
-    rest(token, "PATCH", format!("/channels/{channel}/messages/{id}"), Some(json!({"content": content})), "Edit failed", tx, ctx);
+    std::thread::spawn(move || {
+        let r = ureq::patch(format!("{API}/channels/{channel}/messages/{id}")).header("Authorization", &token)
+            .send_json(json!({"content": content})).and_then(|mut r| r.body_mut().read_json::<Value>());
+        let _ = tx.send(match r { Ok(v) => Ev::Edited(v), Err(e) => Ev::Status(format!("Edit failed: {e}")) });
+        ctx.request_repaint();
+    });
 }
 
 pub fn delete_message(token: String, channel: String, id: String, tx: Sender<Ev>, ctx: Context) {
@@ -1653,24 +1664,24 @@ mod tests {
         // Real user edit: updates content, resolves mentions + channels, records MessageLogger history, marks edited
         let mut m = parse_msg(&json!({"id": "m", "channel_id": "c", "content": "old", "author": {"username": "bob", "global_name": "Bob"},
             "attachments": [{"filename": "doc.pdf", "url": "https://cdn/doc.pdf", "size": 42}]}));
-        assert!(!m.edited && m.attachments == 1 && m.media.len() == 1);
+        assert!(m.edited.is_none() && m.attachments == 1 && m.media.len() == 1);
         // Partial embed unfurl (no content, no attachments, no edited_timestamp) keeps attachments and does not mark edited
         apply_edit(&mut m, &json!({"id": "m", "channel_id": "c", "embeds": [{"type": "link", "url": "https://x.com", "title": "X"}]}), true, |_| {});
-        assert!(!m.edited && m.history.is_empty() && m.media.len() == 2);
+        assert!(m.edited.is_none() && m.history.is_empty() && m.media.len() == 2);
         // Real text edit
         apply_edit(&mut m, &json!({"id": "m", "channel_id": "c", "content": "new <#9>", "edited_timestamp": "2026-01-01T00:00:00+00:00"}), true,
             |t| *t = t.replace("<#9>", "#general"));
-        assert!(m.edited && m.content == "new #general" && m.raw == "new <#9>" && m.history == ["old"] && m.media.len() == 2);
+        assert!(m.edited == Some(1_767_225_600) && m.content == "new #general" && m.raw == "new <#9>" && m.history == ["old"] && m.media.len() == 2);
         // Partial GIF unfurl hides raw Tenor URL without marking message edited or polluting history
         let mut gif = parse_msg(&json!({"id": "g", "channel_id": "c", "content": "https://tenor.com/view/cat-1", "author": {"username": "a"}}));
         apply_edit(&mut gif, &json!({"id": "g", "channel_id": "c", "embeds": [{"type": "gifv", "url": "https://tenor.com/view/cat-1",
             "video": {"url": "https://media.tenor.com/abcAAAPo/cat.mp4", "width": 200, "height": 100}}]}), true, |_| {});
-        assert!(!gif.edited && gif.content.is_empty() && gif.history.is_empty() && gif.media.len() == 1);
+        assert!(gif.edited.is_none() && gif.content.is_empty() && gif.history.is_empty() && gif.media.len() == 1);
         // Partial FakeNitro emoji unfurl suppresses duplicate image embed
         let emoji_url = "https://cdn.discordapp.com/emojis/99.webp?size=48&name=pog";
         let mut fn_msg = parse_msg(&json!({"id": "f", "channel_id": "c", "content": format!("hi [pog]({emoji_url})"), "author": {"username": "a"}}));
         apply_edit(&mut fn_msg, &json!({"id": "f", "channel_id": "c", "embeds": [{"type": "image", "url": emoji_url, "thumbnail": {"proxy_url": "p"}}]}), true, |_| {});
-        assert!(fn_msg.media.is_empty() && !fn_msg.edited);
+        assert!(fn_msg.media.is_empty() && fn_msg.edited.is_none());
     }
 
     #[test]
