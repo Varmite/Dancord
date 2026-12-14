@@ -47,7 +47,7 @@ pub fn play(url: String, tx: Sender<Ev>, ctx: Context) -> Playing {
 }
 
 fn run(url: &str, done: &AtomicBool, pos: &AtomicU64, len: &AtomicU64, seek: &AtomicU64, ctx: &Context) -> Result<(), Box<dyn Error>> {
-    let bytes = ureq::get(url).call()?.body_mut().with_config().limit(512 << 20).read_to_vec()?; // Nitro uploads go to 500 MB
+    let bytes = crate::discord::http().get(url).call()?.body_mut().with_config().limit(512 << 20).read_to_vec()?; // Nitro uploads go to 500 MB
     if done.load(Ordering::Relaxed) { return Ok(()); } // stopped while downloading
     let mut sink = rodio::DeviceSinkBuilder::open_default_sink()?;
     sink.log_on_drop(false);

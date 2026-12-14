@@ -830,6 +830,8 @@ fn gateway_url(resume: Option<&Resume>) -> String {
 fn session(token: &str, tx: &Sender<Ev>, ctx: &Context, cmds: &std::sync::mpsc::Receiver<String>, cache: Option<&std::path::Path>,
     resume: &mut Option<Resume>, up: &mut bool, pending: &mut Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     let send = |ev| { let _ = tx.send(ev); ctx.request_repaint(); };
+    // busy servers send these all the time, mostly about people not on screen: one redraw for many
+    let send_soon = |ev| { let _ = tx.send(ev); ctx.request_repaint_after(Duration::from_millis(250)); };
     // READY lists every guild and can exceed tungstenite's 16 MiB frame default on big accounts.
     let limits = tungstenite::protocol::WebSocketConfig::default()
         .max_frame_size(Some(256 << 20)).max_message_size(Some(256 << 20));
@@ -923,7 +925,7 @@ fn session(token: &str, tx: &Sender<Ev>, ctx: &Context, cmds: &std::sync::mpsc::
                     // a server only down for a while also sends this, with "unavailable": it comes back with GUILD_CREATE
                     Some("GUILD_DELETE") => if d["unavailable"].as_bool() != Some(true) { send(Ev::GuildGone(s(&d["id"]))) },
                     Some(t @ ("CHANNEL_CREATE" | "CHANNEL_UPDATE" | "CHANNEL_DELETE")) => channel_event(t, d, &send),
-                    Some("PRESENCE_UPDATE") => if let Some((id, st)) = presence(d) { send(Ev::Presence(id, st)) },
+                    Some("PRESENCE_UPDATE") => if let Some((id, st)) = presence(d) { send_soon(Ev::Presence(id, st)) },
                     Some("VOICE_STATE_UPDATE") => send(voice_state(d)),
                     Some("VOICE_SERVER_UPDATE") => send(Ev::VoiceServer {
                         token: s(&d["token"]), endpoint: s(&d["endpoint"]),
@@ -944,7 +946,7 @@ fn session(token: &str, tx: &Sender<Ev>, ctx: &Context, cmds: &std::sync::mpsc::
                     Some("MESSAGE_DELETE_BULK") => for id in d["ids"].as_array().into_iter().flatten() {
                         send(Ev::Delete { channel_id: s(&d["channel_id"]), id: s(id) });
                     },
-                    Some("TYPING_START") => send(Ev::Typing { channel_id: s(&d["channel_id"]), user_id: s(&d["user_id"]) }),
+                    Some("TYPING_START") => send_soon(Ev::Typing { channel_id: s(&d["channel_id"]), user_id: s(&d["user_id"]) }),
                     Some("RELATIONSHIP_ADD" | "RELATIONSHIP_UPDATE") => {
                         let u = &d["user"];
                         if u.is_object() { send(Ev::Users(vec![(s(&u["id"]), user_name(u), s(&u["username"]), avatar_url(u))])); }
@@ -998,8 +1000,15 @@ fn channel_event(t: &str, d: &Value, send: &impl Fn(Ev)) {
     }
 }
 
+/// The one client for Discord and its pictures: it keeps connections open between requests (each new one costs several round trips).
+pub fn http() -> &'static ureq::Agent {
+    static AGENT: std::sync::LazyLock<ureq::Agent> = std::sync::LazyLock::new(||
+        ureq::Agent::config_builder().max_idle_connections(24).max_idle_connections_per_host(8).max_idle_age(Duration::from_secs(60)).build().new_agent());
+    &AGENT
+}
+
 fn get(token: &str, path: &str) -> Result<Value, ureq::Error> {
-    ureq::get(format!("{API}{path}")).header("Authorization", token).call()?.body_mut().read_json()
+    http().get(format!("{API}{path}")).header("Authorization", token).call()?.body_mut().read_json()
 }
 
 /// The invite codes in `text`, in order and once each: discord.gg/CODE and discord(app).com/invite/CODE links (with or
@@ -1043,7 +1052,7 @@ fn parse_invite(v: &Value) -> Option<Invite> {
 /// Looks an invite up (with member counts): Ev::Invite with what it leads to, or why it can't be used.
 pub fn fetch_invite(token: String, code: String, tx: Sender<Ev>, ctx: Context) {
     std::thread::spawn(move || {
-        let got = match ureq::get(format!("{API}/invites/{code}?with_counts=true")).header("Authorization", &token)
+        let got = match http().get(format!("{API}/invites/{code}?with_counts=true")).header("Authorization", &token)
             .config().http_status_as_error(false).build().call() {
             Ok(mut r) => {
                 let v: Value = r.body_mut().read_json().unwrap_or_default();
@@ -1083,7 +1092,7 @@ pub fn send_sticker(token: String, channel: String, sticker_id: String, reply_to
 /// Sends someone a message in our DM with them (made if it doesn't exist yet), without opening it.
 pub fn send_dm(token: String, user: String, content: String, tx: Sender<Ev>, ctx: Context) {
     std::thread::spawn(move || {
-        let r = ureq::post(format!("{API}/users/@me/channels")).header("Authorization", &token)
+        let r = http().post(format!("{API}/users/@me/channels")).header("Authorization", &token)
             .send_json(json!({"recipient_id": user})).and_then(|mut r| r.body_mut().read_json::<Value>());
         match r {
             Ok(c) => send_message(token, s(&c["id"]), content, None, tx, ctx),
@@ -1095,7 +1104,7 @@ pub fn send_dm(token: String, user: String, content: String, tx: Sender<Ev>, ctx
 /// Ev::Edited once Discord has it. If that fails the edit box is still open, text and all.
 pub fn edit_message(token: String, channel: String, id: String, content: String, tx: Sender<Ev>, ctx: Context) {
     std::thread::spawn(move || {
-        let r = ureq::patch(format!("{API}/channels/{channel}/messages/{id}")).header("Authorization", &token)
+        let r = http().patch(format!("{API}/channels/{channel}/messages/{id}")).header("Authorization", &token)
             .send_json(json!({"content": content})).and_then(|mut r| r.body_mut().read_json::<Value>());
         let _ = tx.send(match r { Ok(v) => Ev::Edited(v), Err(e) => Ev::Status(format!("Edit failed: {e}")) });
         ctx.request_repaint();
@@ -1126,7 +1135,7 @@ pub fn leave_guild(token: String, guild: String, tx: Sender<Ev>, ctx: Context) {
 pub fn create_invite(token: String, guild: String, channel: String, tx: Sender<Ev>, ctx: Context) {
     std::thread::spawn(move || {
         let body = if guild == channel { json!({"max_age": 86400}) } else { json!({"max_age": 604800, "max_uses": 0, "temporary": false}) };
-        let got = match ureq::post(format!("{API}/channels/{channel}/invites")).header("Authorization", &token)
+        let got = match http().post(format!("{API}/channels/{channel}/invites")).header("Authorization", &token)
             .config().http_status_as_error(false).build().send_json(body) {
             Ok(mut r) => {
                 let ok = r.status().is_success();
@@ -1222,7 +1231,7 @@ pub fn upload(token: String, channel: String, content: String, files: Vec<std::p
             for f in &files { sizes.push(std::fs::metadata(f).map_err(|e| format!("{}: {e}", name(f)))?.len()); }
             let wanted: Vec<Value> = files.iter().zip(&sizes).enumerate()
                 .map(|(i, (f, size))| json!({"id": i.to_string(), "filename": name(f), "file_size": size})).collect();
-            let slots = discord_json(ureq::post(format!("{API}/channels/{channel}/attachments")).header("Authorization", &token)
+            let slots = discord_json(http().post(format!("{API}/channels/{channel}/attachments")).header("Authorization", &token)
                 .config().http_status_as_error(false).build().send_json(json!({"files": wanted})))?;
             let mut attachments = Vec::new();
             for (i, f) in files.iter().enumerate() {
@@ -1231,11 +1240,11 @@ pub fn upload(token: String, channel: String, content: String, files: Vec<std::p
                 let file = std::fs::File::open(f).map_err(|e| format!("{}: {e}", name(f)))?;
                 let body = Counted { file, sent: sent.clone(), ctx: ctx.clone(), painted: std::time::Instant::now() };
                 // streamed, not read whole into memory; Content-Length because the storage server wants the size up front
-                discord_json(ureq::put(s(&slot["upload_url"])).header("Content-Length", sizes[i].to_string()).config().http_status_as_error(false).build()
+                discord_json(http().put(s(&slot["upload_url"])).header("Content-Length", sizes[i].to_string()).config().http_status_as_error(false).build()
                     .send(ureq::SendBody::from_owned_reader(body))).map_err(|e| format!("{}: {e}", name(f)))?;
                 attachments.push(json!({"id": i.to_string(), "filename": name(f), "uploaded_filename": s(&slot["upload_filename"])}));
             }
-            discord_json(ureq::post(format!("{API}/channels/{channel}/messages")).header("Authorization", &token)
+            discord_json(http().post(format!("{API}/channels/{channel}/messages")).header("Authorization", &token)
                 .config().http_status_as_error(false).build().send_json(json!({"content": content, "attachments": attachments, "message_reference": reply_to.map(|id| json!({"message_id": id}))})))?;
             Ok(())
         })();
@@ -1313,7 +1322,7 @@ pub fn fetch_profile(token: String, user: String, tx: Sender<Ev>, ctx: Context) 
 /// Opens (or creates) the DM with someone; the channel comes back as `Ev::DmOpened`.
 pub fn open_dm(token: String, user: String, tx: Sender<Ev>, ctx: Context) {
     std::thread::spawn(move || {
-        let r = ureq::post(format!("{API}/users/@me/channels")).header("Authorization", &token)
+        let r = http().post(format!("{API}/users/@me/channels")).header("Authorization", &token)
             .send_json(json!({"recipient_id": user})).and_then(|mut r| r.body_mut().read_json::<Value>());
         let _ = tx.send(match r {
             Ok(c) => Ev::DmOpened(parse_dms(&json!({"private_channels": [c]})).channels.remove(0)),
@@ -1361,9 +1370,9 @@ fn friend_error(v: &Value) -> String {
 fn friend_call(token: &str, method: &str, path: &str, body: Value) -> Result<(), String> {
     let url = format!("{API}{path}");
     let r = match method {
-        "POST" => ureq::post(&url).config().http_status_as_error(false).build().header("Authorization", token).send_json(body),
-        "PUT" => ureq::put(&url).config().http_status_as_error(false).build().header("Authorization", token).send_json(body),
-        _ => ureq::delete(&url).config().http_status_as_error(false).build().header("Authorization", token).call(),
+        "POST" => http().post(&url).config().http_status_as_error(false).build().header("Authorization", token).send_json(body),
+        "PUT" => http().put(&url).config().http_status_as_error(false).build().header("Authorization", token).send_json(body),
+        _ => http().delete(&url).config().http_status_as_error(false).build().header("Authorization", token).call(),
     };
     let mut r = r.map_err(|e| format!("Couldn't reach Discord: {e}"))?;
     if r.status().is_success() { return Ok(()); }
@@ -1398,11 +1407,11 @@ fn rest(token: String, method: &'static str, path: String, body: Option<Value>, 
     std::thread::spawn(move || {
         let url = format!("{API}{path}");
         let r = match (method, body) {
-            ("POST", Some(b)) => ureq::post(&url).header("Authorization", &token).send_json(b),
-            ("PATCH", Some(b)) => ureq::patch(&url).header("Authorization", &token).send_json(b),
-            ("PUT", _) => ureq::put(&url).header("Authorization", &token).send_empty(),
-            _ => ureq::delete(&url).header("Authorization", &token).call(),
-        };
+            ("POST", Some(b)) => http().post(&url).header("Authorization", &token).send_json(b),
+            ("PATCH", Some(b)) => http().patch(&url).header("Authorization", &token).send_json(b),
+            ("PUT", _) => http().put(&url).header("Authorization", &token).send_empty(),
+            _ => http().delete(&url).header("Authorization", &token).call(),
+        }.map(|mut r| r.body_mut().read_to_vec()); // a reply left unread would close the connection
         if let Err(e) = r {
             let _ = tx.send(Ev::Status(format!("{what}: {e}")));
             ctx.request_repaint();
@@ -1418,7 +1427,7 @@ fn percent(s: &str) -> String {
 /// Rings the other people in a DM / group DM once we've joined its call.
 pub fn ring(token: String, channel: String) {
     std::thread::spawn(move || {
-        let _ = ureq::post(format!("{API}/channels/{channel}/call/ring")).header("Authorization", &token)
+        let _ = http().post(format!("{API}/channels/{channel}/call/ring")).header("Authorization", &token)
             .send_json(json!({"recipients": null}));
     });
 }
@@ -1431,7 +1440,7 @@ pub fn voice_state_cmd(guild: Option<&str>, channel: Option<&str>, mute: bool, d
 /// Discord's own GIF search (the picker in the official app uses it too).
 pub fn search_gifs(token: String, query: String, tx: Sender<Ev>, ctx: Context) {
     std::thread::spawn(move || {
-        let r = ureq::get(format!("{API}/gifs/search")).header("Authorization", &token)
+        let r = http().get(format!("{API}/gifs/search")).header("Authorization", &token)
             .query("q", &query).query("media_format", "tinygif").query("provider", "tenor").query("locale", "en-US")
             .call().and_then(|mut r| r.body_mut().read_json::<Value>());
         let _ = tx.send(match r {

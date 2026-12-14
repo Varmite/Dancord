@@ -82,7 +82,7 @@ fn download_temp(url: &str, sh: &Shared) -> Result<TempFile, Box<dyn Error>> {
     let n = SEQ.fetch_add(1, Ordering::Relaxed);
     let path = std::env::temp_dir().join(format!("dancord-video-{}-{n}.{}", std::process::id(), url_ext(url)));
     let tmp = TempFile(path);
-    let mut body = ureq::get(url).call()?.into_body().into_reader().take((500 << 20) + 1);
+    let mut body = crate::discord::http().get(url).call()?.into_body().into_reader().take((500 << 20) + 1);
     let mut file = BufWriter::with_capacity(256 * 1024, std::fs::File::create(&tmp.0)?);
     let (mut buf, mut total) = (vec![0u8; 64 * 1024], 0u64);
     loop {

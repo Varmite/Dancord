@@ -27,6 +27,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 
+#[cfg(windows)]
+#[global_allocator]
+static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 const MAX_MSGS: usize = 200; // per channel, keeps memory flat in busy channels
 
 fn data_dir() -> Option<PathBuf> {
@@ -229,6 +233,7 @@ impl App {
         apply_theme(&ctx);
         install_fonts(&ctx);
         egui_extras::install_image_loaders(&ctx); // fetches, decodes (PNG/JPEG/WebP/animated GIF) and caches image URLs
+        ctx.add_bytes_loader(Arc::new(HttpImages::new())); // tried first: egui's own opens a connection and a thread per picture
         let images = Arc::new(ImageCache::default());
         ctx.add_texture_loader(images.clone()); // tried first: evicts what isn't on screen, so RAM doesn't grow forever
         let (tx, rx) = channel();
@@ -1583,6 +1588,7 @@ impl App {
                         let live = |id: &String| self.voice_flags.get(id).is_some_and(|f| f.streaming);
                         let call = people.map(|p| (p.len(), p.iter().any(live)));
                         if dm && !filter.is_empty() && !c.name.to_lowercase().contains(&filter.to_lowercase()) { continue; }
+                        if !(c.voice && people.is_some()) && skip_row(ui, channel_row_height(dm)) { continue; }
                         // like Discord: "In a call" beats member counts and activities
                         let busy = !c.user_id.is_empty() && self.in_voice.values().any(|p| p.contains(&c.user_id));
                         let sub = if !dm { None }
@@ -1763,8 +1769,10 @@ impl App {
                             }
                             discord::ListItem::Group { .. } => {} // a row not sent yet
                             discord::ListItem::Member { id, name, avatar: pic, status, .. } => {
+                                const ROW: f32 = 42.0;
+                                if skip_row(ui, ROW) { continue; }
                                 let r = ui.horizontal(|ui| {
-                                    ui.set_min_height(42.0);
+                                    ui.set_min_height(ROW);
                                     avatar(ui, name, pic, 32.0, Some(status), SIDEBAR);
                                     let c = if status == "offline" { MUTED } else { color.unwrap_or(CHANNEL) };
                                     rich_text(ui, name, 15.0, false, |t| RichText::new(t).size(15.0).color(c));
@@ -1957,12 +1965,14 @@ impl App {
                         });
                     }
                     let mut prev: Option<(&str, &str, i64)> = None; // (author_id, author, time) of the last normal message
-                    let mut day = None;
+                    let (mut day, mut day_secs) = (None, 0..0);
                     for m in list {
-                        let d = chrono::DateTime::from_timestamp(m.when, 0).map(|t| t.with_timezone(&chrono::Local).date_naive());
-                        if d.is_some() && d != day { // a new day: Discord's centred date between two lines
-                            if day.is_some() { date_divider(ui, d.unwrap()); }
-                            (day, prev) = (d, None);
+                        if !day_secs.contains(&m.when) && let Some((d, secs)) = local_day(m.when) {
+                            day_secs = secs;
+                            if day != Some(d) { // a new day: Discord's centred date between two lines
+                                if day.is_some() { date_divider(ui, d); }
+                                (day, prev) = (Some(d), None);
+                            }
                         }
                         if let Some(text) = system_line(m) { // "Varmite started a call." and friends
                             prev = None;
@@ -3808,6 +3818,14 @@ fn paint_input_emoji(ui: &egui::Ui, galley: &egui::Galley, origin: egui::Pos2, t
 }
 
 
+/// The local date at `when`, and the timestamps that share it: asking Windows for the time zone is slow, so once a day will do.
+fn local_day(when: i64) -> Option<(chrono::NaiveDate, std::ops::Range<i64>)> {
+    let d = chrono::DateTime::from_timestamp(when, 0)?.with_timezone(&chrono::Local).date_naive();
+    let midnight = |d: chrono::NaiveDate| d.and_hms_opt(0, 0, 0)?.and_local_timezone(chrono::Local).single().map(|t| t.timestamp());
+    // a clock change at midnight leaves no single one: then this timestamp alone
+    Some((d, midnight(d).zip(d.succ_opt().and_then(midnight)).map_or(when..when + 1, |(a, b)| a..b)))
+}
+
 /// "Today at 14:05", "Yesterday at 2:05 PM", or "Nov 28, 14:05", in local time.
 fn fmt_time(when: i64, h24: bool) -> String {
     let Some(t) = chrono::DateTime::from_timestamp(when, 0) else { return String::new() };
@@ -4517,6 +4535,68 @@ impl egui::load::TextureLoader for ImageCache {
     fn byte_size(&self) -> usize { self.0.lock().values().map(|(_, h, _)| h.byte_size()).sum() }
 }
 
+/// Downloads pictures, a few at a time over connections that stay open.
+struct HttpImages {
+    cache: Arc<egui::mutex::Mutex<HashMap<String, Download>>>,
+    jobs: Sender<(String, egui::Context)>,
+}
+
+type Download = std::task::Poll<Result<(Arc<[u8]>, Option<String>), String>>; // bytes and MIME type, or why it failed
+
+impl HttpImages {
+    fn new() -> Self {
+        let (jobs, rx) = channel::<(String, egui::Context)>();
+        let (cache, rx) = (Arc::new(egui::mutex::Mutex::new(HashMap::<String, Download>::new())), Arc::new(std::sync::Mutex::new(rx)));
+        for _ in 0..8 {
+            let (cache, rx) = (cache.clone(), rx.clone());
+            std::thread::spawn(move || loop {
+                let Ok((uri, ctx)) = rx.lock().unwrap().recv() else { return };
+                if !cache.lock().contains_key(&uri) { continue; } // forgotten while it waited
+                let got = Self::fetch(&uri).map_err(|e| format!("Couldn't load {uri}: {e}"));
+                if let Some(entry) = cache.lock().get_mut(&uri) { *entry = std::task::Poll::Ready(got); }
+                ctx.request_repaint(); // with the cache unlocked: egui calls `load` holding its own locks
+            });
+        }
+        HttpImages { cache, jobs }
+    }
+
+    fn fetch(uri: &str) -> Result<(Arc<[u8]>, Option<String>), ureq::Error> {
+        let mut r = discord::http().get(uri).call()?;
+        let mime = r.headers().get("content-type").and_then(|v| v.to_str().ok()).map(str::to_owned);
+        Ok((r.body_mut().with_config().limit(512 << 20).read_to_vec()?.into(), mime))
+    }
+}
+
+impl egui::load::BytesLoader for HttpImages {
+    fn id(&self) -> &str { "dancord::HttpImages" }
+
+    fn load(&self, ctx: &egui::Context, uri: &str) -> egui::load::BytesLoadResult {
+        use egui::load::{BytesPoll, LoadError};
+        if !uri.starts_with("https://") && !uri.starts_with("http://") { return Err(LoadError::NotSupported); }
+        let mut cache = self.cache.lock();
+        match cache.get(uri) {
+            Some(std::task::Poll::Ready(Ok((bytes, mime)))) => Ok(BytesPoll::Ready { size: None, bytes: egui::load::Bytes::Shared(bytes.clone()), mime: mime.clone() }),
+            Some(std::task::Poll::Ready(Err(e))) => Err(LoadError::Loading(e.clone())),
+            Some(std::task::Poll::Pending) => Ok(BytesPoll::Pending { size: None }),
+            None => {
+                cache.insert(uri.to_owned(), std::task::Poll::Pending);
+                let _ = self.jobs.send((uri.to_owned(), ctx.clone()));
+                Ok(BytesPoll::Pending { size: None })
+            }
+        }
+    }
+
+    fn forget(&self, uri: &str) { self.cache.lock().remove(uri); }
+
+    fn forget_all(&self) { self.cache.lock().clear(); }
+
+    fn byte_size(&self) -> usize {
+        self.cache.lock().values().map(|d| if let std::task::Poll::Ready(Ok((b, _))) = d { b.len() } else { 0 }).sum()
+    }
+
+    fn has_pending(&self) -> bool { self.cache.lock().values().any(|d| d.is_pending()) }
+}
+
 /// "Uploading · 3.4 MB of 12.0 MB · about 20 s left", over a bar that fills as it goes.
 fn upload_bar(ui: &mut egui::Ui, u: &discord::Upload) {
     let sent = u.sent.load(Ordering::Relaxed).min(u.total);
@@ -4631,13 +4711,22 @@ fn category_row(ui: &mut egui::Ui, name: &str, shut: bool) -> egui::Response {
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+/// Leaves a list row's space empty when it's scrolled out of view: true if it was.
+fn skip_row(ui: &mut egui::Ui, height: f32) -> bool {
+    let hidden = !ui.is_rect_visible(Rect::from_min_size(ui.cursor().min, vec2(1.0, height)));
+    if hidden { ui.add_space(height + ui.spacing().item_spacing.y); }
+    hidden
+}
+
+fn channel_row_height(dm: bool) -> f32 { if dm { 44.0 } else { 34.0 } }
+
 /// Channel list row. DMs get the person's picture with their status (or the group's icon).
 /// `unread`: new messages since you last looked (bold, white); `pings`: DMs and @mentions waiting (red badge).
 /// `call`: (people in its call, anyone streaming) shown at the right.
 /// `sub`: a second, smaller line under DM names ("4 Members", "In a call", "Playing …").
 fn channel_row(ui: &mut egui::Ui, c: &discord::Channel, dm: bool, status: Option<&str>, selected: bool, call: Option<(usize, bool)>,
     sub: Option<(String, Color32)>, unread: bool, pings: u32) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), if dm { 44.0 } else { 34.0 }), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), channel_row_height(dm)), Sense::click());
     let fill = if selected { SELECTED } else if resp.hovered() { HOVER } else { Color32::TRANSPARENT };
     ui.painter().rect_filled(rect, 6.0, fill);
     let mut text_left = rect.left() + 10.0;
@@ -5374,5 +5463,54 @@ mod tests {
         hover(&mut app, "msg-menu", 160.0);
         headless_frame(&mut app, press(Key::Escape));
         assert!(app.menu.is_none());
+    }
+
+    #[test]
+    fn days_are_looked_up_once() {
+        let now = chrono::Local::now();
+        let (d, secs) = local_day(now.timestamp()).unwrap();
+        assert!(d == now.date_naive() && secs.contains(&now.timestamp()));
+        for (at, same) in [(secs.start, true), (secs.end - 1, true), (secs.start - 1, false), (secs.end, false)] {
+            assert_eq!(local_day(at).unwrap().0 == d, same);
+        }
+    }
+
+    #[test]
+    fn pictures_share_a_connection() {
+        use egui::load::{BytesLoader as _, BytesPoll};
+        use std::io::{BufRead as _, Write as _};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", server.local_addr().unwrap());
+        let opened = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = opened.clone();
+        std::thread::spawn(move || for s in server.incoming().flatten() {
+            count.fetch_add(1, Ordering::Relaxed);
+            std::thread::spawn(move || {
+                let (mut lines, mut out, mut path) = (std::io::BufReader::new(s.try_clone().unwrap()).lines(), s, String::new());
+                while let Some(Ok(line)) = lines.next() {
+                    if let Some(p) = line.strip_prefix("GET ") { path = p.split(' ').next().unwrap().to_owned(); }
+                    if line.is_empty() {
+                        let status = if path == "/gone" { "404 Not Found" } else { "200 OK" };
+                        write!(out, "HTTP/1.1 {status}\r\nContent-Type: image/png\r\nContent-Length: {}\r\n\r\n{path}", path.len()).unwrap();
+                    }
+                }
+            });
+        });
+        let (ctx, images) = (egui::Context::default(), HttpImages::new());
+        let get = |path: &str| {
+            let t = std::time::Instant::now();
+            loop {
+                match images.load(&ctx, &format!("{base}{path}")) {
+                    Ok(BytesPoll::Pending { .. }) => assert!(t.elapsed() < Duration::from_secs(10)),
+                    Ok(BytesPoll::Ready { bytes, mime, .. }) => return Some((bytes.to_vec(), mime)),
+                    Err(_) => return None,
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        for p in ["/a", "/b", "/c"] { assert_eq!(get(p), Some((p.as_bytes().to_vec(), Some("image/png".into())))); }
+        assert_eq!(opened.load(Ordering::Relaxed), 1);
+        assert_eq!(get("/gone"), None);
+        assert!(images.load(&ctx, "bytes://x").is_err() && !images.has_pending());
     }
 }

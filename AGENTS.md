@@ -31,6 +31,7 @@ Dancord intentionally avoids an async runtime (`tokio`, etc.). Instead, it uses 
 
 - **REST Calls (`src/discord.rs`, `src/auth.rs`)**:
   - Fire-and-forget or result-returning `ureq` calls spawned on short-lived threads that send `Ev::*` back to `tx` and call `ctx.request_repaint()`.
+  - Use `discord::http()` (one shared agent that keeps connections open), not `ureq::get` and friends, which open a new connection every time. Pictures go through `HttpImages` in `src/lib.rs`, over the same agent.
 
 - **Voice & Video Calls (`src/call.rs`, `src/dave.rs`, `src/encode.rs`, `src/loopback.rs`)**:
   - Connects to Discord's Voice Gateway (v8) and UDP media transport with AEAD transport encryption (`aes-gcm` / `chacha20poly1305`) plus **DAVE** end-to-end encryption (`openmls` + per-sender AES-128-GCM ratchets).
@@ -81,7 +82,7 @@ Dancord intentionally avoids an async runtime (`tokio`, etc.). Instead, it uses 
 
 - **Build & Test (Windows)**:
   - `cargo test --release` — Runs all unit tests (live network/hardware tests are marked `#[ignore]`).
-  - `cargo build --release` — Produces `target\release\dancord.exe` (thin LTO, single codegen unit, stripped).
+  - `cargo build --release` — Produces `target\release\dancord.exe` (full LTO, single codegen unit, stripped).
   - Note: MSVC `link.exe` is required for linking on Windows; ensure the target `dancord.exe` is not currently running before rebuilding or releasing.
   - Note: `call::tests::video_in_rebuilds_pictures` and `encode::tests::decoder_round_trip` both exercise Windows Media Foundation concurrently; if a rare parallel MF flake occurs, re-running `cargo test --release` resolves it.
 - **Releasing (Windows)**:
