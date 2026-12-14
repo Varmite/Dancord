@@ -20,7 +20,7 @@ Dancord intentionally avoids an async runtime (`tokio`, etc.). Instead, it uses 
 - **UI Thread (`src/lib.rs`)**:
   - Owns `App` (implements `eframe::App` with `raw_input_hook`, `logic`, `ui`, and `on_exit`).
   - `logic()` runs even while the window is hidden in the Windows system tray, draining `Ev` events from `self.rx`, handling ringing, tray actions (`SHOW` / `QUIT`), and cleanup of finished audio/video players.
-  - `ui()` renders the Discord-like layout: server rail, channel/DM sidebar, chat pane, member list, floating user panel, call/reconnect panel, modals (settings, server settings, invite, join server, profile, image viewer, fullscreen video, Go Live picker), and context menus.
+  - `ui()` renders the Discord-like layout: server rail, channel/DM sidebar, chat pane, member list, floating user panel, call/reconnect panel, modals (settings, server settings, invite, join server, profile, image viewer, fullscreen video, Go Live picker, Ctrl+K quick switcher / forward), search and pins popups, and context menus.
   - `on_exit()` stops local media, disconnects any active voice call cleanly (`disconnect_for_exit()`), closes the gateway command channel, and waits up to 600 ms for the gateway thread to flush `VOICE_STATE_UPDATE (channel_id: null)` and a WebSocket Close frame before exiting.
   - On narrow screens (`width < 600 px`) or Android, it switches to a single-pane mobile layout (`Pane::List` / `Chat` / `Members`) with touch swipe and long-press right-click support.
 
@@ -55,8 +55,9 @@ Dancord intentionally avoids an async runtime (`tokio`, etc.). Instead, it uses 
 | `src/video.rs` | In-app video attachment player. Streams to a self-cleaning temp file; on Windows decodes via Media Foundation `IMFSourceReader` (H.264 High Profile, B-frames, fragmented MP4, MOV, rotation, AAC/MP3/etc.) with live volume control; falls back to `mp4parse` + `openh264` + `symphonia`. |
 | `src/voice.rs` | In-app Ogg/Opus voice message player (`opus-pure` + `rodio`). |
 | `src/sound.rs` | Synthesised UI/call sound effects (messages, mentions, ringtones, join/leave, mute/deafen, streams). |
+| `src/markdown.rs` | Parses Discord's message formatting (bold, code, quotes, lists, headings, spoilers, masked links, `<t:…>` times) into blocks and spans; `message_text` in `src/lib.rs` draws them. |
 | `src/shortcodes.rs` | `:shortcode:` emoji suggestion and expansion (custom server emoji + standard gemoji), skipping backtick code spans. |
-| `src/plugins.rs` | Persistent `Settings` (`settings.json`) and Vencord-style optional plugins (`MessageLogger`, `ViewIcons`, `ShowMeYourName`, `FakeNitro`, `ClearURLs`, `PlatformIndicators`, `SilentTyping`). |
+| `src/plugins.rs` | Persistent `Settings` (`settings.json`) and Vencord-style optional plugins (`MessageLogger`, `ViewIcons`, `ShowMeYourName`, `FakeNitro`, `ClearURLs`, `PlatformIndicators`, `SilentTyping`, `PinDMs`, `CallTimer`, `TypingIndicator`, `AnonymiseFileNames`, `NoBlockedMessages`, `RelationshipNotifier`, `MemberCount`), plus keyword notifications and `/shrug`-style text commands. |
 | `src/tray.rs` | Windows system tray icon (`tray-icon`) for close-to-tray, restore on left-click, and Quit. |
 | `src/update.rs` | GitHub releases update checker (`Varmite/Dancord`), streaming SHA-256-verified installer download (with throttled progress repaints), silent Inno Setup launch, and clean exit. |
 | `src/logo.rs` | Procedural RGBA logo renderer (also `include!`d by `build.rs` — must stay dependency-free). |

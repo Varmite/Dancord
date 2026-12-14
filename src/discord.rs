@@ -70,9 +70,17 @@ pub struct Msg {
     pub edited: Option<i64>, // unix seconds of the last edit
     pub deleted: bool,         // only kept (and shown) with MessageLogger
     pub history: Vec<String>,  // earlier versions, kept with MessageLogger
-    pub reply: Option<(String, String)>, // the message this answers: (author, text)
+    pub reply: Option<Reply>, // the message this answers
+    pub forwarded: bool, // passed on from another chat: the content and media are that message's
     pub reactions: Vec<Reaction>,
     pub kind: u64, // Discord message type: 0/19/20/23 are normal; others are system lines ("started a call", …)
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Reply {
+    pub id: String,
+    pub author: String,
+    pub text: String,
 }
 
 #[derive(Clone)]
@@ -92,11 +100,11 @@ fn reaction_of(e: &Value) -> Reaction {
     }
 }
 
-/// `<@id>` mentions become @name, using the people the message itself lists.
+/// `<@id>` mentions become @name, using the people the message itself lists. For `markdown::parse` (or `plain`).
 fn name_mentions(content: &str, mentions: &Value) -> String {
     let mut out = content.to_owned();
     for u in mentions.as_array().into_iter().flatten() {
-        let (id, name) = (s(&u["id"]), user_name(u));
+        let (id, name) = (s(&u["id"]), crate::markdown::literal(&user_name(u)));
         out = out.replace(&format!("<@{id}>"), &format!("@{name}")).replace(&format!("<@!{id}>"), &format!("@{name}"));
     }
     out
@@ -117,6 +125,7 @@ pub enum Media {
     File { name: String, url: String, size: u64 },
     Audio { name: String, url: String, size: u64 }, // a music/sound file, played in place
     // link previews: `thumb` is the small picture top-right, `big` the large image or video under the text
+    Spoiler(Box<Media>), // covered until it's clicked
     Embed { site: String, author: String, title: String, url: String, desc: String, color: Option<u32>, thumb: String, big: Option<Box<Media>> },
 }
 
@@ -136,7 +145,7 @@ pub enum Seg<'a> {
 }
 
 pub enum Ev {
-    Ready { me: String, me_id: String, avatar: String, status: String, nitro: bool, guilds: Vec<Guild>, presences: Vec<(String, Presence)> },
+    Ready { me: String, me_id: String, avatar: String, status: String, nitro: bool, guilds: Vec<Guild>, presences: Vec<(String, Presence)>, live: bool }, // live: not the cached one
     Presence(String, Presence), // user id
     Guild(Guild),
     GuildUpdate(Guild),
@@ -152,7 +161,7 @@ pub enum Ev {
     Update(crate::update::Release), // a newer Dancord is on GitHub
     UpdateNote(String), // how a Check for Updates went, for the settings page
     Sound(crate::sound::Sfx), // a call thread wants a sound played (someone started watching our stream)
-    MemberList { guild_id: String, ops: Vec<ListOp> }, // changes to a server's member list (GUILD_MEMBER_LIST_UPDATE)
+    MemberList { guild_id: String, ops: Vec<ListOp>, counts: (u64, u64) }, // changes to a server's member list (GUILD_MEMBER_LIST_UPDATE), and how many are online and in all
     AuthFailed,
     Token(String),              // a login method produced a token
     Mfa(String),                // email login needs a 2FA code; holds the ticket
@@ -171,7 +180,9 @@ pub enum Ev {
     VoiceServer { token: String, endpoint: String, server_id: String },         // where to connect for our call
     Call { channel_id: String, ringing: Vec<String> }, // a DM call started or changed; `ringing`: whose phone rings
     CallEnd(String),
-    Older(String, Result<Vec<Msg>, String>),          // earlier history, to put before what is loaded
+    Older(String, String, Result<Vec<Msg>, String>),  // (channel, message id, the history before it)
+    Around { channel: String, id: String, list: Result<Vec<Msg>, String> }, // the messages around one we're jumping to
+    Found(u64, Result<(u64, Vec<Msg>), String>), // search results: (which search, (how many in all, this page))
     Profile(Profile),
     DmOpened(Channel),
     Typing { channel_id: String, user_id: String },
@@ -228,20 +239,26 @@ fn unix(v: &Value) -> Option<i64> {
 
 fn parse_msg(v: &Value) -> Msg {
     let when = unix(&v["timestamp"]).unwrap_or(0);
-    let (content, media, attachments) = parse_body_parts(v);
+    let snapshot = &v["message_snapshots"][0]["message"]; // a forward: empty itself, with the original in here
+    let forwarded = snapshot.is_object();
+    let body = if forwarded { snapshot } else { v };
+    let (content, media, attachments) = parse_body_parts(body);
     let r = &v["referenced_message"];
-    let reply = r.is_object().then(|| (user_name(&r["author"]), name_mentions(&s(&r["content"]), &r["mentions"])));
+    let reply = r.is_object().then(|| Reply { id: s(&r["id"]), author: user_name(&r["author"]), text: name_mentions(&s(&r["content"]), &r["mentions"]) });
     let reactions = v["reactions"].as_array().into_iter().flatten().map(|x| Reaction {
         count: x["count"].as_u64().unwrap_or(1) as u32, me: x["me"].as_bool() == Some(true), ..reaction_of(&x["emoji"])
     }).collect();
     Msg { id: s(&v["id"]), channel_id: s(&v["channel_id"]), author_id: s(&v["author"]["id"]), author: user_name(&v["author"]),
-        username: s(&v["author"]["username"]), avatar: avatar_url(&v["author"]), content: name_mentions(&content, &v["mentions"]), raw: s(&v["content"]), when, media,
+        username: s(&v["author"]["username"]), avatar: avatar_url(&v["author"]), content: name_mentions(&content, &body["mentions"]), raw: s(&body["content"]), when, media, forwarded,
         attachments, dm: v["guild_id"].is_null(), mentioned: v["mentions"].as_array().into_iter().flatten().map(|u| s(&u["id"])).collect(),
         edited: unix(&v["edited_timestamp"]), deleted: false, history: Vec::new(), reply, reactions, kind: v["type"].as_u64().unwrap_or(0) }
 }
 
 fn parse_attachments(v: &Value) -> Vec<Media> {
-    let mut media: Vec<Media> = v["attachments"].as_array().into_iter().flatten().map(parse_attachment).collect();
+    let mut media: Vec<Media> = v["attachments"].as_array().into_iter().flatten().map(|a| {
+        let m = parse_attachment(a);
+        if a["filename"].as_str().is_some_and(|n| n.starts_with("SPOILER_")) { Media::Spoiler(Box::new(m)) } else { m }
+    }).collect();
     for st in v["sticker_items"].as_array().into_iter().flatten() {
         if let Some(url) = sticker_url(&s(&st["id"]), st["format_type"].as_u64().unwrap_or(1)) {
             media.push(Media::Image { full: url.clone(), link: url.clone(), url, w: 160.0, h: 160.0 });
@@ -258,7 +275,7 @@ fn parse_embeds(embeds: &Value, raw_content: &str) -> (bool, Vec<Media>) {
         if e["type"].as_str() == Some("image") && fake_emoji_url(&e_url).is_some() && raw_content.contains(&e_url) { continue; }
         if let Some(m) = parse_embed(e) {
             if matches!(e["type"].as_str(), Some("gifv" | "image")) && !e_url.is_empty() && raw_content.trim() == e_url { hide_link = true; }
-            out.push(m);
+            out.push(if crate::markdown::in_spoiler(raw_content, &e_url) { Media::Spoiler(Box::new(m)) } else { m });
         }
     }
     (hide_link, out)
@@ -283,6 +300,7 @@ fn parse_body(v: &Value) -> (String, Vec<Media>) {
 /// Applies a `MESSAGE_UPDATE` payload `d` to an existing `Msg`, handling partial embed-unfurl updates without
 /// losing attachments, falsely marking GIF embeds as `(edited)`, or leaving raw `<#id>` channel mentions.
 pub fn apply_edit(m: &mut Msg, d: &Value, keep_history: bool, mut name_channels: impl FnMut(&mut String)) {
+    if m.forwarded { return; } // forwards can't be edited, and an update's own content is empty
     if d.get("content").is_some() {
         let new_raw = s(&d["content"]);
         if new_raw != m.raw {
@@ -414,7 +432,7 @@ fn sticker_url(id: &str, format_type: u64) -> Option<String> {
 }
 
 /// Recognises a FakeNitro emoji CDN URL and returns `(name, render_url)`.
-fn fake_emoji_url(url: &str) -> Option<(&str, String)> {
+pub fn fake_emoji_url(url: &str) -> Option<(&str, String)> {
     let rest = url.strip_prefix("https://cdn.discordapp.com/emojis/")
         .or_else(|| url.strip_prefix("https://media.discordapp.net/emojis/"))?;
     let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
@@ -425,7 +443,7 @@ fn fake_emoji_url(url: &str) -> Option<(&str, String)> {
     Some((name, emoji_url(id, animated)))
 }
 
-fn custom_emoji_at(s: &str) -> Option<(usize, &str, &str, bool)> {
+pub fn custom_emoji_at(s: &str) -> Option<(usize, &str, &str, bool)> {
     let (animated, body) = match s.strip_prefix("<a:") { Some(b) => (true, b), None => (false, s.strip_prefix("<:")?) };
     let end = body.find('>')?;
     let (name, id) = body[..end].split_once(':')?;
@@ -709,8 +727,9 @@ fn ready_users(d: &Value) -> Vec<(String, String, String, String)> {
         .map(|u| (s(&u["id"]), user_name(u), s(&u["username"]), avatar_url(u))).collect()
 }
 
-/// Relationship types, as Discord numbers them (2 is blocked).
+/// Relationship types, as Discord numbers them.
 pub const FRIEND: u8 = 1;
+pub const BLOCKED: u8 = 2;
 pub const INCOMING: u8 = 3; // a request to us
 pub const OUTGOING: u8 = 4; // our request, not answered yet
 
@@ -763,17 +782,18 @@ fn ready_events(d: &Value) -> [Ev; 3] {
     guilds.extend(d["guilds"].as_array().into_iter().flatten().filter_map(parse_guild));
     let status = d["user_settings"]["status"].as_str().or(d["sessions"][0]["status"].as_str()).unwrap_or("online").to_owned();
     [Ev::Ready { me: user_name(&d["user"]), me_id: s(&d["user"]["id"]), avatar: avatar_url(&d["user"]), status,
-        nitro: d["user"]["premium_type"].as_u64().unwrap_or(0) > 0, guilds, presences: ready_presences(d) },
+        nitro: d["user"]["premium_type"].as_u64().unwrap_or(0) > 0, guilds, presences: ready_presences(d), live: true },
      Ev::Users(ready_users(d)), Ev::Relationships(ready_relationships(d))]
 }
 
 /// `cache`: where the last READY is kept. It's shown straight away (Discord takes a second or two to
 /// send a fresh one) and replaced when that arrives; voice states aren't replayed, they'd be stale.
-pub fn run_gateway(token: String, tx: Sender<Ev>, ctx: Context, cmds: std::sync::mpsc::Receiver<String>, cache: Option<std::path::PathBuf>) {
+/// `presence`: the status picked in Dancord as its `presence_cmd`, or empty; sessions start with it, so Invisible never shows as online.
+pub fn run_gateway(token: String, tx: Sender<Ev>, ctx: Context, cmds: std::sync::mpsc::Receiver<String>, cache: Option<std::path::PathBuf>, presence: std::sync::Arc<std::sync::Mutex<String>>) {
     if let Some(d) = cache.as_ref().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice::<Value>(&b).ok()) {
         for mut ev in ready_events(&d) {
             // statuses from then may be days old (everyone online back then would stay so): the live READY brings them
-            if let Ev::Ready { presences, .. } = &mut ev { presences.clear(); }
+            if let Ev::Ready { presences, live, .. } = &mut ev { presences.clear(); *live = false; }
             let _ = tx.send(ev);
         }
         ctx.request_repaint();
@@ -783,7 +803,7 @@ pub fn run_gateway(token: String, tx: Sender<Ev>, ctx: Context, cmds: std::sync:
     let mut pending = Vec::new(); // commands not sent yet: a leave or mute clicked while offline goes out on reconnect
     loop {
         let mut up = false; // READY or RESUMED came: the connection worked, so the next one starts quickly again
-        match session(&token, &tx, &ctx, &cmds, cache, &mut resume, &mut up, &mut pending) {
+        match session(&token, &tx, &ctx, &cmds, cache, &mut resume, &mut up, &mut pending, &presence) {
             Ok(()) => return,
             Err(e) => { let _ = tx.send(Ev::Status(format!("Disconnected ({e}), reconnecting…"))); ctx.request_repaint(); }
         }
@@ -828,7 +848,7 @@ fn gateway_url(resume: Option<&Resume>) -> String {
 /// One gateway connection, until it drops (Err) or the app logs out (Ok). Resumes `resume`'s session if there is one,
 /// else identifies; keeps `resume` up to date, and empties it when Discord says the session can't be resumed.
 fn session(token: &str, tx: &Sender<Ev>, ctx: &Context, cmds: &std::sync::mpsc::Receiver<String>, cache: Option<&std::path::Path>,
-    resume: &mut Option<Resume>, up: &mut bool, pending: &mut Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
+    resume: &mut Option<Resume>, up: &mut bool, pending: &mut Vec<String>, our_presence: &std::sync::Mutex<String>) -> Result<(), Box<dyn std::error::Error>> {
     let send = |ev| { let _ = tx.send(ev); ctx.request_repaint(); };
     // busy servers send these all the time, mostly about people not on screen: one redraw for many
     let send_soon = |ev| { let _ = tx.send(ev); ctx.request_repaint_after(Duration::from_millis(250)); };
@@ -849,8 +869,9 @@ fn session(token: &str, tx: &Sender<Ev>, ctx: &Context, cmds: &std::sync::mpsc::
             send(Ev::Status("Reconnecting…".into()));
         }
         None => {
-            let identify = json!({"op": 2, "d": {"token": token, "intents": INTENTS,
+            let mut identify = json!({"op": 2, "d": {"token": token, "intents": INTENTS,
                 "properties": {"os": std::env::consts::OS, "browser": "dancord", "device": "dancord"}}});
+            if let Ok(v) = serde_json::from_str::<Value>(&our_presence.lock().unwrap()) { identify["d"]["presence"] = v["d"].clone(); }
             ws.send(Message::text(identify.to_string()))?;
             send(Ev::Status("Connecting…".into()));
         }
@@ -866,7 +887,7 @@ fn session(token: &str, tx: &Sender<Ev>, ctx: &Context, cmds: &std::sync::mpsc::
             (next_beat, acked) = (Instant::now() + interval, false);
         }
         let gone = take_cmds(cmds, pending);
-        while let Some(cmd) = pending.first() { // each leaves `pending` only once sent: a dropped connection keeps the rest
+        while resume.is_some() && let Some(cmd) = pending.first() { // not before a new session is READY; each leaves `pending` only once sent: a dropped connection keeps the rest
             ws.send(Message::text(cmd.clone()))?;
             pending.remove(0);
         }
@@ -953,7 +974,8 @@ fn session(token: &str, tx: &Sender<Ev>, ctx: &Context, cmds: &std::sync::mpsc::
                         if let Some(t) = d["type"].as_u64() { send(Ev::Relationship { id: s(&d["id"]), kind: Some(t as u8) }); }
                     }
                     Some("RELATIONSHIP_REMOVE") => send(Ev::Relationship { id: s(&d["id"]), kind: None }),
-                    Some("GUILD_MEMBER_LIST_UPDATE") => send(Ev::MemberList { guild_id: s(&d["guild_id"]), ops: list_ops(d) }),
+                    Some("GUILD_MEMBER_LIST_UPDATE") => send(Ev::MemberList { guild_id: s(&d["guild_id"]), ops: list_ops(d),
+                        counts: (d["online_count"].as_u64().unwrap_or(0), d["member_count"].as_u64().unwrap_or(0)) }),
                     Some(t @ ("MESSAGE_REACTION_ADD" | "MESSAGE_REACTION_REMOVE")) => send(Ev::React {
                         channel_id: s(&d["channel_id"]), message_id: s(&d["message_id"]), user_id: s(&d["user_id"]),
                         reaction: reaction_of(&d["emoji"]), add: t == "MESSAGE_REACTION_ADD" }),
@@ -1077,16 +1099,87 @@ pub fn fetch_history(token: String, channel: String, tx: Sender<Ev>, ctx: Contex
     });
 }
 
+/// What a message answers: the other message's id, and whether its author is pinged.
+pub type ReplyTo = Option<(String, bool)>;
+
+/// Adds the reply to a message about to be sent, and turns a leading "@silent" into Discord's no-notification flag.
+fn message_body(mut body: Value, reply_to: ReplyTo) -> Value {
+    if let Some((id, ping)) = reply_to {
+        body["message_reference"] = json!({"message_id": id});
+        if !ping { body["allowed_mentions"] = json!({"parse": ["users", "roles", "everyone"], "replied_user": false}); }
+    }
+    let rest = body["content"].as_str().and_then(|c| c.strip_prefix("@silent")).filter(|r| r.is_empty() || r.starts_with(char::is_whitespace)).map(|r| r.trim_start().to_owned());
+    if let Some(rest) = rest.filter(|r| !r.is_empty() || body["attachments"].is_array()) { // alone it's only text
+        (body["content"], body["flags"]) = (json!(rest), json!(1 << 12));
+    }
+    body
+}
+
 /// The sent message comes back through the gateway as MESSAGE_CREATE, so nothing is added locally.
-/// `reply_to`: the message id this answers.
-pub fn send_message(token: String, channel: String, content: String, reply_to: Option<String>, tx: Sender<Ev>, ctx: Context) {
-    let body = json!({"content": content, "message_reference": reply_to.map(|id| json!({"message_id": id}))});
+pub fn send_message(token: String, channel: String, content: String, reply_to: ReplyTo, tx: Sender<Ev>, ctx: Context) {
+    let body = message_body(json!({"content": content}), reply_to);
     rest(token, "POST", format!("/channels/{channel}/messages"), Some(body), "Send failed", tx, ctx);
 }
 
-pub fn send_sticker(token: String, channel: String, sticker_id: String, reply_to: Option<String>, tx: Sender<Ev>, ctx: Context) {
-    let body = json!({"sticker_ids": [sticker_id], "message_reference": reply_to.map(|id| json!({"message_id": id}))});
+pub fn send_sticker(token: String, channel: String, sticker_id: String, reply_to: ReplyTo, tx: Sender<Ev>, ctx: Context) {
+    let body = message_body(json!({"sticker_ids": [sticker_id]}), reply_to);
     rest(token, "POST", format!("/channels/{channel}/messages"), Some(body), "Send failed", tx, ctx);
+}
+
+/// Passes message `id` of channel `from` on to channel `to`.
+pub fn forward(token: String, from: String, id: String, to: &str, tx: Sender<Ev>, ctx: Context) {
+    let body = json!({"message_reference": {"type": 1, "channel_id": from, "message_id": id}});
+    rest(token, "POST", format!("/channels/{to}/messages"), Some(body), "Forward failed", tx, ctx);
+}
+
+/// The messages around `id`, oldest first: for jumping to one that isn't loaded.
+pub fn fetch_around(token: String, channel: String, id: String, tx: Sender<Ev>, ctx: Context) {
+    std::thread::spawn(move || {
+        let list = get(&token, &format!("/channels/{channel}/messages?limit=50&around={id}")).map_err(|e| format!("Couldn't load that message: {e}"))
+            .map(|v| v.as_array().into_iter().flatten().rev().map(parse_msg).collect());
+        let _ = tx.send(Ev::Around { channel, id, list });
+        ctx.request_repaint();
+    });
+}
+
+/// What's typed into the search box as Discord's search parameters. `from:name` and `has:link|image|video|file|sound|sticker`
+/// narrow it, as in Discord; `user_id` finds a name's id (one it doesn't know is searched for as text).
+pub fn search_params(text: &str, user_id: impl Fn(&str) -> Option<String>) -> String {
+    let (mut words, mut out) = (Vec::new(), String::new());
+    for w in text.split_whitespace() {
+        if let Some(id) = w.strip_prefix("from:").and_then(|n| user_id(n.trim_start_matches('@'))) { out += &format!("&author_id={id}"); }
+        else if let Some(h) = w.strip_prefix("has:").filter(|h| ["link", "image", "video", "file", "sound", "sticker", "embed"].contains(h)) { out += &format!("&has={h}"); }
+        else { words.push(w); }
+    }
+    if !words.is_empty() { out += &format!("&content={}", percent(&words.join(" "))); }
+    out
+}
+
+/// Searches a server, or one DM when `guild` is None, newest first from the `offset`th result. Ev::Found brings `ask` back.
+pub fn search(token: String, guild: Option<&str>, channel: &str, params: &str, offset: usize, ask: u64, tx: Sender<Ev>, ctx: Context) {
+    let path = format!("/{}/messages/search?offset={offset}{params}", guild.map_or(format!("channels/{channel}"), |g| format!("guilds/{g}")));
+    std::thread::spawn(move || {
+        let found = get(&token, &path).map_err(|e| e.to_string()).and_then(|v| parse_found(&v));
+        let _ = tx.send(Ev::Found(ask, found));
+        ctx.request_repaint();
+    });
+}
+
+/// `{"total_results", "messages": [[message, …], …]}`: each inner list is one result, the match marked `hit`.
+fn parse_found(v: &Value) -> Result<(u64, Vec<Msg>), String> {
+    let list = v["messages"].as_array().ok_or("Discord is still getting these messages ready to search. Try again in a moment.")?;
+    let hits = list.iter().filter_map(|group| { let g = group.as_array()?; g.iter().find(|m| m["hit"].as_bool() == Some(true)).or(g.first()) });
+    Ok((v["total_results"].as_u64().unwrap_or(0), hits.map(parse_msg).collect()))
+}
+
+/// A link to a channel or message, `https://discord.com/channels/<server>/<channel>[/<message>]`: (channel, message).
+pub fn message_link(url: &str) -> Option<(&str, Option<&str>)> {
+    let rest = url.strip_prefix("https://")?;
+    let rest = rest.strip_prefix("ptb.").or(rest.strip_prefix("canary.")).unwrap_or(rest);
+    let path = rest.strip_prefix("discord.com/channels/").or(rest.strip_prefix("discordapp.com/channels/"))?;
+    let mut ids = path.split('/').skip(1);
+    let id = |s: &&str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    Some((ids.next().filter(id)?, ids.next().filter(id)))
 }
 
 /// Sends someone a message in our DM with them (made if it doesn't exist yet), without opening it.
@@ -1220,17 +1313,18 @@ impl std::io::Read for Counted {
     }
 }
 
-pub fn upload(token: String, channel: String, content: String, files: Vec<std::path::PathBuf>, reply_to: Option<String>, tx: Sender<Ev>, ctx: Context) -> Upload {
+pub fn upload(token: String, channel: String, content: String, files: Vec<std::path::PathBuf>, reply_to: ReplyTo, anonymise: bool, tx: Sender<Ev>, ctx: Context) -> Upload {
     let total = files.iter().filter_map(|f| std::fs::metadata(f).ok()).map(|m| m.len()).sum();
     let up = Upload { channel: channel.clone(), total, sent: Arc::default(), done: Arc::default(), started: std::time::Instant::now() };
     let (sent, done) = (up.sent.clone(), up.done.clone());
     std::thread::spawn(move || {
         let r = (|| -> Result<(), String> {
             let name = |f: &std::path::PathBuf| f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let sent_as: Vec<String> = files.iter().map(|f| if anonymise { crate::plugins::anonymous_name(&name(f)) } else { name(f) }).collect();
             let mut sizes = Vec::new();
             for f in &files { sizes.push(std::fs::metadata(f).map_err(|e| format!("{}: {e}", name(f)))?.len()); }
-            let wanted: Vec<Value> = files.iter().zip(&sizes).enumerate()
-                .map(|(i, (f, size))| json!({"id": i.to_string(), "filename": name(f), "file_size": size})).collect();
+            let wanted: Vec<Value> = sent_as.iter().zip(&sizes).enumerate()
+                .map(|(i, (f, size))| json!({"id": i.to_string(), "filename": f, "file_size": size})).collect();
             let slots = discord_json(http().post(format!("{API}/channels/{channel}/attachments")).header("Authorization", &token)
                 .config().http_status_as_error(false).build().send_json(json!({"files": wanted})))?;
             let mut attachments = Vec::new();
@@ -1242,10 +1336,10 @@ pub fn upload(token: String, channel: String, content: String, files: Vec<std::p
                 // streamed, not read whole into memory; Content-Length because the storage server wants the size up front
                 discord_json(http().put(s(&slot["upload_url"])).header("Content-Length", sizes[i].to_string()).config().http_status_as_error(false).build()
                     .send(ureq::SendBody::from_owned_reader(body))).map_err(|e| format!("{}: {e}", name(f)))?;
-                attachments.push(json!({"id": i.to_string(), "filename": name(f), "uploaded_filename": s(&slot["upload_filename"])}));
+                attachments.push(json!({"id": i.to_string(), "filename": sent_as[i], "uploaded_filename": s(&slot["upload_filename"])}));
             }
             discord_json(http().post(format!("{API}/channels/{channel}/messages")).header("Authorization", &token)
-                .config().http_status_as_error(false).build().send_json(json!({"content": content, "attachments": attachments, "message_reference": reply_to.map(|id| json!({"message_id": id}))})))?;
+                .config().http_status_as_error(false).build().send_json(message_body(json!({"content": content, "attachments": attachments}), reply_to)))?;
             Ok(())
         })();
         done.store(true, Ordering::Relaxed);
@@ -1336,8 +1430,8 @@ pub fn open_dm(token: String, user: String, tx: Sender<Ev>, ctx: Context) {
 pub fn fetch_older(token: String, channel: String, before: String, tx: Sender<Ev>, ctx: Context) {
     std::thread::spawn(move || {
         let ev = match get(&token, &format!("/channels/{channel}/messages?limit=50&before={before}")) {
-            Ok(v) => Ev::Older(channel, Ok(v.as_array().into_iter().flatten().rev().map(parse_msg).collect())),
-            Err(e) => Ev::Older(channel, Err(format!("Couldn't load older messages: {e}"))),
+            Ok(v) => Ev::Older(channel, before, Ok(v.as_array().into_iter().flatten().rev().map(parse_msg).collect())),
+            Err(e) => Ev::Older(channel, before, Err(format!("Couldn't load older messages: {e}"))),
         };
         let _ = tx.send(ev);
         ctx.request_repaint();
@@ -1391,11 +1485,12 @@ pub fn send_friend_request(token: String, username: String, tx: Sender<Ev>, ctx:
     });
 }
 
-/// `accept`: accept their request (PUT). Otherwise remove the friend, ignore their request or cancel ours (DELETE).
-pub fn set_friend(token: String, user: String, accept: bool, tx: Sender<Ev>, ctx: Context) {
+/// `set`: FRIEND sends a request or accepts theirs, BLOCKED blocks. None removes the friend, ignores their request, cancels ours or unblocks.
+pub fn set_relationship(token: String, user: String, set: Option<u8>, tx: Sender<Ev>, ctx: Context) {
     std::thread::spawn(move || {
         let path = format!("/users/@me/relationships/{user}");
-        if let Err(e) = friend_call(&token, if accept { "PUT" } else { "DELETE" }, &path, json!({})) {
+        let body = if set == Some(BLOCKED) { json!({"type": BLOCKED}) } else { json!({}) };
+        if let Err(e) = friend_call(&token, if set.is_some() { "PUT" } else { "DELETE" }, &path, body) {
             let _ = tx.send(Ev::Status(e));
             ctx.request_repaint();
         }
@@ -1435,6 +1530,13 @@ pub fn ring(token: String, channel: String) {
 /// Gateway op 4: join (`channel` Some) or leave (None) a voice channel or DM call.
 pub fn voice_state_cmd(guild: Option<&str>, channel: Option<&str>, mute: bool, deaf: bool, video: bool) -> String {
     json!({"op": 4, "d": {"guild_id": guild, "channel_id": channel, "self_mute": mute, "self_deaf": deaf, "self_video": video}}).to_string()
+}
+
+/// Gateway op 3: our status (online / idle / dnd / invisible) and custom status, until this session ends.
+pub fn presence_cmd(status: &str, custom: &str) -> String {
+    let custom = custom.trim();
+    let activities = if custom.is_empty() { json!([]) } else { json!([{"name": "Custom Status", "type": 4, "state": custom}]) };
+    json!({"op": 3, "d": {"status": status, "since": 0, "activities": activities, "afk": false}}).to_string()
 }
 
 /// Discord's own GIF search (the picker in the official app uses it too).
@@ -1587,15 +1689,53 @@ mod tests {
     fn parses_mentions_replies_reactions() {
         let m = parse_msg(&json!({"id": "1", "author": {"username": "a"}, "content": "hi <@5> and <@!5>",
             "mentions": [{"id": "5", "username": "bob", "global_name": "Bob"}],
-            "referenced_message": {"author": {"username": "c"}, "content": "earlier <@5>", "mentions": [{"id": "5", "username": "bob"}]},
+            "referenced_message": {"id": "9", "author": {"username": "c"}, "content": "earlier <@5>", "mentions": [{"id": "5", "username": "bob"}]},
             "reactions": [{"count": 3, "me": true, "emoji": {"name": "👍", "id": null}}, {"count": 1, "emoji": {"name": "pog", "id": "77"}}]}));
         assert_eq!(m.content, "hi @Bob and @Bob");
         assert_eq!(m.raw, "hi <@5> and <@!5>"); // editing must send the mentions back, not the names
-        assert_eq!(m.reply, Some(("c".into(), "earlier @bob".into())));
+        assert_eq!(m.reply, Some(Reply { id: "9".into(), author: "c".into(), text: "earlier @bob".into() }));
         assert_eq!((m.reactions[0].key.as_str(), m.reactions[0].count, m.reactions[0].me), ("👍", 3, true));
         assert_eq!((m.reactions[1].key.as_str(), m.reactions[1].emoji.as_str()), ("pog:77", ":pog:"));
         assert_eq!(percent("👍"), "%F0%9F%91%8D");
         assert_eq!(percent("pog:77"), "pog:77");
+    }
+
+    #[test]
+    fn forwards_show_the_original() {
+        let mut m = parse_msg(&json!({"id": "1", "content": "", "author": {"id": "2", "username": "a"}, "message_reference": {"type": 1},
+            "message_snapshots": [{"message": {"content": "the **news** <@5>", "mentions": [{"id": "5", "username": "bob"}], "attachments": [{"filename": "a.zip", "url": "u", "size": 3}]}}]}));
+        assert_eq!((m.content.as_str(), m.media.len(), m.forwarded), ("the **news** @bob", 1, true));
+        apply_edit(&mut m, &json!({"content": "", "attachments": [], "embeds": []}), true, |_| {});
+        assert_eq!((m.content.as_str(), m.media.len()), ("the **news** @bob", 1));
+    }
+
+    #[test]
+    fn builds_messages_and_searches() {
+        assert_eq!(message_body(json!({"content": "hi"}), None), json!({"content": "hi"}));
+        assert_eq!(message_body(json!({"content": "hi"}), Some(("7".into(), true))), json!({"content": "hi", "message_reference": {"message_id": "7"}}));
+        let quiet = message_body(json!({"content": "@silent hi"}), Some(("7".into(), false)));
+        assert_eq!((quiet["content"].as_str(), quiet["flags"].as_u64(), quiet["allowed_mentions"]["replied_user"].as_bool()), (Some("hi"), Some(4096), Some(false)));
+
+        for t in ["@silent\nhi", "@silent   hi"] { assert_eq!(message_body(json!({"content": t}), None), json!({"content": "hi", "flags": 4096})); }
+        assert_eq!(message_body(json!({"content": "@silent", "attachments": []}), None)["content"], "");
+        for t in ["@silently", "@silent", "a @silent b"] { assert_eq!(message_body(json!({"content": t}), None), json!({"content": t})); }
+
+        let hidden = parse_msg(&json!({"content": "||https://a.b/c.png||", "attachments": [{"filename": "SPOILER_x.png", "content_type": "image/png"}, {"filename": "y.png", "content_type": "image/png"}],
+            "embeds": [{"type": "image", "url": "https://a.b/c.png", "thumbnail": {"proxy_url": "p"}}]}));
+        assert_eq!(hidden.media.iter().map(|m| matches!(m, Media::Spoiler(_))).collect::<Vec<_>>(), [true, false, true]);
+
+        let id = |n: &str| (n == "bob").then(|| "5".to_owned());
+        assert_eq!(search_params("from:@bob  has:image cute cat&dog", id), "&author_id=5&has=image&content=cute%20cat%26dog");
+        assert_eq!(search_params("from:nobody has:x", id), "&content=from:nobody%20has:x");
+        assert_eq!(search_params("  ", id), "");
+        let (total, hits) = parse_found(&json!({"total_results": 40, "messages": [[{"id": "1"}, {"id": "2", "hit": true}], [{"id": "3"}], []]})).unwrap();
+        assert_eq!((total, hits.iter().map(|m| m.id.as_str()).collect::<Vec<_>>()), (40, vec!["2", "3"]));
+        assert!(parse_found(&json!({"code": 110000})).is_err());
+
+        assert_eq!(message_link("https://discord.com/channels/1/2/3"), Some(("2", Some("3"))));
+        assert_eq!(message_link("https://ptb.discord.com/channels/@me/2"), Some(("2", None)));
+        for url in ["https://discord.com/channels/1", "https://discord.com/channels/1/x/3", "https://evil.com/discord.com/channels/1/2", "https://discord.com/app"] { assert_eq!(message_link(url), None); }
+        assert!(presence_cmd("dnd", " busy ").contains(r#""state":"busy""#));
     }
 
     #[test]
@@ -1757,7 +1897,7 @@ mod live {
     fn gateway_live() {
         let (tx, rx) = std::sync::mpsc::channel();
         let (_cmds, cmd_rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || run_gateway("not-a-token".into(), tx, Context::default(), cmd_rx, None));
+        std::thread::spawn(move || run_gateway("not-a-token".into(), tx, Context::default(), cmd_rx, None, Default::default()));
         loop {
             match rx.recv_timeout(Duration::from_secs(30)).expect("no answer within 30s") {
                 Ev::AuthFailed => break,

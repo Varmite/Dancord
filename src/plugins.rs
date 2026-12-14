@@ -23,6 +23,13 @@ pub struct Settings {
     pub clear_urls: bool,
     pub platform_indicators: bool,
     pub silent_typing: bool,
+    pub pin_dms: bool,
+    pub call_timer: bool,
+    pub typing_indicator: bool,
+    pub anonymise_files: bool,
+    pub no_blocked: bool,
+    pub relationship_notifier: bool,
+    pub member_count: bool,
     // appearance
     pub zoom: f32,
     pub compact: bool,
@@ -30,6 +37,7 @@ pub struct Settings {
     // notifications
     pub flash: bool, // flash the taskbar for DMs and mentions while the window is in the background
     pub message_sounds: bool, // a sound for DMs and @mentions (on by default)
+    pub keywords: String, // comma-separated words that ping like an @mention (KeywordNotify); empty: off
     pub muted: Vec<String>, // channel and server ids muted from the right-click menu: no sound, flash or badge
     // voice
     pub mic: String,      // device name; empty: the system default
@@ -43,13 +51,17 @@ pub struct Settings {
     pub echo_cancellation: bool, // take the speakers' echo out of the mic (on by default, as in Discord)
     pub game_overlay: bool, // who's in the call, over a fullscreen game (on by default, as in Discord)
     pub close_to_tray: bool, // the window's X keeps Dancord running in the tray (on by default)
+    pub pinned_dms: Vec<String>, // channel ids kept at the top of the DMs (PinDMs)
+    pub status: String, // online / idle / dnd / invisible, as picked here; empty: whatever Discord has
+    pub custom_status: String,
     pub window: WindowState,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Settings { message_logger: false, view_icons: false, show_me_your_name: false, fake_nitro: false, clear_urls: false,
-            platform_indicators: false, silent_typing: false, zoom: 1.0, compact: false, time_24h: true, flash: true,
+            platform_indicators: false, silent_typing: false, pin_dms: false, call_timer: false, typing_indicator: false, anonymise_files: false, no_blocked: false,
+            relationship_notifier: false, member_count: false, keywords: String::new(), pinned_dms: Vec::new(), status: String::new(), custom_status: String::new(), zoom: 1.0, compact: false, time_24h: true, flash: true,
             muted: Vec::new(), mic: String::new(), speakers: String::new(), mic_gate: 0.012, volumes: HashMap::new(),
             muted_users: Vec::new(), input_volume: 1.0, output_volume: 1.0, stream_volume: 1.0, echo_cancellation: true, game_overlay: true, close_to_tray: true, message_sounds: true,
             window: WindowState::default() }
@@ -59,7 +71,7 @@ impl Default for Settings {
 type Flag = fn(&mut Settings) -> &mut bool;
 
 /// (settings.json key, field, name, what it does) for the Plugins page, in display order.
-pub const PLUGINS: [(&str, Flag, &str, &str); 7] = [
+pub const PLUGINS: [(&str, Flag, &str, &str); 14] = [
     ("message_logger", |s| &mut s.message_logger, "MessageLogger", "Keep deleted messages (shown in red) and earlier versions of edited ones."),
     ("view_icons", |s| &mut s.view_icons, "ViewIcons", "Click avatars and banners in profiles, or right-click server icons, to see them full size."),
     ("show_me_your_name", |s| &mut s.show_me_your_name, "ShowMeYourName", "Show the @username next to display names."),
@@ -67,6 +79,13 @@ pub const PLUGINS: [(&str, Flag, &str, &str); 7] = [
     ("clear_urls", |s| &mut s.clear_urls, "ClearURLs", "Remove tracking parameters (utm_*, fbclid, si, …) from links you send."),
     ("platform_indicators", |s| &mut s.platform_indicators, "PlatformIndicators", "Show whether people are on desktop, mobile or web."),
     ("silent_typing", |s| &mut s.silent_typing, "SilentTyping", "Don't let others see when you're typing."),
+    ("pin_dms", |s| &mut s.pin_dms, "PinDMs", "Right-click a conversation to keep it at the top of your DMs."),
+    ("call_timer", |s| &mut s.call_timer, "CallTimer", "Show how long you've been in a call."),
+    ("typing_indicator", |s| &mut s.typing_indicator, "TypingIndicator", "Show in the channel list where someone is typing."),
+    ("anonymise_files", |s| &mut s.anonymise_files, "AnonymiseFileNames", "Give files you send random names."),
+    ("no_blocked", |s| &mut s.no_blocked, "NoBlockedMessages", "Hide messages from people you've blocked completely."),
+    ("relationship_notifier", |s| &mut s.relationship_notifier, "RelationshipNotifier", "Tell you when a friend removes you, or you're removed from a server."),
+    ("member_count", |s| &mut s.member_count, "MemberCount", "Show how many people are online and in the server above the member list."),
 ];
 
 /// Every on/off setting with its key in settings.json: the plugins plus these.
@@ -86,6 +105,8 @@ impl Settings {
         if let Some(g) = v["mic_gate"].as_f64() { s.mic_gate = (g as f32).clamp(0.0, 0.2); }
         s.mic = v["mic"].as_str().unwrap_or_default().to_owned();
         s.speakers = v["speakers"].as_str().unwrap_or_default().to_owned();
+        for (key, field) in [("keywords", &mut s.keywords), ("status", &mut s.status), ("custom_status", &mut s.custom_status)] { *field = v[key].as_str().unwrap_or_default().to_owned(); }
+        s.pinned_dms = v["pinned_dms"].as_array().into_iter().flatten().filter_map(|m| m.as_str().map(str::to_owned)).collect();
         s.muted = v["muted"].as_array().into_iter().flatten().filter_map(|m| m.as_str().map(str::to_owned)).collect();
         s.muted_users = v["muted_users"].as_array().into_iter().flatten().filter_map(|m| m.as_str().map(str::to_owned)).collect();
         for (key, field) in [("input_volume", &mut s.input_volume), ("output_volume", &mut s.output_volume), ("stream_volume", &mut s.stream_volume)] {
@@ -117,7 +138,7 @@ impl Settings {
     pub fn save(&self, path: Option<PathBuf>) {
         let Some(p) = path else { return };
         let mut copy = self.clone();
-        let mut v = json!({"zoom": self.zoom, "mic_gate": self.mic_gate, "mic": self.mic, "speakers": self.speakers, "muted": self.muted, "volumes": self.volumes,
+        let mut v = json!({"zoom": self.zoom, "mic_gate": self.mic_gate, "mic": self.mic, "speakers": self.speakers, "muted": self.muted, "keywords": self.keywords, "pinned_dms": self.pinned_dms, "status": self.status, "custom_status": self.custom_status, "volumes": self.volumes,
             "muted_users": self.muted_users, "input_volume": self.input_volume, "output_volume": self.output_volume, "stream_volume": self.stream_volume,
             "window": {"size": self.window.size, "pos": self.window.pos, "maximized": self.window.maximized, "fullscreen": self.window.fullscreen}});
         for (key, field) in flags() { v[key] = json!(*field(&mut copy)); }
@@ -125,6 +146,36 @@ impl Settings {
         let tmp = p.with_extension("json.tmp");
         if let Some(dir) = p.parent().filter(|d| !d.as_os_str().is_empty()) { let _ = std::fs::create_dir_all(dir); }
         let _ = std::fs::write(&tmp, v.to_string()).and_then(|_| std::fs::rename(&tmp, &p));
+    }
+}
+
+/// KeywordNotify: whether `text` has one of the comma-separated `keywords`, as a whole word in any case.
+pub fn has_keyword(text: &str, keywords: &str) -> bool {
+    let text = text.to_lowercase();
+    keywords.split(',').map(|k| k.trim().to_lowercase()).filter(|k| !k.is_empty()).any(|k| text.match_indices(&k).any(|(at, _)|
+        !text[..at].ends_with(char::is_alphanumeric) && !text[at + k.len()..].starts_with(char::is_alphanumeric)))
+}
+
+/// AnonymiseFileNames: random letters, keeping the extension (and the prefix that marks a spoiler).
+pub fn anonymous_name(name: &str) -> String {
+    let random: String = (0..10).map(|_| (b'a' + rand::random::<u8>() % 26) as char).collect();
+    // "Letter to Dr. Smith" has no extension
+    let ext = name.rsplit_once('.').filter(|(_, e)| (1..=10).contains(&e.len()) && e.bytes().all(|b| b.is_ascii_alphanumeric())).map_or(String::new(), |(_, e)| format!(".{e}"));
+    format!("{}{random}{ext}", if name.starts_with("SPOILER_") { "SPOILER_" } else { "" })
+}
+
+/// Discord's built-in text commands: `/shrug hi` and friends turn into the text they stand for.
+pub fn text_command(text: &str) -> String {
+    let (cmd, rest) = text.split_once(' ').unwrap_or((text, ""));
+    let rest = rest.trim();
+    let after = |face: &str| format!("{rest} {face}").trim_start().to_owned();
+    match cmd {
+        "/shrug" => after(r"¯\\\_(ツ)\_/¯"),
+        "/tableflip" => after("(╯°□°)╯︵ ┻━┻"),
+        "/unflip" => after("┬─┬ノ( º \\_ ºノ)"),
+        "/me" if !rest.is_empty() => format!("_{rest}_"),
+        "/spoiler" if !rest.is_empty() => format!("||{rest}||"),
+        _ => text.to_owned(),
     }
 }
 
@@ -184,9 +235,22 @@ mod tests {
     }
 
     #[test]
+    fn small_plugins() {
+        assert!(has_keyword("Is Dancord out?", "foo, dancord") && has_keyword("new-release!", "release"));
+        assert!(!has_keyword("category", "cat") && !has_keyword("anything", "") && !has_keyword("anything", " , "));
+        assert_eq!(anonymous_name("Letter to Dr. John Smith").len(), 10);
+        let n = anonymous_name("SPOILER_holiday in Oslo.final.png");
+        assert!(n.starts_with("SPOILER_") && n.ends_with(".png") && !n.contains("Oslo") && n.len() == 22, "{n}");
+        assert_eq!(anonymous_name("README").len(), 10);
+        assert_eq!(text_command("/shrug oh well"), r"oh well ¯\\\_(ツ)\_/¯");
+        assert_eq!(text_command("/spoiler it was him"), "||it was him||");
+        for t in ["/me", "/unknown x", "hi /shrug", ""] { assert_eq!(text_command(t), t); }
+    }
+
+    #[test]
     fn settings_round_trip() {
         let p = std::env::temp_dir().join(format!("dancord-settings-test-{}.json", std::process::id()));
-        let s = Settings { fake_nitro: true, clear_urls: true, zoom: 1.25, time_24h: false, mic: "USB Mic".into(),
+        let s = Settings { fake_nitro: true, clear_urls: true, pin_dms: true, pinned_dms: vec!["9".into()], keywords: "dancord".into(), status: "dnd".into(), custom_status: "busy".into(), zoom: 1.25, time_24h: false, mic: "USB Mic".into(),
             volumes: HashMap::from([("42".into(), 2.5)]), muted_users: vec!["7".into()], output_volume: 1.5, stream_volume: 0.4,
             echo_cancellation: false, window: WindowState { size: Some([1280.0, 820.0]), pos: Some([-120.0, 64.0]), maximized: true, fullscreen: false },
             ..Default::default() };
