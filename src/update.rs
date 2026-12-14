@@ -71,7 +71,7 @@ pub fn check(asked: bool, tx: Sender<Ev>, ctx: Context) {
 pub fn install(r: Release, progress: Arc<AtomicU32>, tx: Sender<Ev>, ctx: Context) {
     std::thread::spawn(move || {
         let result = (|| -> Result<(), Box<dyn Error>> {
-            let path = std::env::temp_dir().join(format!("dancord-v{}-setup.exe", r.version));
+            let path = std::env::temp_dir().join("dancord-setup.exe"); // always the same name: each update replaces the last one's installer
             let mut body = ureq::get(&r.url).header("User-Agent", "dancord").call()?.into_body().into_reader().take(r.size + 1);
             let mut file = BufWriter::with_capacity(256 * 1024, std::fs::File::create(&path)?);
             let (mut hash, mut got, mut buf) = (Sha256::new(), 0u64, vec![0u8; 64 * 1024]);

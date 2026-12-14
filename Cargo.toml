@@ -38,9 +38,15 @@ symphonia-core = "0.6.1"
 mp4parse = { version = "0.17.0", features = ["unstable-api"] } # Firefox's MP4 reader; the sample table is behind this flag
 
 [profile.release]
-lto = "fat"
-codegen-units = 1
+lto = "thin" # "fat" with 1 unit builds twice as long, and the call audio came out slower
+codegen-units = 16
 strip = true
+
+# Tests and trying things out: `cargo test --profile quick --lib`. Builds in seconds; too slow to ship (drawing, encryption).
+[profile.quick]
+inherits = "release"
+lto = "off"
+incremental = true
 
 [build-dependencies]
 embed-resource = "3.0.12"

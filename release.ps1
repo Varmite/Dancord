@@ -26,7 +26,7 @@ if (git tag --list $tag) { throw "Tag $tag already exists" }
 $toml = $toml.Remove($m.Index, $m.Length).Insert($m.Index, "version = `"$version`"")
 [IO.File]::WriteAllText("$PSScriptRoot\Cargo.toml", $toml, (New-Object Text.UTF8Encoding $false)) # no BOM
 try {
-    Invoke-Checked { cargo test --release }
+    Invoke-Checked { cargo test --profile quick --lib }
     Invoke-Checked { cargo build --release }
     Invoke-Checked { & $iscc /Q "/DVersion=$version" "/Fdancord-$tag-setup" installer.iss } # the installer people download
 } catch {

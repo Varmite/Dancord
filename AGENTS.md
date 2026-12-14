@@ -61,8 +61,8 @@ Dancord intentionally avoids an async runtime (`tokio`, etc.). Instead, it uses 
 | `src/update.rs` | GitHub releases update checker (`Varmite/Dancord`), streaming SHA-256-verified installer download (with throttled progress repaints), silent Inno Setup launch, and clean exit. |
 | `src/logo.rs` | Procedural RGBA logo renderer (also `include!`d by `build.rs` — must stay dependency-free). |
 | `build.rs` | Generates and embeds the Windows `.ico` resource from `src/logo.rs`. |
-| `installer.iss` | Inno Setup 6 script producing `target\release\dancord-vX.Y.Z-setup.exe`. |
-| `release.ps1` | End-to-end Windows release script: bumps `Cargo.toml`, runs `cargo test --release`, `cargo build --release`, Inno Setup, commits, tags, pushes, and creates the GitHub release. |
+| `installer.iss` | Inno Setup 6 script producing `target\release\dancord-vX.Y.Z-setup.exe`. Ends any `dancord.exe` still running before replacing it (closing one only hides it in the tray). |
+| `release.ps1` | End-to-end Windows release script: bumps `Cargo.toml`, runs `cargo test --profile quick --lib`, `cargo build --release`, Inno Setup, commits, tags, pushes, and creates the GitHub release. |
 | `build-android.ps1` | Gradle-free Android APK builder (`cargo-ndk` + `aapt2` + `apksigner`). |
 | `assets/` | Bundled fonts (Inter, Noto Sans/Emoji/Symbols) embedded via `include_bytes!`. |
 
@@ -81,10 +81,10 @@ Dancord intentionally avoids an async runtime (`tokio`, etc.). Instead, it uses 
 ## Building, Testing, and Conventions
 
 - **Build & Test (Windows)**:
-  - `cargo test --release` — Runs all unit tests (live network/hardware tests are marked `#[ignore]`).
-  - `cargo build --release` — Produces `target\release\dancord.exe` (full LTO, single codegen unit, stripped).
+  - `cargo test --profile quick --lib` — Runs all unit tests (live network/hardware tests are marked `#[ignore]`). The `quick` profile skips LTO and is incremental: use it for day-to-day builds too, never for what ships.
+  - `cargo build --release` — Produces `target\release\dancord.exe` (thin LTO, stripped).
   - Note: MSVC `link.exe` is required for linking on Windows; ensure the target `dancord.exe` is not currently running before rebuilding or releasing.
-  - Note: `call::tests::video_in_rebuilds_pictures` and `encode::tests::decoder_round_trip` both exercise Windows Media Foundation concurrently; if a rare parallel MF flake occurs, re-running `cargo test --release` resolves it.
+  - Note: `call::tests::video_in_rebuilds_pictures` and `encode::tests::decoder_round_trip` both exercise Windows Media Foundation concurrently; if a rare parallel MF flake occurs, re-running the tests resolves it.
 - **Releasing (Windows)**:
   - Commit all changes first (`release.ps1` enforces a clean working tree).
   - Run `.\release.ps1 patch` | `minor` | `major` (requires `gh` CLI authenticated and Inno Setup 6 `ISCC.exe`).

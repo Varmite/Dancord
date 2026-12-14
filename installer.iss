@@ -36,3 +36,42 @@ Name: "{autodesktop}\Dancord"; Filename: "{app}\dancord.exe"; Tasks: desktopicon
 [Run]
 Filename: "{app}\dancord.exe"; Description: "{cm:LaunchProgram,Dancord}"; Flags: nowait postinstall
 ; no skipifsilent: in-app updates install with /SILENT, and the app should come back afterwards
+
+[Code]
+{ Whether the installed dancord.exe can be replaced: Windows won't open a running program for writing. }
+function Closed: Boolean;
+var
+  Exe: String;
+begin
+  Exe := ExpandConstant('{app}\dancord.exe');
+  Result := not FileExists(Exe);
+  if not Result then
+    try
+      TFileStream.Create(Exe, fmOpenReadWrite or fmShareDenyNone).Free;
+      Result := True;
+    except
+    end;
+end;
+
+function WaitClosed(Seconds: Integer): Boolean;
+var
+  I: Integer;
+begin
+  for I := 1 to Seconds * 10 do
+    if not Closed then Sleep(100);
+  Result := Closed;
+end;
+
+{ Asking a copy of Dancord to close only hides it in the tray, and Setup's own "close applications" then waits 30
+  seconds for it. So: a moment for the copy that started this update to leave its call and save, then end what's left. }
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Code: Integer;
+begin
+  Result := '';
+  if not WaitClosed(2) then begin
+    { shortcut: ends every dancord.exe, also one run from another folder; match by path if people keep several }
+    Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM dancord.exe', '', SW_HIDE, ewWaitUntilTerminated, Code);
+    WaitClosed(5);
+  end;
+end;
