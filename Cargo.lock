@@ -1379,7 +1379,7 @@ dependencies = [
 
 [[package]]
 name = "dancord"
-version = "1.18.2"
+version = "1.18.3"
 dependencies = [
  "aes-gcm",
  "arboard",
