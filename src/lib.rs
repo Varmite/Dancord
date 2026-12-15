@@ -199,7 +199,7 @@ struct App {
     gifs: Vec<discord::Gif>,
     playing: Option<voice::Playing>,
     uploads: Vec<discord::Upload>, // files being sent, for their progress bars
-    overlay: (std::time::Instant, Option<Rect>), // when we last looked for a fullscreen game, and its screen (in points)
+    overlay: (std::time::Instant, Option<[i32; 4]>), // when we last looked for a fullscreen game, and its screen (in pixels)
     overlay_failed: bool, // drawing the game overlay failed once: off until Dancord restarts
     video: Option<video::Video>, // the one video playing in place
     video_volume: f32,           // remembered volume for inline/fullscreen video playback (0.0–1.0)
@@ -965,46 +965,38 @@ impl App {
         if !open { self.stop_watch(); }
     }
 
-    /// In a call with a game filling the screen: a see-through, click-through window over its top-left corner,
-    /// listing who's in the call with green rings on whoever's talking. Driven from `logic`, so it works with
-    /// Dancord in the tray. shortcut: a window on top, not hooked into the game's rendering as Discord's is, so
+    /// In a call with a game filling the screen: a see-through, click-through window over it (where, is a setting),
+    /// listing who's in the call, who's talking, and who's muted, deafened, live or on camera. Driven from `logic`, so it
+    /// works with Dancord in the tray. shortcut: a window on top, not hooked into the game's rendering as Discord's is, so
     /// exclusive fullscreen hides it; hooking means injecting into games, which anti-cheat flags.
     #[cfg(windows)]
     fn game_overlay(&mut self, ctx: &egui::Context) {
         if cfg!(test) { return; }
         let Some((_, channel)) = self.joining.clone().filter(|_| self.settings.game_overlay && !self.overlay_failed) else { self.overlay.1 = None; return };
         if self.overlay.0.elapsed() > Duration::from_secs(1) { // looking costs a few system calls: once a second is plenty
-            let ppp = ctx.native_pixels_per_point().unwrap_or(1.0);
-            self.overlay = (std::time::Instant::now(), fullscreen_game().map(|[l, t, r, b]|
-                Rect::from_min_max(egui::pos2(l as f32, t as f32) / ppp, egui::pos2(r as f32, b as f32) / ppp)));
+            self.overlay = (std::time::Instant::now(), fullscreen_game());
         }
-        ctx.request_repaint_after(Duration::from_millis(300)); // keeps looking, and lets talking rings fade
-        let Some(screen) = self.overlay.1 else { return };
-        let people: Vec<(String, String, String)> = self.in_voice.get(&channel).into_iter().flatten().take(12)
-            .map(|id| { let (name, pic) = self.person(id); (id.clone(), name, pic) }).collect();
         let speaking = self.call.as_ref().map(|c| c.speaking.lock().unwrap().clone()).unwrap_or_default();
-        let flags: HashMap<String, discord::VoiceFlags> = people.iter().filter_map(|(id, ..)| Some((id.clone(), self.voice_flags.get(id).copied()?))).collect();
-        let builder = egui::ViewportBuilder::default().with_title("Dancord overlay").with_decorations(false).with_transparent(true)
-            .with_always_on_top().with_mouse_passthrough(true).with_taskbar(false).with_active(false).with_resizable(false)
-            .with_position(screen.min + vec2(16.0, 16.0)).with_inner_size(vec2(240.0, 8.0 + 38.0 * people.len().max(1) as f32));
+        let talking = |id: &str| speaking.get(id).is_some_and(|t| t.elapsed() < Duration::from_millis(300));
+        // someone starting to talk redraws by itself (see call.rs): this is for them stopping, and to keep looking
+        let busy = self.overlay.1.is_some() && speaking.keys().any(|id| talking(id));
+        ctx.request_repaint_after(Duration::from_millis(if busy { 300 } else { 1000 }));
+        let Some(screen) = self.overlay.1 else { return };
+        let ids = self.in_voice.get(&channel).map_or(&[][..], |p| p);
+        let people: Vec<OverlayRow> = ids.iter().take(12).map(|id| {
+            let (name, pic) = self.person(id);
+            OverlayRow { name, pic, flags: self.voice_flags.get(id).copied().unwrap_or_default(), talking: talking(id) }
+        }).collect();
+        let title = if self.call.as_ref().is_some_and(|c| c.connected.load(Ordering::Relaxed)) { self.channel_name(&channel) } else { "Connecting…".into() };
+        let at = self.settings.overlay_pos;
         // a game taking the screen can make the overlay's window fail to open or draw: that must never take Dancord
         // (and the call) down with it, so a failure turns the overlay off until restart, and says so in the log
-        let shown = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("dancord-overlay"), builder, |ui, _| {
-            CentralPanel::default().frame(Frame::NONE).show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 6.0;
-                for (id, name, pic) in &people {
-                    let talking = speaking.get(id).is_some_and(|t| t.elapsed() < Duration::from_millis(300));
-                    Frame::new().fill(Color32::from_black_alpha(170)).corner_radius(16).inner_margin(Margin { left: 3, right: 10, top: 3, bottom: 3 }).show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            let r = avatar(ui, name, pic, 26.0, None, Color32::TRANSPARENT);
-                            if talking { ui.painter().circle_stroke(r.rect.center(), 14.5, Stroke::new(2.0, ONLINE)); }
-                            ui.label(RichText::new(name).size(13.0).strong().color(if talking { Color32::WHITE } else { CHANNEL }));
-                            if let Some(f) = flags.get(id) { voice_icons(ui, *f); }
-                        });
-                    });
-                }
+        let shown = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("dancord-overlay"), overlay_window(people.len(), ids.len()), |ui, _| {
+                overlay_card(ui, &title, &people, ids.len(), at);
             });
-        })));
+            place_overlay(screen, at);
+        }));
         if shown.is_err() {
             self.overlay_failed = true;
             log("game overlay failed to draw over a game (see the panic above): turned off until Dancord restarts");
@@ -3454,7 +3446,14 @@ impl App {
                     "Stops others hearing themselves when your speakers' sound gets into your mic. Changes right away, even mid-call.");
                 #[cfg(windows)]
                 switch_row(ui, &mut s.game_overlay, "Game Overlay",
-                    "While you're in a call and a game fills the screen, shows who's in the call and who's talking in its top-left corner. Works with borderless and windowed fullscreen, not exclusive fullscreen.");
+                    "While you're in a call and a game fills the screen, shows who's in the call, who's talking, and who's muted, deafened, live or on camera. Works with borderless and windowed fullscreen, not exclusive fullscreen.");
+                #[cfg(windows)]
+                if s.game_overlay {
+                    overlay_spot(ui, &mut s.overlay_pos);
+                    ui.add_space(20.0);
+                    divider(ui);
+                    ui.add_space(20.0);
+                }
                 field_label(ui, "PEOPLE");
                 ui.label(RichText::new(format!("{} with a custom volume, {} muted. Right-click someone in a call to change it.",
                     s.volumes.len(), s.muted_users.len())).size(14.0).color(MUTED));
@@ -5445,9 +5444,126 @@ fn tile_grid(area: Rect, sizes: &[Vec2]) -> Vec<Rect> {
 fn voice_icons(ui: &mut egui::Ui, flags: discord::VoiceFlags) {
     let (glyph, tip) = match (flags.deaf, flags.muted) { (true, _) => ("headset", "Deafened"), (_, true) => ("mic", "Muted"), _ => return };
     let (r, resp) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
-    voice_glyph(ui.painter(), r.center(), 0.55, glyph, DELETED);
-    ui.painter().line_segment([r.left_top() + vec2(2.0, 2.0), r.right_bottom() - vec2(2.0, 2.0)], Stroke::new(1.5, DELETED));
+    slashed_glyph(ui.painter(), r.center(), glyph);
     resp.on_hover_text(tip);
+}
+
+/// A red mic or headset with a line through it, 16 px.
+fn slashed_glyph(p: &egui::Painter, c: egui::Pos2, glyph: &str) {
+    voice_glyph(p, c, 0.55, glyph, DELETED);
+    p.line_segment([c - Vec2::splat(6.0), c + Vec2::splat(6.0)], Stroke::new(1.5, DELETED));
+}
+
+/// Someone in the call, as the game overlay shows them.
+#[cfg(windows)]
+struct OverlayRow { name: String, pic: String, flags: discord::VoiceFlags, talking: bool }
+
+#[cfg(windows)]
+const OVERLAY_TITLE: &str = "Dancord overlay"; // never seen: how `place_overlay` finds the window
+
+/// The overlay's window: only as big as its card can get, so there's little for Windows to blend over the game.
+#[cfg(windows)]
+fn overlay_window(shown: usize, total: usize) -> egui::ViewportBuilder {
+    egui::ViewportBuilder::default().with_title(OVERLAY_TITLE).with_decorations(false).with_transparent(true)
+        .with_always_on_top().with_mouse_passthrough(true).with_taskbar(false).with_active(false).with_resizable(false)
+        .with_inner_size(vec2(300.0, 38.0 + 34.0 * shown as f32 + if total > shown { 20.0 } else { 0.0 }))
+}
+
+/// The place `at` (0-8: rows of three, top left to bottom right) in `room` for something of `size`.
+#[cfg(windows)]
+fn spot(at: u8, room: Rect, size: Vec2) -> Rect {
+    Rect::from_min_size(room.min + (room.size() - size) * vec2((at % 3) as f32, (at / 3) as f32) / 2.0, size)
+}
+
+/// The game overlay's card: the channel and how many are in it, then everyone, as wide as the longest name needs. Nothing
+/// moves in it, so it's only redrawn when something changed. `at`: which side of its window it keeps to.
+#[cfg(windows)]
+fn overlay_card(ui: &egui::Ui, title: &str, people: &[OverlayRow], total: usize, at: u8) {
+    let (p, full) = (ui.painter(), ui.max_rect());
+    let text = |t: &str, size: f32, color: Color32, max: f32| {
+        let mut job = egui::text::LayoutJob::simple_singleline(t.to_owned(), FontId::proportional(size), color);
+        job.wrap = egui::text::TextWrapping::truncate_at_width(max);
+        p.layout_job(job)
+    };
+    let title = text(title, 12.0, MUTED, 200.0);
+    let count = text(&total.to_string(), 12.0, MUTED, 40.0);
+    let rows: Vec<_> = people.iter().map(|o| {
+        let f = o.flags;
+        let icons = 20.0 * (u8::from(f.deaf) + u8::from(f.muted) + u8::from(f.video)) as f32 + if f.streaming { 36.0 } else { 0.0 };
+        (o, text(&o.name, 14.0, if o.talking { Color32::WHITE } else { Color32::from_gray(0xd0) }, 150.0), icons)
+    }).collect();
+    let w = rows.iter().map(|(_, name, icons)| 60.0 + name.size().x + icons).fold(title.size().x + count.size().x + 36.0, f32::max).min(full.width());
+    let card = spot(at % 3, full, vec2(w, full.height()));
+    p.rect_filled(card, 12.0, Color32::from_rgba_unmultiplied(0x14, 0x15, 0x18, 210));
+    let y = card.top() + 17.0;
+    let end = card.right() - 12.0 - count.size().x;
+    p.galley(egui::pos2(card.left() + 12.0, y - title.size().y / 2.0), title, MUTED);
+    p.galley(egui::pos2(end, y - count.size().y / 2.0), count, MUTED);
+    for (i, (o, name, icons)) in rows.into_iter().enumerate() {
+        let row = Rect::from_min_size(card.min + vec2(4.0, 32.0 + 34.0 * i as f32), vec2(w - 8.0, 32.0));
+        if o.talking { p.rect_filled(row, 9.0, ONLINE.gamma_multiply(0.25)); }
+        let face = Rect::from_center_size(row.left_center() + vec2(20.0, 0.0), Vec2::splat(24.0));
+        paint_avatar(ui, face, &o.name, &o.pic, None, Color32::TRANSPARENT);
+        if o.talking { p.circle_stroke(face.center(), 13.5, Stroke::new(2.0, Color32::from_rgb(0x3b, 0xd1, 0x6f))); }
+        p.galley(egui::pos2(face.right() + 10.0, row.center().y - name.size().y / 2.0), name, TEXT);
+        let mut at = egui::pos2(row.right() - 8.0 - icons, row.center().y); // the icons line up on the right
+        if o.flags.streaming { live_badge(ui, at + vec2(21.0, 0.0)); at.x += 36.0; }
+        if o.flags.video { // a little camera
+            let c = at + vec2(12.0, 0.0);
+            p.rect_filled(Rect::from_center_size(c - vec2(2.0, 0.0), vec2(9.0, 8.0)), 2.0, CHANNEL);
+            p.add(egui::Shape::convex_polygon(vec![c + vec2(3.5, 0.0), c + vec2(7.0, -3.5), c + vec2(7.0, 3.5)], CHANNEL, Stroke::NONE));
+            at.x += 20.0;
+        }
+        for (on, glyph) in [(o.flags.muted, "mic"), (o.flags.deaf, "headset")] {
+            if on { slashed_glyph(p, at + vec2(12.0, 0.0), glyph); at.x += 20.0; }
+        }
+    }
+    if total > people.len() {
+        p.text(egui::pos2(card.left() + 12.0, card.bottom() - 13.0), Align2::LEFT_CENTER, format!("+{} more", total - people.len()), FontId::proportional(12.0), MUTED);
+    }
+}
+
+/// Puts the overlay's window at its place on the game's screen, in pixels (so whatever the screen's scale or our zoom), and
+/// cuts it down to what we draw: otherwise Windows puts a shadow round it, and a line along the top row of pixels.
+#[cfg(windows)]
+fn place_overlay(screen: [i32; 4], at: u8) {
+    use windows::Win32::Graphics::Gdi::{CreateRectRgn, GetWindowRgnBox, SetWindowRgn};
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowRect, GetWindowThreadProcessId, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos};
+    let title: Vec<u16> = OVERLAY_TITLE.encode_utf16().chain([0]).collect();
+    unsafe {
+        let Ok(w) = FindWindowW(None, windows::core::PCWSTR(title.as_ptr())) else { return };
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(w, Some(&mut pid));
+        let mut r = Default::default();
+        if pid != std::process::id() || GetWindowRect(w, &mut r).is_err() { return; }
+        let (width, height) = (r.right - r.left, r.bottom - r.top);
+        let mut cut = Default::default();
+        GetWindowRgnBox(w, &mut cut);
+        if (cut.top, cut.right, cut.bottom) != (1, width, height) { SetWindowRgn(w, Some(CreateRectRgn(0, 1, width, height)), true); } // Windows owns the region now
+        let [left, top, right, bottom] = screen.map(|n| n as f32);
+        let room = Rect::from_min_max(egui::pos2(left, top), egui::pos2(right, bottom)).shrink(16.0);
+        let to = spot(at, room, vec2(width as f32, height as f32)).min.round();
+        if (r.left, r.top) != (to.x as i32, to.y as i32) {
+            let _ = SetWindowPos(w, None, to.x as i32, to.y as i32, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    }
+}
+
+/// Picks where the game overlay goes: a little screen with a place to click at each corner and side.
+#[cfg(windows)]
+fn overlay_spot(ui: &mut egui::Ui, at: &mut u8) {
+    const NAMES: [&str; 9] = ["Top left", "Top", "Top right", "Left", "", "Right", "Bottom left", "Bottom", "Bottom right"];
+    field_label(ui, &format!("OVERLAY POSITION: {}", NAMES[*at as usize].to_uppercase()));
+    ui.add_space(4.0);
+    let (screen, _) = ui.allocate_exact_size(vec2(208.0, 117.0), Sense::hover());
+    ui.painter().rect(screen, 8.0, RAIL, Stroke::new(1.0, CARD_EDGE), egui::StrokeKind::Inside);
+    for (i, name) in (0u8..).zip(NAMES).filter(|(i, _)| *i != 4) { // not the middle: that's where you're aiming
+        let r = spot(i, screen.shrink(8.0), vec2(56.0, 28.0));
+        let resp = ui.interact(r, egui::Id::unique(("overlay-spot", i)), Sense::click()).on_hover_text(name).on_hover_cursor(egui::CursorIcon::PointingHand);
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, *at == i, name));
+        ui.painter().rect_filled(r, 5.0, if *at == i { ACCENT } else if resp.hovered() || resp.has_focus() { SELECTED } else { INPUT });
+        if resp.clicked() { *at = i; }
+    }
 }
 
 /// A pasted picture, saved as a PNG in the temp folder for uploading.
@@ -6581,6 +6697,16 @@ mod tests {
             if open(&app, "m2") { break 'found; }
         }
         assert!(open(&app, "m2") && !open(&app, "m1"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn overlay_goes_where_asked() {
+        let room = Rect::from_min_max(egui::pos2(-1920.0, 0.0), egui::pos2(0.0, 1080.0)); // a second screen, left of the main one
+        let at = |i| spot(i, room, vec2(300.0, 200.0));
+        assert_eq!((at(0).min, at(8).max), (room.min, room.max));
+        assert_eq!((at(2).right_top(), at(6).left_bottom()), (room.right_top(), room.left_bottom()));
+        assert_eq!((at(5).right(), at(5).center().y, at(1).center().x), (0.0, 540.0, -960.0));
     }
 
     #[test]

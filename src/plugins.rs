@@ -50,6 +50,7 @@ pub struct Settings {
     pub stream_volume: f32, // 0.0–2.0, the sound of streams we watch
     pub echo_cancellation: bool, // take the speakers' echo out of the mic (on by default, as in Discord)
     pub game_overlay: bool, // who's in the call, over a fullscreen game (on by default, as in Discord)
+    pub overlay_pos: u8, // where on the screen: 0-8, rows of three from the top left
     pub close_to_tray: bool, // the window's X keeps Dancord running in the tray (on by default)
     pub pinned_dms: Vec<String>, // channel ids kept at the top of the DMs (PinDMs)
     pub status: String, // online / idle / dnd / invisible, as picked here; empty: whatever Discord has
@@ -63,7 +64,7 @@ impl Default for Settings {
             platform_indicators: false, silent_typing: false, pin_dms: false, call_timer: false, typing_indicator: false, anonymise_files: false, no_blocked: false,
             relationship_notifier: false, member_count: false, keywords: String::new(), pinned_dms: Vec::new(), status: String::new(), custom_status: String::new(), zoom: 1.0, compact: false, time_24h: true, flash: true,
             muted: Vec::new(), mic: String::new(), speakers: String::new(), mic_gate: 0.012, volumes: HashMap::new(),
-            muted_users: Vec::new(), input_volume: 1.0, output_volume: 1.0, stream_volume: 1.0, echo_cancellation: true, game_overlay: true, close_to_tray: true, message_sounds: true,
+            muted_users: Vec::new(), input_volume: 1.0, output_volume: 1.0, stream_volume: 1.0, echo_cancellation: true, game_overlay: true, overlay_pos: 0, close_to_tray: true, message_sounds: true,
             window: WindowState::default() }
     }
 }
@@ -103,6 +104,7 @@ impl Settings {
         for (key, field) in flags() { if let Some(b) = v[key].as_bool() { *field(&mut s) = b; } }
         if let Some(z) = v["zoom"].as_f64() { s.zoom = (z as f32).clamp(0.6, 2.0); }
         if let Some(g) = v["mic_gate"].as_f64() { s.mic_gate = (g as f32).clamp(0.0, 0.2); }
+        if let Some(p) = v["overlay_pos"].as_u64().filter(|p| *p <= 8 && *p != 4) { s.overlay_pos = p as u8; }
         s.mic = v["mic"].as_str().unwrap_or_default().to_owned();
         s.speakers = v["speakers"].as_str().unwrap_or_default().to_owned();
         for (key, field) in [("keywords", &mut s.keywords), ("status", &mut s.status), ("custom_status", &mut s.custom_status)] { *field = v[key].as_str().unwrap_or_default().to_owned(); }
@@ -139,7 +141,7 @@ impl Settings {
         let Some(p) = path else { return };
         let mut copy = self.clone();
         let mut v = json!({"zoom": self.zoom, "mic_gate": self.mic_gate, "mic": self.mic, "speakers": self.speakers, "muted": self.muted, "keywords": self.keywords, "pinned_dms": self.pinned_dms, "status": self.status, "custom_status": self.custom_status, "volumes": self.volumes,
-            "muted_users": self.muted_users, "input_volume": self.input_volume, "output_volume": self.output_volume, "stream_volume": self.stream_volume,
+            "muted_users": self.muted_users, "input_volume": self.input_volume, "output_volume": self.output_volume, "stream_volume": self.stream_volume, "overlay_pos": self.overlay_pos,
             "window": {"size": self.window.size, "pos": self.window.pos, "maximized": self.window.maximized, "fullscreen": self.window.fullscreen}});
         for (key, field) in flags() { v[key] = json!(*field(&mut copy)); }
         // written beside it, then swapped in: a crash mid-write would otherwise leave a half file and every setting lost
@@ -252,14 +254,15 @@ mod tests {
         let p = std::env::temp_dir().join(format!("dancord-settings-test-{}.json", std::process::id()));
         let s = Settings { fake_nitro: true, clear_urls: true, pin_dms: true, pinned_dms: vec!["9".into()], keywords: "dancord".into(), status: "dnd".into(), custom_status: "busy".into(), zoom: 1.25, time_24h: false, mic: "USB Mic".into(),
             volumes: HashMap::from([("42".into(), 2.5)]), muted_users: vec!["7".into()], output_volume: 1.5, stream_volume: 0.4,
-            echo_cancellation: false, window: WindowState { size: Some([1280.0, 820.0]), pos: Some([-120.0, 64.0]), maximized: true, fullscreen: false },
+            echo_cancellation: false, overlay_pos: 8, window: WindowState { size: Some([1280.0, 820.0]), pos: Some([-120.0, 64.0]), maximized: true, fullscreen: false },
             ..Default::default() };
         s.save(Some(p.clone()));
         assert!(Settings::load(Some(p.clone())) == s);
         // Bogus minimized/corrupt coordinates are ignored on load.
-        let _ = std::fs::write(&p, r#"{"window":{"size":[50,50],"pos":[-32000,-32000],"fullscreen":true}}"#);
+        let _ = std::fs::write(&p, r#"{"overlay_pos":40,"window":{"size":[50,50],"pos":[-32000,-32000],"fullscreen":true}}"#);
         let loaded = Settings::load(Some(p.clone()));
         assert_eq!(loaded.window, WindowState { size: None, pos: None, maximized: false, fullscreen: true });
+        assert_eq!(loaded.overlay_pos, 0);
         let _ = std::fs::remove_file(p);
     }
 }
