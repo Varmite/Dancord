@@ -92,6 +92,7 @@ Dancord intentionally avoids an async runtime (`tokio`, etc.). Instead, it uses 
   - **Always add clear release notes** describing what changed in that version (update the GitHub release body via `gh release edit vX.Y.Z --notes "..."` or pass notes directly).
 - **UI & Style Conventions**:
   - Use `egui::Id::unique(...)` (not deprecated `Id::new`) for global widget/modal/area IDs.
+  - Animations take their length from `style.animation_time` (0 when Windows' animation effects are off): use `glow`, `appear`, `progress`, `slide_panel` in `src/lib.rs`, and list a new popup or dialog in `OVERLAYS` so it grows in and fades out.
   - Always throttle `ctx.request_repaint()` in background loops (never call it on every socket read chunk).
   - Keep `src/logo.rs` free of external crate imports because `build.rs` includes it directly.
   - Keep changes compatible with both desktop (`#[cfg(windows)]` / `#[cfg(not(target_os = "android"))]`) and Android (`#[cfg(target_os = "android")]`).
