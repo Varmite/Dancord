@@ -909,23 +909,19 @@ impl App {
         let (ctx, me) = (self.ctx.clone(), self.me_id.parse::<u64>().unwrap_or(0));
         let mut ids: Vec<u64> = self.tile_tex.keys().copied().collect();
         ids.sort_by_key(|&id| (id == me, id));
-        egui::Window::new("Video").resizable(true).default_size(vec2(660.0, 420.0))
+        egui::Window::new("Video").resizable(true).default_size(vec2(660.0, 420.0)).min_size(vec2(240.0, 180.0))
             .frame(Frame::new().fill(RAIL).corner_radius(10).inner_margin(10)).show(&ctx, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(10.0, 10.0);
-                    let w = ((ui.available_width() - 10.0) / 2.0).max(200.0); // two side by side
-                    for id in ids {
-                        let (name, _) = self.person(&id.to_string());
-                        ui.vertical(|ui| {
-                            ui.add(egui::Image::new(&self.tile_tex[&id]).max_width(w).maintain_aspect_ratio(true).corner_radius(8));
-                            ui.add_space(2.0);
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(if id == me { format!("{name} (you)") } else { name }).size(13.0).color(TEXT));
-                                if let Some(f) = self.call_flags(&id.to_string()) { voice_icons(ui, f); }
-                            });
-                        });
-                    }
-                });
+                let (area, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
+                let sizes: Vec<Vec2> = ids.iter().map(|id| self.tile_tex[id].size_vec2()).collect();
+                for (id, pic) in ids.into_iter().zip(tile_grid(area, &sizes)) {
+                    egui::Image::new(&self.tile_tex[&id]).corner_radius(8).paint_at(ui, pic);
+                    let (name, _) = self.person(&id.to_string());
+                    let under = Rect::from_min_size(pic.left_bottom(), vec2(pic.width(), TILE_NAME));
+                    // a child of its own: a long name is cut short instead of widening the window
+                    let mut ui = ui.new_child(UiBuilder::new().max_rect(under).layout(egui::Layout::left_to_right(egui::Align::Center)));
+                    if let Some(f) = self.call_flags(&id.to_string()) { voice_icons(&mut ui, f); }
+                    ui.add(egui::Label::new(RichText::new(if id == me { format!("{name} (you)") } else { name }).size(13.0).color(TEXT)).truncate());
+                }
             });
         ctx.request_repaint_after(Duration::from_millis(500)); // so a camera that stopped goes away
     }
@@ -943,7 +939,8 @@ impl App {
         let mut open = true;
         let ctx = self.ctx.clone();
         let mut vol = self.settings.stream_volume;
-        egui::Window::new(who).open(&mut open).resizable(true).default_size(vec2(854.0, 520.0))
+        // an id of its own, not the title's: the size you gave it stays for the next person's stream
+        egui::Window::new(who).id(egui::Id::unique("stream")).open(&mut open).resizable(true).default_size(vec2(854.0, 520.0)).min_size(vec2(240.0, 180.0))
             .frame(Frame::new().fill(RAIL).corner_radius(10).inner_margin(8)).show(&ctx, |ui| {
                 ui.horizontal(|ui| { // how loud the stream's sound plays, saved for next time
                     ui.label(RichText::new(if vol == 0.0 { "🔇" } else { "🔊" }).color(CHANNEL)).on_hover_text("Stream volume");
@@ -951,7 +948,10 @@ impl App {
                     ui.label(RichText::new(format!("{:.0}%", vol * 100.0)).small().color(MUTED));
                 });
                 match &self.stream_tex {
-                    Some(t) => { ui.add(egui::Image::new(t).maintain_aspect_ratio(true).max_size(ui.available_size())); }
+                    Some(t) => {
+                        let (area, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
+                        egui::Image::new(t).paint_at(ui, fit_in(t.size_vec2(), area));
+                    }
                     None => { ui.centered_and_justified(|ui| ui.label(RichText::new("Waiting for video…").color(MUTED))); }
                 }
             });
@@ -3559,9 +3559,7 @@ impl App {
             let bar_rect = Rect::from_min_max(egui::pos2(full.left(), full.bottom() - BAR_H), full.max);
             let view_rect = Rect::from_min_max(full.min, egui::pos2(full.right(), bar_rect.top()));
             if v.started.load(Ordering::Relaxed) {
-                let ts = v.tex.size_vec2();
-                let k = (view_rect.width() / ts.x.max(1.0)).min(view_rect.height() / ts.y.max(1.0));
-                let draw = Rect::from_center_size(view_rect.center(), ts * k);
+                let draw = fit_in(v.tex.size_vec2(), view_rect);
                 egui::Image::new(&v.tex).fit_to_exact_size(draw.size()).paint_at(ui, draw);
             } else {
                 egui::Spinner::new().size(48.0).paint_at(ui, Rect::from_center_size(view_rect.center(), Vec2::splat(48.0)));
@@ -5418,6 +5416,31 @@ fn voice_glyph(p: &egui::Painter, c: egui::Pos2, k: f32, glyph: &str, color: Col
     }
 }
 
+/// The largest rectangle of `size`'s shape that fits in `area`, centred.
+fn fit_in(size: Vec2, area: Rect) -> Rect {
+    let k = (area.width() / size.x.max(1.0)).min(area.height() / size.y.max(1.0)).max(0.0);
+    Rect::from_center_size(area.center(), size * k)
+}
+
+const TILE_NAME: f32 = 22.0; // room for the name under each camera picture
+
+/// Where each camera picture goes in `area`: in as many columns as show them largest, a short last row centred.
+fn tile_grid(area: Rect, sizes: &[Vec2]) -> Vec<Rect> {
+    const GAP: f32 = 10.0;
+    let n = sizes.len();
+    let layout = |cols: usize| -> Vec<Rect> {
+        let cell = (area.size() + Vec2::splat(GAP)) / vec2(cols as f32, n.div_ceil(cols) as f32);
+        sizes.iter().enumerate().map(|(i, &size)| {
+            let (row, col) = (i / cols, i % cols);
+            let short = cols - cols.min(n - row * cols); // empty places in this row
+            let at = area.min + cell * vec2(col as f32 + short as f32 / 2.0, row as f32);
+            fit_in(size, Rect::from_min_size(at, (cell - vec2(GAP, GAP + TILE_NAME)).max(Vec2::ZERO)))
+        }).collect()
+    };
+    let shown = |l: &Vec<Rect>| l.iter().map(|r| r.area()).sum::<f32>();
+    (1..=n).map(layout).max_by(|a, b| shown(a).total_cmp(&shown(b))).unwrap_or_default()
+}
+
 /// Deafened (a slashed headset) or muted (a slashed mic), red as in Discord, after a name; nothing otherwise.
 fn voice_icons(ui: &mut egui::Ui, flags: discord::VoiceFlags) {
     let (glyph, tip) = match (flags.deaf, flags.muted) { (true, _) => ("headset", "Deafened"), (_, true) => ("mic", "Muted"), _ => return };
@@ -6558,6 +6581,50 @@ mod tests {
             if open(&app, "m2") { break 'found; }
         }
         assert!(open(&app, "m2") && !open(&app, "m1"));
+    }
+
+    #[test]
+    fn camera_tiles_fill_the_window() {
+        let wide = vec2(1280.0, 720.0);
+        for (w, h) in [(640.0, 400.0), (1600.0, 300.0), (300.0, 900.0), (220.0, 140.0)] {
+            let area = Rect::from_min_size(egui::pos2(50.0, 70.0), vec2(w, h));
+            for n in 1..=9 {
+                let tiles = tile_grid(area, &vec![wide; n]);
+                assert_eq!(tiles.len(), n);
+                for (i, t) in tiles.iter().enumerate() {
+                    assert!(area.expand(0.1).contains_rect(*t) && t.bottom() + TILE_NAME <= area.bottom() + 0.1, "{n} in {w}x{h}: {t:?}");
+                    assert!(t.area() > 0.0 && tiles[..i].iter().all(|o| !o.intersects(*t)), "{n} in {w}x{h}: {t:?}");
+                }
+            }
+        }
+        let two = |w, h| tile_grid(Rect::from_min_size(egui::Pos2::ZERO, vec2(w, h)), &[wide; 2]);
+        assert_eq!(two(1600.0, 300.0)[0].top(), two(1600.0, 300.0)[1].top()); // a wide window: side by side
+        assert_eq!(two(300.0, 900.0)[0].left(), two(300.0, 900.0)[1].left()); // a tall one: on top of each other
+        assert!((two(4000.0, 1200.0)[0].width() - 1995.0).abs() < 1.0); // past the picture's own size
+        assert!(tile_grid(Rect::ZERO, &[]).is_empty());
+    }
+
+    /// Dragging the stream window's corner: the window goes where the pointer does, smaller and bigger.
+    #[test]
+    fn stream_window_follows_the_drag() {
+        let (mut app, _gw) = headless_app();
+        app.guilds = vec![test_guild("@me", "Direct Messages", vec![])];
+        app.watching = Some(StreamConn::new("guild:1:2:200".into()));
+        app.stream_tex = Some(app.ctx.load_texture("stream", egui::ColorImage::filled([320, 180], Color32::RED), Default::default()));
+        let frame = |app: &mut App, events: Vec<egui::Event>| headless_frame(app, egui::RawInput { focused: true, events, ..Default::default() });
+        let window = |app: &App| app.ctx.memory(|m| m.area_rect(egui::Id::unique("stream"))).unwrap();
+        for _ in 0..3 { frame(&mut app, vec![]); }
+        for by in [vec2(-350.0, -200.0), vec2(300.0, 60.0)] {
+            let (before, corner) = (window(&app), window(&app).max - vec2(2.0, 2.0));
+            let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+            frame(&mut app, vec![egui::Event::PointerMoved(corner)]);
+            frame(&mut app, vec![button(corner, true)]);
+            for i in 1..=4 { frame(&mut app, vec![egui::Event::PointerMoved(corner + by * i as f32 / 4.0)]); }
+            frame(&mut app, vec![button(corner + by, false)]);
+            for _ in 0..3 { frame(&mut app, vec![]); }
+            let grew = window(&app).size() - before.size();
+            assert!((grew - by).length() < 12.0, "dragged {by:?}, window changed {grew:?}");
+        }
     }
 
     /// A long message with a link or an emoji in it has to wrap like any other.
