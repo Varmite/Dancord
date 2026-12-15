@@ -92,7 +92,7 @@ Dancord intentionally avoids an async runtime (`tokio`, etc.). Instead, it uses 
   - **Always add clear release notes** describing what changed in that version (update the GitHub release body via `gh release edit vX.Y.Z --notes "..."` or pass notes directly).
 - **UI & Style Conventions**:
   - Use `egui::Id::unique(...)` (not deprecated `Id::new`) for global widget/modal/area IDs.
-  - Animations take their length from `style.animation_time` (0 when Windows' animation effects are off): use `glow`, `appear`, `progress`, `slide_panel` in `src/lib.rs`, and list a new popup or dialog in `OVERLAYS` so it grows in and fades out.
+  - Motion follows iOS: springs (`spring`, `spring_from` in `src/lib.rs`, with the feels `SMOOTH`, `SNAPPY`, `BOUNCY`) rather than fixed-length easing, so anything interrupted turns round smoothly. No bounce by default; `BOUNCY` is for badges and reactions only. Use `glow`, `appear`, `thumb` (sliding tab highlight), `slide_panel`, `reveal`, `faded` (pictures) and `shift`, which move only the picture, never the clickable area. Key a spring by what it shows (channel, message, user id), not by an automatic egui id. Everything stands still when `style.animation_time` is 0 (Windows' animation effects off). List a new popup or dialog in `OVERLAYS` and give it `.fade_in(false)` or `dialog(…)`.
   - Always throttle `ctx.request_repaint()` in background loops (never call it on every socket read chunk).
   - Keep `src/logo.rs` free of external crate imports because `build.rs` includes it directly.
   - Keep changes compatible with both desktop (`#[cfg(windows)]` / `#[cfg(not(target_os = "android"))]`) and Android (`#[cfg(target_os = "android")]`).

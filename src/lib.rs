@@ -247,13 +247,17 @@ struct More {
     expected: HashSet<String>,       // people and servers we're leaving ourselves: no notice about those
     member_counts: HashMap<String, (u64, u64)>, // server id -> (online, members)
     ghosts: HashMap<&'static str, Ghost>, // what each open popup or dialog last drew, to fade it out once it closes
-    fresh: Option<(String, f64)>,    // the newest message and when it was first drawn: it fades in
+    fresh: Option<(String, f64)>,    // the newest message and when it came: it fades in
+    end: Option<(String, String, f32)>, // (channel, its newest message, how far it was scrolled) when the chat was last drawn
+    pressed: Option<egui::Id>,       // the button held down, or springing back
+    shown: Option<Screen>,           // the phone layout: the screen last drawn,
+    left: Option<Screen>,            // and the one it's moving away from
 }
 
 struct Ghost {
     shapes: egui::layers::PaintList,
-    from: egui::Pos2,    // the point it grows from and shrinks to
-    closed: Option<f64>, // since when; None: still open
+    from: Option<egui::Pos2>, // where the pointer was when it opened: it grows out of there and goes back
+    open: bool,
 }
 
 /// The search popup: where it looks, what's typed, and what was found.
@@ -575,7 +579,8 @@ impl App {
                 let trim = !self.scrolled_back.contains(&m.channel_id); // the user asked for that history: keep it
                 if let Some(list) = self.msgs.get_mut(&m.channel_id).filter(|_| !self.more.old_view.contains(&m.channel_id)) {
                     list.push(m);
-                    if trim && list.len() > MAX_MSGS { list.drain(..list.len() - MAX_MSGS); }
+                    // 50 at a time: one out for each one in would hide how far the list moves, and it couldn't glide
+                    if trim && list.len() > MAX_MSGS + 50 { list.drain(..list.len() - MAX_MSGS); }
                 }
             }
             Ev::History(ch, Err(e)) => { // not loaded after all: opening the channel again tries again
@@ -798,7 +803,7 @@ impl App {
     fn go_live_ui(&mut self) {
         let Some(p) = &mut self.go_live else { return };
         let (ctx, mut go, mut open) = (self.ctx.clone(), false, true);
-        egui::Window::new("Share your screen").id(egui::Id::unique("go-live")).open(&mut open).collapsible(false).resizable(false).default_width(420.0)
+        egui::Window::new("Share your screen").id(egui::Id::unique("go-live")).fade_in(false).open(&mut open).collapsible(false).resizable(false).default_width(420.0)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO).frame(Frame::new().fill(RAIL).corner_radius(10).inner_margin(16)).show(&ctx, |ui| {
                 field_label(ui, "SCREENS");
                 for (id, name) in &p.displays {
@@ -1282,7 +1287,7 @@ impl App {
         if !self.too_big { return }
         let ctx = self.ctx.clone();
         let mut ok = false;
-        let modal = egui::Modal::new(egui::Id::unique("too-big")).frame(Frame::new().fill(MAIN).corner_radius(12).inner_margin(20)).show(&ctx, |ui| {
+        let modal = dialog("too-big").frame(Frame::new().fill(MAIN).corner_radius(12).inner_margin(20)).show(&ctx, |ui| {
             ui.set_width(400.0_f32.min(ctx.content_rect().width() - 40.0));
             ui.label(RichText::new("Your files are too powerful").size(20.0).strong().color(TEXT));
             ui.add_space(8.0);
@@ -1301,7 +1306,7 @@ impl App {
         self.blur_chat();
         let ctx = self.ctx.clone();
         let (mut delete, mut cancel) = (ctx.input(|i| i.key_pressed(Key::Enter)), false);
-        let modal = egui::Modal::new(egui::Id::unique("delete-message")).frame(Frame::new().fill(MAIN).corner_radius(12).inner_margin(20)).show(&ctx, |ui| {
+        let modal = dialog("delete-message").frame(Frame::new().fill(MAIN).corner_radius(12).inner_margin(20)).show(&ctx, |ui| {
             ui.set_width(440.0_f32.min(ctx.content_rect().width() - 40.0));
             ui.label(RichText::new("Delete Message").size(20.0).strong().color(TEXT));
             ui.add_space(8.0);
@@ -1340,7 +1345,7 @@ impl App {
         let mut open = true;
         let mut act = None;
         let ctx = self.ctx.clone();
-        egui::Modal::new(egui::Id::unique("join-server")).frame(Frame::new().fill(MAIN).corner_radius(12).inner_margin(20)).show(&ctx, |ui| {
+        dialog("join-server").frame(Frame::new().fill(MAIN).corner_radius(12).inner_margin(20)).show(&ctx, |ui| {
             ui.set_width(440.0_f32.min(ctx.content_rect().width() - 40.0));
             ui.label(RichText::new("Join a Server").size(20.0).strong().color(TEXT));
             ui.label(RichText::new("Enter an invite below to join an existing server.").color(MUTED));
@@ -1404,7 +1409,7 @@ impl App {
         friends.sort_by_key(|f| f.1.to_lowercase());
         let mut send_to = None;
         let mut open = true;
-        egui::Modal::new(egui::Id::unique("invite-people")).frame(Frame::new().fill(MAIN).corner_radius(12).inner_margin(20)).show(&ctx, |ui| {
+        dialog("invite-people").frame(Frame::new().fill(MAIN).corner_radius(12).inner_margin(20)).show(&ctx, |ui| {
             ui.set_width(440.0_f32.min(ctx.content_rect().width() - 40.0));
             ui.label(RichText::new(format!("Invite friends to {name}")).size(20.0).strong().color(TEXT));
             ui.add_space(12.0);
@@ -1460,7 +1465,7 @@ impl App {
         let (owner, old_name, ctx) = (g.owner == self.me_id, g.name.clone(), self.ctx.clone());
         let muted = self.settings.muted.contains(&s.guild);
         let (mut open, mut save, mut reset_nick, mut toggle_mute) = (true, false, false, false);
-        egui::Modal::new(egui::Id::unique("server-settings")).frame(Frame::new().fill(MAIN).corner_radius(12).inner_margin(20)).show(&ctx, |ui| {
+        dialog("server-settings").frame(Frame::new().fill(MAIN).corner_radius(12).inner_margin(20)).show(&ctx, |ui| {
             ui.set_width(460.0_f32.min(ctx.content_rect().width() - 40.0));
             ui.label(RichText::new("Server Settings").size(20.0).strong().color(TEXT));
             ui.label(RichText::new(&old_name).color(MUTED));
@@ -1542,6 +1547,7 @@ impl App {
 
     fn login_ui(&mut self, ui: &mut egui::Ui) {
         self.more.ghosts.clear(); // logging out closed the settings: they mustn't fade out at the next login
+        (self.more.shown, self.more.left) = (None, None);
         let enter = |ui: &egui::Ui, r: &egui::Response| r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
         CentralPanel::default().frame(Frame::new().fill(RAIL)).show(ui, |ui| {
             // a phone: the form alone, the screen's width (no QR code: a phone can't scan its own screen)
@@ -1650,16 +1656,11 @@ impl App {
         }
         self.notices_ui(ui);
         if mobile { self.mobile_nav(ui); } else { self.touch.swipe = None; }
-        // the phone layout's screens come in from the side they're on
-        let pane_x = if mobile {
-            let at = self.pane as u8 as f32;
-            let left = at - ui.ctx().animate_value_with_time(egui::Id::unique("pane"), at, ui.style().animation_time);
-            ui.painter().rect_filled(ui.available_rect_before_wrap(), 0.0, MAIN);
-            left * left.abs() * 0.3 * ui.max_rect().width()
-        } else { 0.0 };
+        let (pane, pane_area) = (self.pane, ui.available_rect_before_wrap()); // the screen being drawn: a click may change it below
         let pane_from = ui.painter().add(egui::Shape::Noop);
-        let list = !mobile || self.pane == Pane::List; // the rail and channel list show
-        let chat = !mobile || self.pane == Pane::Chat;
+        if mobile { ui.painter().rect_filled(pane_area, 0.0, MAIN); } // a one-to-one DM has no member list to cover that screen
+        let list = !mobile || pane == Pane::List; // the rail and channel list show
+        let chat = !mobile || pane == Pane::Chat;
         let mut back_click = false; // the header's back arrow (phone layout)
         let mut switch = None; // a server clicked on the rail
         let mut open = None;
@@ -1775,18 +1776,23 @@ impl App {
                     let pinned = top.len();
                     if dm { title(ui, if pinned > 0 { "Pinned" } else { "Direct Messages" }); }
                     let mut heading: Option<&str> = None; // the category whose header is drawn last
+                    let opacity = ui.opacity();
                     for (n, c) in top.into_iter().chain(rest).enumerate() {
+                        ui.set_opacity(opacity);
                         if n == pinned && n > 0 { title(ui, "Direct Messages"); }
                         if !c.category.is_empty() {
                             let key = format!("{}/{}", g.id, c.category);
                             let shut = self.collapsed.contains(&key);
                             if heading != Some(c.category.as_str()) {
                                 heading = Some(&c.category);
-                                if category_row(ui, &key, &c.category, shut).clicked() { fold = Some(key); }
+                                if category_row(ui, &key, &c.category, shut).clicked() { fold = Some(key.clone()); }
                             }
                             // folded: only the open channel (and a voice channel we're in) stays, as in Discord
                             let ours = self.in_voice.get(&c.id).is_some_and(|p| p.contains(&self.me_id));
-                            if shut && self.channel.as_ref() != Some(&c.id) && !ours { continue; }
+                            let stays = self.channel.as_ref() == Some(&c.id) || ours;
+                            let t = spring(ui.ctx(), egui::Id::unique(("category", &key, "rows")), f32::from(!shut), SMOOTH); // unfolded, the others fade in
+                            if shut && !stays { continue; }
+                            if !stays { ui.multiply_opacity(t); }
                         }
                         let st = if c.user_id.is_empty() { None } else { status_of(&c.user_id) };
                         let people = self.in_voice.get(&c.id).filter(|p| !p.is_empty());
@@ -1848,7 +1854,7 @@ impl App {
 
         // the user panel floats over the bottom of the rail and the channel list, as in Discord
         let me_rect = Rect::from_min_max(egui::pos2(rail.left() + 8.0, side.bottom() - ME_SPACE + 8.0), egui::pos2(side.right() - 8.0, side.bottom() - 8.0));
-        if list { egui::Area::new(egui::Id::unique("me-panel")).fixed_pos(me_rect.min).order(egui::Order::Middle).show(ui.ctx(), |ui| {
+        if list { egui::Area::new(egui::Id::unique("me-panel")).fade_in(false).fixed_pos(me_rect.min).order(egui::Order::Middle).show(ui.ctx(), |ui| {
             Frame::new().fill(PANEL).corner_radius(8).stroke(Stroke::new(1.0, Color32::from_rgb(0x3a, 0x3b, 0x42))).inner_margin(Margin::symmetric(8, 0)).show(ui, |ui| {
                 ui.set_width(me_rect.width() - 18.0);
                 ui.set_height(me_rect.height() - 2.0);
@@ -1958,7 +1964,7 @@ impl App {
             None => {}
         }
         // a server's member list, as Discord lays it out: role groups shown apart, then Online, then Offline
-        let members_shown = if mobile { self.pane == Pane::Members } else { self.show_members };
+        let members_shown = if mobile { pane == Pane::Members } else { self.show_members };
         let server = self.guilds.get(self.guild).filter(|_| self.guild != 0 && self.channel.is_some());
         if let Some(g) = server {
             let list = self.member_lists.get(&g.id).map_or(&[][..], |l| l.as_slice());
@@ -2061,13 +2067,14 @@ impl App {
             }
             let mut present = false; // Jump To Present was clicked, or we sent something from further back
             Panel::bottom("input").frame(Frame::new().fill(MAIN).inner_margin(Margin { left: 8, right: 8, top: 8, bottom: 2 })).show(ui, |ui| {
-                if self.more.old_view.contains(&ch) {
+                reveal(ui, ("older", &ch), self.more.old_view.contains(&ch), |ui| {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("You're viewing older messages").size(13.0).color(MUTED));
                         present = ui.link(RichText::new("Jump To Present").size(13.0).strong()).clicked();
                     });
-                }
-                if let Some((_, who, ping)) = &self.reply_to {
+                });
+                reveal(ui, ("reply", &ch), self.reply_to.is_some(), |ui| {
+                    let Some((_, who, ping)) = &self.reply_to else { return };
                     let (text, ping) = (format!("Replying to {who}"), *ping);
                     ui.horizontal(|ui| {
                         rich_text(ui, &text, 13.0, false, |t| RichText::new(t).small().color(MUTED));
@@ -2078,12 +2085,13 @@ impl App {
                             self.reply_to = None;
                         }
                     });
-                }
+                });
                 let mut unstage = None;
-                for u in self.uploads.iter().filter(|u| u.channel == ch) { upload_bar(ui, u); }
+                reveal(ui, ("uploads", &ch), self.uploads.iter().any(|u| u.channel == ch), |ui| for u in self.uploads.iter().filter(|u| u.channel == ch) { upload_bar(ui, u); });
                 let composer = Frame::new().fill(INPUT).stroke(Stroke::new(1.0, CARD_EDGE)).corner_radius(8).inner_margin(Margin::symmetric(14, 15)).show(ui, |ui| ui.vertical(|ui| {
                     // files waiting to go with the next message, as Discord shows them: a card each, ✕ to take one off
-                    if let Some(list) = self.staged.get(&ch).filter(|l| !l.is_empty()) {
+                    reveal(ui, ("staged", &ch), self.staged.get(&ch).is_some_and(|l| !l.is_empty()), |ui| {
+                        let Some(list) = self.staged.get(&ch) else { return };
                         ScrollArea::horizontal().id_salt("staged").show(ui, |ui| ui.horizontal(|ui| for (i, p) in list.iter().enumerate() {
                             let (card, _) = ui.allocate_exact_size(vec2(176.0, 196.0), Sense::hover());
                             ui.painter().rect_filled(card, 6.0, MAIN);
@@ -2098,7 +2106,7 @@ impl App {
                         }));
                         ui.add_space(6.0);
                         ui.separator();
-                    }
+                    });
                     ui.horizontal(|ui| {
                     #[cfg(not(target_os = "android"))] // shortcut: Android's file picker (an Intent) comes with the Java glue
                     if ui.add(egui::Button::new(RichText::new("+").size(24.0).color(CHANNEL)).frame(false)).on_hover_text("Upload a File").clicked() {
@@ -2195,10 +2203,18 @@ impl App {
             let (mut jumped, mut hidden_jump) = (false, false); // the message we're jumping to was drawn; is hidden by NoBlockedMessages
             let mut heights = std::mem::take(&mut self.msg_heights);
             if heights.len() > 20_000 { heights.clear(); } // every message ever drawn: forget them now and then, they're re-measured
-            if let Some(m) = list.last() && !heights.contains_key(&m.id) && self.more.fresh.as_ref().is_none_or(|(id, _)| *id != m.id) {
-                self.more.fresh = Some((m.id.clone(), ui.input(|i| i.time)));
-            }
-            ScrollArea::vertical().stick_to_bottom(true).auto_shrink(false).show(ui, |ui| {
+            // a message that just came: it fades in, and the list glides up to make room (opening a channel or loading older ones doesn't)
+            let glide = egui::Id::unique(("glide", &channel));
+            let there = drawn_before(ui.ctx(), glide);
+            let before = self.more.end.take().filter(|(ch, last, _)| there && *ch == channel && list.last().is_some_and(|m| m.id != *last)
+                && list.iter().rev().skip(1).take(5).any(|m| m.id == *last)).map(|(.., y)| y);
+            if before.is_some() && let Some(m) = list.last() { self.more.fresh = Some((m.id.clone(), ui.input(|i| i.time))); }
+            let by = spring(ui.ctx(), glide.with("by"), 0.0, SMOOTH);
+            let scrolled = ScrollArea::vertical().stick_to_bottom(true).auto_shrink(false).show(ui, |ui| {
+                let (from, clip) = (ui.painter().add(egui::Shape::Noop), ui.clip_rect());
+                // gliding, what's just above the chat still shows: draw it too, unless a click could land there (it's the header's)
+                let above = Rect::from_x_y_ranges(clip.x_range(), clip.top() - by.max(0.0)..=clip.top());
+                if by > 0.0 && !ui.input(|i| i.pointer.latest_pos().map_or(i.has_touch_screen(), |p| above.contains(p))) { ui.set_clip_rect(clip.union(above)); }
                 Frame::new().inner_margin(Margin { left: 16, right: 16, top: 4, bottom: 12 }).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
                     // messages well out of view take their last measured height without being laid out: long chats scroll smoothly
@@ -2259,6 +2275,7 @@ impl App {
                             if line.on_hover_text("Jump to this message").clicked() { action = Some(Action::Jump(r.id.clone())); }
                         }
                         let hover_bg = ui.painter().add(egui::Shape::Noop); // filled in below once the row's size is known
+                        let seen = drawn_before(ui.ctx(), egui::Id::unique(("message", &m.id)));
                         let shown = self.more.fresh.as_ref().filter(|(id, _)| *id == m.id).map_or(1.0, |(_, since)| progress(ui.ctx(), *since));
                         let row = ui.horizontal_top(|ui| {
                             ui.multiply_opacity(shown);
@@ -2327,19 +2344,23 @@ impl App {
                                 if !m.reactions.is_empty() {
                                     ui.horizontal_wrapped(|ui| for r in &m.reactions {
                                         // Discord's chips: yours tinted blurple with an outline, others plain
-                                        let (fill, edge) = if r.me { (Color32::from_rgb(0x3b, 0x3f, 0x65), ACCENT) } else { (INPUT, CARD_EDGE) };
+                                        let id = egui::Id::unique(("reaction", &m.id, &r.key));
+                                        let mine = glow(ui, id, r.me);
+                                        let (fill, edge) = (INPUT.lerp_to_gamma(Color32::from_rgb(0x3b, 0x3f, 0x65), mine), CARD_EDGE.lerp_to_gamma(ACCENT, mine));
                                         let pic = match discord::twemoji(&r.emoji) {
                                             Some(png) => twemoji_image(&r.emoji, png),
                                             None => egui::Image::new(r.url.clone()),
                                         };
                                         let b = egui::Button::image_and_text(pic.fit_to_exact_size(Vec2::splat(16.0)), RichText::new(r.count.to_string()).size(14.0).strong().color(TEXT))
                                             .fill(fill).stroke(Stroke::new(1.0, edge)).corner_radius(8).min_size(vec2(0.0, 26.0));
-                                        if ui.add(b).on_hover_text(&r.emoji).clicked() { action = Some(Action::React(m.id.clone(), r.key.clone(), !r.me)); }
+                                        let from = ui.painter().add(egui::Shape::Noop);
+                                        let chip = ui.add(b);
+                                        shift(ui, from, scaled(chip.rect.center(), spring_from(ui.ctx(), id, f32::from(!seen), 1.0, BOUNCY).max(0.01))); // a new one pops up
+                                        if chip.on_hover_text(&r.emoji).clicked() { action = Some(Action::React(m.id.clone(), r.key.clone(), !r.me)); }
                                     });
                                 }
                             });
                         });
-                        shift(ui, hover_bg, vec2(0.0, (1.0 - shown) * 10.0)); // a new message rises into place
                         let mut rect = row.response.rect;
                         rect.max.x = rect.max.x.max(ui.clip_rect().right() - 16.0); // the whole line counts, out to the member list
                         // hovered: highlight + quick actions. The toolbar is its own layer above the message, so being on it
@@ -2390,7 +2411,22 @@ impl App {
                         heights.insert(m.id.clone(), (width, ui.cursor().top() - top));
                     }
                 });
+                if by != 0.0 { // only the picture, and cut off where the chat ends as always
+                    let to = ui.painter().add(egui::Shape::Noop);
+                    ui.ctx().graphics_mut(|g| for i in from.0..to.0 {
+                        g.entry(ui.layer_id()).mutate_shape(egui::layers::ShapeIdx(i), |s| {
+                            s.clip_rect = s.clip_rect.translate(vec2(0.0, by)).intersect(clip);
+                            s.transform_after_tessellation = egui::emath::TSTransform::from_translation(vec2(0.0, by)) * s.transform_after_tessellation;
+                        });
+                    });
+                }
             });
+            // sticking to the bottom, the list jumps up by the new message's height in the next pass: start from as much below
+            if let Some(y) = before {
+                let jump = (scrolled.state.unclamped_offset().y - y).clamp(0.0, scrolled.inner_rect.height());
+                ui.data_mut(|d| if let Some(mut s) = d.get_temp::<Spring>(glide.with("by")) { s.x += jump; d.insert_temp(glide.with("by"), s); });
+            }
+            self.more.end = list.last().map(|m| (channel.clone(), m.id.clone(), scrolled.state.unclamped_offset().y));
             self.msg_heights = heights;
             if hidden_jump {
                 self.more.jump = None;
@@ -2468,8 +2504,8 @@ impl App {
         self.video_ui();
         self.go_live_ui();
         self.switcher_ui();
-        shift(ui, pane_from, vec2(pane_x, 0.0));
-        ui.ctx().transform_layer_shapes(egui::LayerId::new(egui::Order::Middle, egui::Id::unique("me-panel")), egui::emath::TSTransform::from_translation(vec2(pane_x, 0.0)));
+        press_motion(ui.ctx(), &mut self.more.pressed);
+        if mobile { screen_motion(ui, pane, pane_from, pane_area, &mut self.more.shown, &mut self.more.left); } else { (self.more.shown, self.more.left) = (None, None); }
         overlay_motion(ui.ctx(), &mut self.more.ghosts);
         self.open_links_here();
     }
@@ -2873,7 +2909,7 @@ impl App {
         let screen = ui.ctx().content_rect();
         let (at, pivot) = if bx.top() - screen.top() >= screen.bottom() - bx.bottom() { (bx.left_top() - vec2(0.0, 6.0), Align2::LEFT_BOTTOM) } else { (bx.left_bottom() + vec2(0.0, 6.0), Align2::LEFT_TOP) };
         let mut clicked = None;
-        egui::Area::new(egui::Id::unique("suggest")).order(egui::Order::Foreground)
+        egui::Area::new(egui::Id::unique("suggest")).fade_in(false).order(egui::Order::Foreground)
             .fixed_pos(at).pivot(pivot).show(ui.ctx(), |ui| {
                 Frame::new().fill(MENU).stroke(Stroke::new(1.0, BORDER)).corner_radius(8).inner_margin(6).show(ui, |ui| {
                     ui.set_width(bx.width() - 12.0);
@@ -3006,7 +3042,7 @@ impl App {
     fn viewer_ui(&mut self) {
         let Some((url, link)) = self.viewer.clone() else { return };
         let ctx = self.ctx.clone();
-        let modal = egui::Modal::new(egui::Id::unique("viewer")).frame(Frame::NONE).show(&ctx, |ui| {
+        let modal = dialog("viewer").frame(Frame::NONE).show(&ctx, |ui| {
             let max = ctx.content_rect().size() * vec2(0.9, 0.82);
             ui.add(egui::Image::new(url.as_str()).fit_to_exact_size(max).maintain_aspect_ratio(true).corner_radius(6));
             ui.horizontal(|ui| {
@@ -3029,7 +3065,7 @@ impl App {
         let ctx = self.ctx.clone();
         let (mut message, mut view) = (false, None);
         let status = self.presence.get(id).map(|p| p.status.clone());
-        let modal = egui::Modal::new(egui::Id::unique("profile")).frame(Frame::new().fill(RAIL).corner_radius(12)).show(&ctx, |ui| {
+        let modal = dialog("profile").frame(Frame::new().fill(RAIL).corner_radius(12)).show(&ctx, |ui| {
             const W: f32 = 340.0;
             ui.set_width(W);
             let Some(p) = data else {
@@ -3122,16 +3158,18 @@ impl App {
         Frame::new().inner_margin(Margin::symmetric(24, 16)).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
+                let (back, mut chosen) = (ui.painter().add(egui::Shape::Noop), None);
                 for (i, name) in ["Online", "All", "Pending"].into_iter().enumerate() {
                     let on = self.friends_tab == i;
-                    let r = ui.add(egui::Button::new(RichText::new(name).size(15.0).color(if on { TEXT } else { CHANNEL }))
-                        .fill(if on { SELECTED } else { Color32::TRANSPARENT }).corner_radius(4).min_size(vec2(0.0, 28.0)));
+                    let r = tab_button(ui, name, on);
+                    if on { chosen = Some(r.rect); }
                     if r.clicked() { self.friends_tab = i; }
                     if i == 2 && pending > 0 { // Discord's red count on Pending
                         let (b, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
-                        mention_badge(ui, b.center(), pending as u32, MAIN);
+                        mention_badge(ui, egui::Id::unique("pending-tab"), b.center(), pending as u32, MAIN);
                     }
                 }
+                thumb(ui, back, "friends", chosen);
                 let add = self.friends_tab == 3;
                 let r = ui.add(egui::Button::new(RichText::new("Add Friend").size(15.0).strong().color(if add { ONLINE } else { Color32::WHITE }))
                     .fill(if add { Color32::TRANSPARENT } else { ONLINE }).corner_radius(4).min_size(vec2(0.0, 28.0)));
@@ -3248,7 +3286,7 @@ impl App {
         let side = Rect::from_min_max(screen.min, egui::pos2(screen.left() + side_w, screen.bottom()));
         let page_left = side.right() + 40.0;
         let page = Rect::from_min_max(egui::pos2(page_left, screen.top() + 60.0), egui::pos2((page_left + 740.0).min(screen.right() - 90.0), screen.bottom()));
-        egui::Area::new(egui::Id::unique("settings")).fixed_pos(screen.min).order(egui::Order::Foreground).show(&ctx, |ui| {
+        egui::Area::new(egui::Id::unique("settings")).fade_in(false).fixed_pos(screen.min).order(egui::Order::Foreground).show(&ctx, |ui| {
             ui.set_min_size(screen.size());
             ui.painter().rect_filled(screen, 0.0, MAIN);
             ui.painter().rect_filled(side, 0.0, RAIL);
@@ -3256,15 +3294,21 @@ impl App {
             ui.scope_builder(egui::UiBuilder::new().max_rect(Rect::from_min_max(egui::pos2((side.right() - 218.0).max(side.left()), side.top() + 60.0), side.max).shrink2(vec2(6.0, 0.0))), |ui| {
                 ScrollArea::vertical().id_salt("settings-nav").show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
+                    let back = ui.painter().add(egui::Shape::Noop);
                     for (header, tabs) in NAV {
                         ui.add_space(6.0);
                         ui.label(RichText::new(header).size(12.0).strong().color(MUTED));
                         ui.add_space(2.0);
-                        for &(i, name) in tabs { if nav_item(ui, name, self.settings_tab == i, false) { self.settings_tab = i; } }
+                        for &(i, name) in tabs {
+                            let on = self.settings_tab == i;
+                            let r = nav_item(ui, name, on, false);
+                            if on { thumb(ui, back, "settings", Some(r.rect)); }
+                            if r.clicked() { self.settings_tab = i; }
+                        }
                         ui.add_space(6.0);
                         divider(ui);
                     }
-                    if nav_item(ui, "Log Out", false, true) { log_out = true; }
+                    if nav_item(ui, "Log Out", false, true).clicked() { log_out = true; }
                     ui.add_space(6.0);
                     divider(ui);
                     ui.label(RichText::new(format!("Dancord {} ({})", env!("CARGO_PKG_VERSION"), std::env::consts::OS)).size(12.0).color(MUTED));
@@ -3291,7 +3335,7 @@ impl App {
                     let title = NAV.iter().flat_map(|(_, t)| t.iter()).find(|(i, _)| *i == self.settings_tab).map_or("", |(_, n)| *n);
                     ui.label(RichText::new(title).size(20.0).strong().color(TEXT));
                     ui.add_space(20.0);
-                    log_out |= self.settings_page(ui);
+                    ui.push_id(self.settings_tab, |ui| log_out |= self.settings_page(ui)); // else the next page's first switch is this one's, and slides
                     ui.add_space(60.0);
                 });
             });
@@ -3627,7 +3671,7 @@ impl App {
         // before the text box sees them
         let (up, down, enter) = ctx.input_mut(|i| (i.consume_key(Modifiers::NONE, Key::ArrowUp), i.consume_key(Modifiers::NONE, Key::ArrowDown), i.consume_key(Modifiers::NONE, Key::Enter)));
         let mut go = None;
-        let modal = egui::Modal::new(egui::Id::unique("switcher")).frame(Frame::new().fill(MAIN).corner_radius(12).inner_margin(16)).show(&ctx, |ui| {
+        let modal = dialog("switcher").frame(Frame::new().fill(MAIN).corner_radius(12).inner_margin(16)).show(&ctx, |ui| {
             ui.set_width(480.0_f32.min(ctx.content_rect().width() - 40.0));
             ui.label(RichText::new(if s.forward.is_some() { "Forward To" } else { "Where would you like to go?" }).size(16.0).strong().color(TEXT));
             ui.add_space(8.0);
@@ -3678,14 +3722,17 @@ impl App {
         let Some(tab) = self.picker else { return };
         if self.ctx.input(|i| i.key_pressed(Key::Escape)) { self.picker = None; return; }
         let ctx = self.ctx.clone();
-        egui::Window::new("picker").id(egui::Id::unique("picker")).title_bar(false).resizable(false).collapsible(false)
+        egui::Window::new("picker").id(egui::Id::unique("picker")).fade_in(false).title_bar(false).resizable(false).collapsible(false)
             .anchor(Align2::RIGHT_BOTTOM, vec2(-24.0, -80.0)).fixed_size(vec2(372.0, 400.0))
             .frame(Frame::new().fill(SIDEBAR).corner_radius(10).inner_margin(10).shadow(Shadow { offset: [0, 4], blur: 20, spread: 0, color: Color32::from_black_alpha(140) }))
             .show(&ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.selectable_value(&mut self.picker, Some(Picker::Emoji), "Emoji");
-                    ui.selectable_value(&mut self.picker, Some(Picker::Sticker), "Stickers");
-                    ui.selectable_value(&mut self.picker, Some(Picker::Gif), "GIFs");
+                    let back = ui.painter().add(egui::Shape::Noop);
+                    for (t, name) in [(Picker::Emoji, "Emoji"), (Picker::Sticker, "Stickers"), (Picker::Gif, "GIFs")] {
+                        let r = tab_button(ui, name, tab == t);
+                        if tab == t { thumb(ui, back, "picker", Some(r.rect)); }
+                        if r.clicked() { self.picker = Some(t); }
+                    }
                 });
                 ui.separator();
                 ui.multiply_opacity(appear(ui, "picker", tab as u8));
@@ -3853,12 +3900,58 @@ fn appear(ui: &egui::Ui, place: &str, key: impl std::hash::Hash + std::fmt::Debu
     progress(ui.ctx(), since)
 }
 
+/// How a spring moves, as on iOS: how long one swing takes (seconds), and its damping: at 1 it settles without overshooting.
+type Feel = (f32, f32);
+const SMOOTH: Feel = (0.32, 1.0);
+const SNAPPY: Feel = (0.3, 0.8);
+const BOUNCY: Feel = (0.35, 0.6); // only for small things that just came: badges, reactions
+
+#[derive(Clone, Copy)]
+struct Spring { x: f32, v: f32, time: f64, pass: u64 }
+
+/// Where a spring pulled to `to` is after `dt` seconds, and how fast it moves then (exact, so any frame rate gives the same).
+fn spring_step((x, v): (f32, f32), to: f32, (swing, damping): Feel, dt: f32) -> (f32, f32) {
+    let (w, d) = (std::f32::consts::TAU / swing, x - to);
+    let fade = (-damping.min(1.0) * w * dt).exp();
+    if damping >= 1.0 {
+        let b = v + w * d;
+        return (to + (d + b * dt) * fade, (b - w * (d + b * dt)) * fade);
+    }
+    let wd = w * (1.0 - damping * damping).sqrt();
+    let b = (v + damping * w * d) / wd;
+    let (sin, cos) = (wd * dt).sin_cos();
+    (to + fade * (d * cos + b * sin), fade * ((b * wd - damping * w * d) * cos - (d * wd + damping * w * b) * sin))
+}
+
+/// Something that moves to `to`. Interrupted, it turns round from where it is at the speed it has, which easing curves can't.
+/// Not drawn in the last pass (new, or scrolled back into view): already there.
+fn spring(ctx: &egui::Context, id: egui::Id, to: f32, feel: Feel) -> f32 { spring_from(ctx, id, to, to, feel) }
+
+/// The same, but what wasn't drawn in the last pass starts at `from`.
+fn spring_from(ctx: &egui::Context, id: egui::Id, from: f32, to: f32, feel: Feel) -> f32 {
+    let (time, dt) = ctx.input(|i| (i.time, i.stable_dt.min(0.05)));
+    let (pass, off) = (ctx.cumulative_pass_nr(), ctx.global_style().animation_time == 0.0);
+    let s = ctx.data_mut(|d| {
+        let s = d.get_temp_mut_or(id, Spring { x: from, v: 0.0, time: f64::NEG_INFINITY, pass });
+        if pass > s.pass + 1 { (s.x, s.v) = (from, 0.0); }
+        (s.x, s.v) = if off { (to, 0.0) } else { spring_step((s.x, s.v), to, feel, dt.min((time - s.time) as f32)) }; // asked again in the same pass: no time went by
+        if (s.x - to).abs() < 0.001 && s.v.abs() < 0.02 { (s.x, s.v) = (to, 0.0); }
+        (s.time, s.pass) = (time, pass);
+        *s
+    });
+    if s.x != to || s.v != 0.0 { ctx.request_repaint(); }
+    s.x
+}
+
+/// Whether this was drawn in the last pass too: then what's new in it just came, rather than scrolled into view with it.
+fn drawn_before(ctx: &egui::Context, id: egui::Id) -> bool {
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data_mut(|d| std::mem::replace(d.get_temp_mut_or(id, 0), pass) + 1 >= pass)
+}
+
 /// How lit up something is, 0 to 1, following `on` quickly. Rows of a scrolled list need an `id` of their own:
 /// egui's automatic ones move to another row as it scrolls.
-fn glow(ui: &egui::Ui, id: egui::Id, on: bool) -> f32 {
-    let time = ui.style().animation_time * 0.6;
-    ui.ctx().animate_bool_with_time_and_easing(id.with("glow"), on, time, egui::emath::easing::cubic_out)
-}
+fn glow(ui: &egui::Ui, id: egui::Id, on: bool) -> f32 { spring(ui.ctx(), id.with("glow"), f32::from(on), (0.2, 1.0)) }
 
 /// A list row's background over `base`, and how lit up its text is.
 fn row_glow(ui: &egui::Ui, id: egui::Id, base: Color32, selected: bool, hovered: bool) -> (Color32, f32) {
@@ -3866,28 +3959,152 @@ fn row_glow(ui: &egui::Ui, id: egui::Id, base: Color32, selected: bool, hovered:
     (base.lerp_to_gamma(HOVER, hot).lerp_to_gamma(SELECTED, sel), hot.max(sel))
 }
 
-/// Moves what `ui`'s layer painted since `from` (only the picture: clicks stay where they were).
-fn shift(ui: &egui::Ui, from: egui::layers::ShapeIdx, by: Vec2) {
-    if by == Vec2::ZERO { return; }
+/// Moves or scales what `ui`'s layer painted since `from` (only the picture: clicks stay where they were).
+fn shift(ui: &egui::Ui, from: egui::layers::ShapeIdx, by: egui::emath::TSTransform) {
+    if by == egui::emath::TSTransform::IDENTITY { return; }
     let to = ui.painter().add(egui::Shape::Noop);
-    ui.ctx().graphics_mut(|g| g.entry(ui.layer_id()).transform_range(from, to, egui::emath::TSTransform::from_translation(by)));
+    ui.ctx().graphics_mut(|g| g.entry(ui.layer_id()).transform_after_rounding_range(from, to, by));
 }
 
-/// A bar or card at an edge that slides in and out. Closing, it has nothing to say any more: it keeps its height, empty.
+/// `k` times as big, seen from `p`.
+fn scaled(p: egui::Pos2, k: f32) -> egui::emath::TSTransform { egui::emath::TSTransform::new(p.to_vec2() * (1.0 - k), k) }
+
+/// Draws `body`, remembering the picture; once not `show`n, draws that: what a closing bar last said, while it goes.
+fn or_last(ui: &mut egui::Ui, id: egui::Id, show: bool, body: impl FnOnce(&mut egui::Ui)) {
+    type Last = (egui::Pos2, f32, Arc<Vec<egui::epaint::ClippedShape>>);
+    let (id, at) = (id.with("last"), ui.max_rect().min);
+    if show {
+        let from = ui.painter().add(egui::Shape::Noop);
+        body(ui);
+        let shapes = ui.ctx().graphics(|g| g.get(ui.layer_id()).map_or(Vec::new(), |l| l.all_entries().skip(from.0).cloned().collect()));
+        ui.data_mut(|d| d.insert_temp::<Last>(id, (at, ui.min_rect().height(), Arc::new(shapes))));
+    } else if let Some((was, height, shapes)) = ui.data(|d| d.get_temp::<Last>(id)) {
+        ui.set_min_height(height);
+        for s in shapes.iter() {
+            let mut shape = s.shape.clone();
+            shape.translate(at - was);
+            ui.painter().with_clip_rect(ui.clip_rect().intersect(s.clip_rect.translate(at - was))).add(shape);
+        }
+    }
+}
+
+/// A bar or card at an edge that slides in and out.
 fn slide_panel(ui: &mut egui::Ui, panel: Panel, show: bool, body: impl FnOnce(&mut egui::Ui)) {
-    panel.show_collapsible(ui, &mut { show }, |ui| if show { body(ui) } else { ui.set_min_height(ui.max_rect().height()) });
+    panel.show_collapsible(ui, &mut { show }, |ui| or_last(ui, ui.scope_id(), show, body));
+}
+
+/// A line or two that open up between others and fold away again, moving those along. `id`: what it is, and in which channel.
+fn reveal(ui: &mut egui::Ui, id: (&str, &str), show: bool, body: impl FnOnce(&mut egui::Ui)) {
+    let id = egui::Id::unique(("reveal", id));
+    let t = spring(ui.ctx(), id, f32::from(show), SMOOTH);
+    if t <= 0.0 && !show { ui.skip_ahead_auto_ids(2); return; } // what follows keeps its ids: a press on it mustn't get lost
+    // (its height, how see-through and how tall it was drawn last)
+    let (height, faded, tall) = ui.data(|d| d.get_temp::<(f32, f32, f32)>(id)).unwrap_or((0.0, 1.0, 0.0));
+    let room = ui.available_rect_before_wrap();
+    let mut inner = ui.new_child(UiBuilder::new().max_rect(room));
+    if t < 1.0 {
+        inner.set_clip_rect(ui.clip_rect().intersect(Rect::from_min_size(room.min, vec2(room.width(), height * t))));
+        inner.multiply_opacity(if show { t } else { t / faded }); // closing, it's the picture from then: as faded as that was
+    }
+    or_last(&mut inner, id, show, body);
+    let size = inner.min_rect().size();
+    ui.data_mut(|d| d.insert_temp(id, (size.y, if show { t } else { faded }, size.y * t)));
+    if size.y * t != tall { ui.ctx().request_discard("reveal"); } // the panel round it is as tall as in the last pass: lay it out again
+    ui.allocate_space(vec2(size.x, size.y * t));
+}
+
+/// The highlight behind the chosen one of some tabs: it slides over from the one before. `back`: a shape kept behind them all.
+fn thumb(ui: &egui::Ui, back: egui::layers::ShapeIdx, place: &str, chosen: Option<Rect>) {
+    let Some(r) = chosen else { return };
+    let at = ui.min_rect().min; // where they start, so it doesn't slide when they all move (scrolling, a resized window)
+    let side = |name: &str, to: f32| spring(ui.ctx(), egui::Id::unique(("thumb", place, name)), to, SMOOTH);
+    let (min, max) = (vec2(side("l", r.left() - at.x), side("t", r.top() - at.y)), vec2(side("r", r.right() - at.x), side("b", r.bottom() - at.y)));
+    ui.painter().set(back, egui::Shape::rect_filled(Rect::from_min_max(at + min, at + max), 4.0, SELECTED));
+}
+
+/// One of a row of tabs; `thumb` draws what's behind the chosen one.
+fn tab_button(ui: &mut egui::Ui, name: &str, on: bool) -> egui::Response {
+    ui.add(egui::Button::new(RichText::new(name).size(15.0).color(if on { TEXT } else { CHANNEL })).fill(Color32::TRANSPARENT).corner_radius(4).min_size(vec2(0.0, 28.0)))
+}
+
+/// How far a picture has faded in since it arrived; 0: it isn't here yet. One loaded before is simply there.
+fn faded(ui: &egui::Ui, pic: &egui::Image, url: &str, size: Vec2) -> f32 {
+    let ready = !url.is_empty() && matches!(pic.load_for_size(ui.ctx(), size), Ok(egui::load::TexturePoll::Ready { .. }));
+    let t = spring(ui.ctx(), egui::Id::unique(("picture", url)), f32::from(ready), SMOOTH);
+    if ready { t } else { 0.0 }
+}
+
+/// A button held down sinks in, and springs back when let go. Long rows and big pictures don't: they light up, if anything.
+fn press_motion(ctx: &egui::Context, pressed: &mut Option<egui::Id>) {
+    let own = ctx.data(|d| d.get_temp::<egui::Id>(egui::Id::unique("own-press"))); // the switch being held: it stretches instead
+    let under = ctx.viewport(|vp| vp.interact_widgets.hovered.iter().copied().find(|id| Some(*id) != own && vp.this_pass.widgets.get(*id).is_some_and(|w|
+        w.sense.senses_click() && !w.sense.senses_drag() && w.rect.height() <= 120.0 && w.rect.width() <= w.rect.height() * 5.0 && w.id != w.layer_id.id.with("move"))));
+    let held = under.filter(|id| ctx.read_response(*id).is_some_and(|r| r.enabled() && r.is_pointer_button_down_on()));
+    if held.is_some() { *pressed = held; }
+    let Some(id) = *pressed else { return };
+    let t = spring_from(ctx, id.with("press"), 0.0, f32::from(held.is_some()), if held.is_some() { (0.15, 1.0) } else { (0.3, 0.6) });
+    let Some(w) = ctx.viewport(|vp| vp.this_pass.widgets.get(id).copied()).filter(|_| t != 0.0 || held.is_some()) else { *pressed = None; return };
+    let by = scaled(w.rect.center(), 1.0 - t * (4.0 / w.rect.width().max(w.rect.height()).max(1.0)).min(0.12));
+    ctx.graphics_mut(|g| {
+        let list = g.entry(w.layer_id);
+        for i in 0..list.next_idx().0 {
+            list.mutate_shape(egui::layers::ShapeIdx(i), |s| if w.rect.expand(8.0).contains_rect(s.shape.visual_bounding_rect()) { s.transform_after_tessellation = by * s.transform_after_tessellation; });
+        }
+    });
+}
+
+/// One of the phone layout's screens, and what it last drew.
+type Screen = (Pane, Vec<egui::epaint::ClippedShape>);
+
+/// The phone layout's screens, pushed and popped as on iOS: the deeper one lies on top and comes in from the right (or leaves
+/// there), while the one under it moves a third as far and darkens. `from`: where `pane`'s picture starts in `ui`'s layer.
+fn screen_motion(ui: &egui::Ui, pane: Pane, from: egui::layers::ShapeIdx, area: Rect, shown: &mut Option<Screen>, left: &mut Option<Screen>) {
+    let (ctx, layer) = (ui.ctx(), ui.layer_id());
+    let me = egui::LayerId::new(egui::Order::Middle, egui::Id::unique("me-panel")); // floats over the list: goes with it
+    let now: Vec<_> = ctx.graphics(|g| g.get(layer).into_iter().flat_map(|l| l.all_entries().skip(from.0)).chain(g.get(me).into_iter().flat_map(|l| l.all_entries())).cloned().collect());
+    let id = egui::Id::unique("pane");
+    let mut at = spring(ctx, id, pane as u8 as f32, (0.34, 1.0));
+    if let Some(last) = shown.take() && last.0 != pane {
+        let a = last.0 as u8 as f32;
+        if (at - a) * (pane as u8 as f32 - a) < 0.0 { // on again before it got to `last`: start from there
+            at = a;
+            ctx.data_mut(|d| if let Some(mut s) = d.get_temp::<Spring>(id) { s.x = a; d.insert_temp(id, s); });
+        }
+        *left = Some(last);
+    }
+    if at == pane as u8 as f32 { *left = None; }
+    if let Some((old, picture)) = left {
+        let (a, b) = (*old as u8 as f32, pane as u8 as f32);
+        let t = ((at - a) / (b - a)).clamp(0.0, 1.0);
+        let moved = |shapes: &[egui::epaint::ClippedShape], x: f32| shapes.iter().cloned().map(|mut s| {
+            s.clip_rect = s.clip_rect.translate(vec2(x, 0.0));
+            s.transform_after_tessellation = egui::emath::TSTransform::from_translation(vec2(x, 0.0)) * s.transform_after_tessellation;
+            s
+        }).collect::<Vec<_>>();
+        let (under, top, out) = if b > a { (&*picture, &now, 1.0 - t) } else { (&now, &*picture, t) }; // out: how far away the top one is
+        let mut all = moved(under, (out - 1.0) * area.width() / 3.0);
+        all.push(egui::epaint::ClippedShape::new(area, egui::Shape::rect_filled(area, 0.0, Color32::from_black_alpha(((1.0 - out) * 60.0) as u8))));
+        all.extend(moved(top, out * area.width()));
+        ctx.graphics_mut(|g| {
+            *g.entry(me) = Default::default();
+            let list = g.entry(layer);
+            while list.next_idx().0 < from.0 + all.len() { list.add(area, egui::Shape::Noop); }
+            for (i, shape) in all.into_iter().enumerate() { list.mutate_shape(egui::layers::ShapeIdx(from.0 + i), |s| *s = shape); }
+        });
+    }
+    *shown = Some((pane, now));
 }
 
 /// The member list on the right (the whole screen on a phone).
 fn member_panel(ui: &mut egui::Ui, id: &'static str, mobile: bool, open: bool, body: impl FnOnce(&mut egui::Ui)) {
-    let t = if mobile { open as u8 as f32 } else { ui.ctx().animate_bool_responsive(egui::Id::unique((id, "slide")), open) };
-    if t == 0.0 { return; }
+    let t = if mobile { f32::from(open) } else { spring(ui.ctx(), egui::Id::unique((id, "slide")), f32::from(open), SMOOTH) };
+    if t <= 0.0 && !open { return; }
     let width = if mobile { ui.available_width() } else { 240.0 };
     // it takes its room at once and only looks like it slides: narrowing the chat bit by bit would rewrap every message each frame
     ui.painter().rect_filled(ui.available_rect_before_wrap(), 0.0, MAIN);
     let from = ui.painter().add(egui::Shape::Noop);
     Panel::right(id).resizable(false).exact_size(width).frame(Frame::new().fill(SIDEBAR).inner_margin(Margin::symmetric(8, 16))).show(ui, body);
-    shift(ui, from, vec2((1.0 - t) * width, 0.0));
+    shift(ui, from, egui::emath::TSTransform::from_translation(vec2((1.0 - t) * width, 0.0)));
 }
 
 /// Three dots taking turns to hop, from `left` on (16 px wide): someone's typing.
@@ -3908,52 +4125,58 @@ fn talk_ring(ui: &egui::Ui, id: &str, c: egui::Pos2, radius: f32, since: Option<
     if t > 0.0 { ui.painter().circle_stroke(c, radius, Stroke::new(2.0, ONLINE.gamma_multiply(t))); }
 }
 
-/// The popups that grow into place and shrink away: name, layer, the corner they grow from, and the size they start at.
-/// The centred ones are dialogs: what they paint first, the dimmed window behind them, only fades.
-const OVERLAYS: [(&str, egui::Order, Align2, f32); 16] = {
+/// The popups that grow into place and go again: name, layer, whether it's a dialog (what it paints first, the dimmed window
+/// behind it, only fades), and the size it starts at. Below 1 it grows out of where it was opened and goes back there; above
+/// 1 it settles onto the window and only fades when it goes, as an iOS alert. Give a new one `.fade_in(false)` or `dialog`.
+const OVERLAYS: [(&str, egui::Order, bool, f32); 16] = {
     use egui::Order::{Foreground, Middle};
     [
-        ("msg-menu", Foreground, Align2::LEFT_TOP, 0.92), ("ctx-menu", Foreground, Align2::LEFT_TOP, 0.92), ("suggest", Foreground, Align2::LEFT_BOTTOM, 0.98),
-        ("picker", Middle, Align2::RIGHT_BOTTOM, 0.92), ("pins", Middle, Align2::RIGHT_TOP, 0.92), ("search", Middle, Align2::RIGHT_TOP, 0.92),
-        ("go-live", Middle, Align2::CENTER_TOP, 0.94), ("settings", Foreground, Align2::CENTER_CENTER, 1.04), // from larger: no gaps at the window's edges
-        ("too-big", Foreground, Align2::CENTER_CENTER, 0.92), ("delete-message", Foreground, Align2::CENTER_CENTER, 0.92),
-        ("join-server", Foreground, Align2::CENTER_CENTER, 0.92), ("invite-people", Foreground, Align2::CENTER_CENTER, 0.92),
-        ("server-settings", Foreground, Align2::CENTER_CENTER, 0.92), ("profile", Foreground, Align2::CENTER_CENTER, 0.92),
-        ("viewer", Foreground, Align2::CENTER_CENTER, 0.92), ("switcher", Foreground, Align2::CENTER_CENTER, 0.92),
+        ("msg-menu", Foreground, false, 0.6), ("ctx-menu", Foreground, false, 0.6), ("suggest", Foreground, false, 1.0),
+        ("picker", Middle, false, 0.7), ("pins", Middle, false, 0.7), ("search", Middle, false, 0.7), ("go-live", Middle, false, 0.8),
+        ("settings", Foreground, true, 1.06), ("too-big", Foreground, true, 1.12), ("delete-message", Foreground, true, 1.12),
+        ("join-server", Foreground, true, 1.12), ("invite-people", Foreground, true, 1.12), ("server-settings", Foreground, true, 1.12),
+        ("switcher", Foreground, true, 1.12), ("profile", Foreground, true, 0.6), ("viewer", Foreground, true, 0.5),
     ]
 };
 
-/// Grows the `OVERLAYS` as they open (egui fades them in), and once one is gone draws what it last showed, shrinking and
-/// fading. Only the picture: to the app and to clicks they open and close at once. Call it when they've all been drawn.
+/// One of the dialogs in `OVERLAYS`.
+fn dialog(name: &str) -> egui::Modal {
+    let id = egui::Id::unique(name);
+    egui::Modal::new(id).area(egui::Modal::default_area(id).fade_in(false))
+}
+
+/// Moves and fades the `OVERLAYS` as they open, and draws what each last showed while it goes. Only the picture: to the app
+/// and to clicks they open and close at once. Call it when they've all been drawn.
 fn overlay_motion(ctx: &egui::Context, ghosts: &mut HashMap<&'static str, Ghost>) {
-    let now = ctx.input(|i| i.time);
-    for (name, order, corner, start) in OVERLAYS {
+    for (name, order, dialog, start) in OVERLAYS {
         let id = egui::Id::unique(name);
         let layer = egui::LayerId::new(order, id);
-        let (size, from) = if let Some(shapes) = ctx.graphics(|g| g.get(layer).filter(|l| !l.is_empty()).cloned()) {
-            let area = egui::AreaState::load(ctx, id).unwrap_or_default();
-            let from = corner.pos_in_rect(&area.rect());
-            ghosts.insert(name, Ghost { shapes, from, closed: None });
-            (progress(ctx, area.last_became_visible_at.unwrap_or(now)), from)
-        } else {
-            let Some(g) = ghosts.get_mut(name) else { continue };
-            let left = 1.0 - progress(ctx, *g.closed.get_or_insert(now));
-            if left <= 0.0 { ghosts.remove(name); continue; }
-            let mut shapes = g.shapes.clone();
-            for i in 0..shapes.next_idx().0 {
-                shapes.mutate_shape(egui::layers::ShapeIdx(i), |s| egui::epaint::shape_transform::adjust_colors(&mut s.shape, move |c| *c = c.gamma_multiply(left)));
-            }
-            ctx.graphics_mut(|g| *g.entry(layer) = shapes);
-            (left, g.from)
-        };
-        let k = egui::lerp(start..=1.0, size);
-        if k == 1.0 { continue; }
-        let grow = egui::emath::TSTransform::new(from.to_vec2() * (1.0 - k), k);
-        ctx.graphics_mut(|g| {
-            let list = g.entry(layer);
-            let first = egui::layers::ShapeIdx((corner == Align2::CENTER_CENTER) as usize);
-            list.transform_after_rounding_range(first, list.next_idx(), grow);
-        });
+        let shown = ctx.graphics(|g| g.get(layer).filter(|l| !l.is_empty()).cloned());
+        let open = shown.is_some();
+        if let Some(shapes) = shown {
+            let from = ghosts.get(name).filter(|g| g.open).map_or_else(|| ctx.input(|i| i.pointer.interact_pos()), |g| g.from);
+            ghosts.insert(name, Ghost { shapes, from, open });
+        }
+        let Some(g) = ghosts.get_mut(name) else { continue };
+        g.open = open;
+        let feel = if !open { (0.25, 1.0) } else if start > 1.0 { (0.3, 1.0) } else { (0.34, 0.82) };
+        let t = spring_from(ctx, id.with("grown"), 0.0, f32::from(open), feel);
+        let seen = (if start < 1.0 { t * 1.6 } else { t }).clamp(0.0, 1.0); // one that grows is there well before it's done
+        if !open && seen < 0.004 { ghosts.remove(name); continue; }
+        if open && t == 1.0 { continue; }
+        let k = if start >= 1.0 && !open { 1.0 } else { egui::lerp(start..=1.0, t) };
+        let rect = egui::AreaState::load(ctx, id).unwrap_or_default().rect();
+        let from = match g.from { Some(p) if start < 1.0 => if dialog { p } else { rect.clamp(p) }, _ => rect.center() };
+        let mut shapes = g.shapes.clone();
+        for i in 0..shapes.next_idx().0 {
+            shapes.mutate_shape(egui::layers::ShapeIdx(i), |s| {
+                egui::epaint::shape_transform::adjust_colors(&mut s.shape, move |c| *c = c.gamma_multiply(seen));
+                if dialog && i == 0 { return; }
+                s.clip_rect = scaled(from, k).mul_rect(s.clip_rect);
+                s.transform_after_tessellation = scaled(from, k) * s.transform_after_tessellation;
+            });
+        }
+        ctx.graphics_mut(|g| *g.entry(layer) = shapes);
     }
 }
 
@@ -3992,7 +4215,7 @@ fn friends_row(ui: &mut egui::Ui, selected: bool, pending: usize) -> bool {
     ui.painter().circle_filled(c + vec2(0.0, -4.0), 4.5, color); // head
     ui.painter().rect_filled(Rect::from_center_size(c + vec2(0.0, 6.0), vec2(14.0, 7.0)), CornerRadius { nw: 6, ne: 6, sw: 1, se: 1 }, color); // shoulders
     ui.painter().text(rect.left_center() + vec2(52.0, 0.0), Align2::LEFT_CENTER, "Friends", FontId::proportional(16.0), color);
-    if pending > 0 { mention_badge(ui, rect.right_center() - vec2(18.0, 0.0), pending as u32, fill); }
+    mention_badge(ui, egui::Id::unique("pending"), rect.right_center() - vec2(18.0, 0.0), pending as u32, fill);
     resp.clicked()
 }
 
@@ -4022,11 +4245,14 @@ fn divider(ui: &mut egui::Ui) {
 /// Discord's on/off switch: green with the knob right when on, grey with it left when off.
 fn switch(ui: &mut egui::Ui, on: bool) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(40.0, 24.0), Sense::click());
-    let t = ui.ctx().animate_bool_responsive(resp.id, on);
+    let held = resp.is_pointer_button_down_on();
+    if held { ui.data_mut(|d| d.insert_temp(egui::Id::unique("own-press"), resp.id)); }
+    let t = spring(ui.ctx(), resp.id, f32::from(on), SNAPPY).clamp(0.0, 1.0);
+    let wide = 9.0 + 2.5 * spring(ui.ctx(), resp.id.with("held"), f32::from(held), (0.2, 1.0)); // the knob stretches under a finger
     let off = Color32::from_rgb(0x72, 0x76, 0x7d);
     ui.painter().rect_filled(rect, 12.0, off.lerp_to_gamma(Color32::from_rgb(0x23, 0xa5, 0x5a), t));
-    let x = egui::lerp(rect.left() + 12.0..=rect.right() - 12.0, t);
-    ui.painter().circle_filled(egui::pos2(x, rect.center().y), 9.0, Color32::WHITE);
+    let x = egui::lerp(rect.left() + 3.0 + wide..=rect.right() - 3.0 - wide, t);
+    ui.painter().rect_filled(Rect::from_center_size(egui::pos2(x, rect.center().y), vec2(wide * 2.0, 18.0)), 9.0, Color32::WHITE);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
@@ -4055,14 +4281,14 @@ fn radio_row(ui: &mut egui::Ui, selected: bool, label: &str) -> bool {
     resp.clicked()
 }
 
-/// A settings tab in the left column; Log Out is the red one.
-fn nav_item(ui: &mut egui::Ui, label: &str, selected: bool, danger: bool) -> bool {
+/// A settings tab in the left column (`thumb` draws what's behind the open one); Log Out is the red one.
+fn nav_item(ui: &mut egui::Ui, label: &str, selected: bool, danger: bool) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::click());
-    let (fill, lit) = row_glow(ui, resp.id, RAIL, selected, resp.hovered());
-    ui.painter().rect_filled(rect, 4.0, fill);
+    let (hot, lit) = (glow(ui, resp.id.with("hot"), resp.hovered() && !selected), glow(ui, resp.id, selected || resp.hovered()));
+    ui.painter().rect_filled(rect, 4.0, HOVER.gamma_multiply(hot));
     let color = if danger { DELETED } else { CHANNEL.lerp_to_gamma(TEXT, lit) };
     ui.painter().text(rect.left_center() + vec2(10.0, 0.0), Align2::LEFT_CENTER, label, FontId::proportional(16.0), color);
-    resp.clicked()
+    resp
 }
 
 fn input(text: &mut String, w: f32) -> TextEdit<'_> {
@@ -4347,7 +4573,9 @@ fn covered(ui: &mut egui::Ui, id: egui::Id, size: Vec2) -> bool {
 /// Scrolls to the message we jumped to (once: `since` is when that was) and tints it, through the shape kept behind it.
 fn light_up(ui: &mut egui::Ui, bg: egui::layers::ShapeIdx, rect: Rect, since: Option<std::time::Instant>) {
     if since.is_none() { ui.scroll_to_rect(rect, Some(egui::Align::Center)); }
-    ui.painter().set(bg, egui::Shape::rect_filled(rect.expand2(vec2(16.0, 2.0)), 0.0, ACCENT.linear_multiply(0.25)));
+    let left = since.map_or(1.0, |t| ((2.0 - t.elapsed().as_secs_f32()) / 0.8).clamp(0.0, 1.0)); // of its 2 seconds, the last bit fades
+    if left < 1.0 { ui.ctx().request_repaint(); }
+    ui.painter().set(bg, egui::Shape::rect_filled(rect.expand2(vec2(16.0, 2.0)), 0.0, ACCENT.linear_multiply(0.25 * left)));
 }
 
 const SPOILER: Color32 = Color32::from_rgb(0x1f, 0x20, 0x24);
@@ -4440,7 +4668,7 @@ fn snowflake(id: &str) -> u64 { id.parse().unwrap_or(0) }
 fn side_popup(ctx: &egui::Context, id: &str, title: &str, body: impl FnOnce(&mut egui::Ui)) -> bool {
     let mut close = false;
     let size = vec2(420.0_f32.min(ctx.content_rect().width() - 56.0), 460.0);
-    egui::Window::new(id).id(egui::Id::unique(id)).title_bar(false).resizable(false).collapsible(false)
+    egui::Window::new(id).id(egui::Id::unique(id)).fade_in(false).title_bar(false).resizable(false).collapsible(false)
         .anchor(Align2::RIGHT_TOP, vec2(-16.0, 56.0) /* just under the 48 px header */).fixed_size(size)
         .frame(Frame::new().fill(SIDEBAR).corner_radius(10).inner_margin(12).shadow(Shadow { offset: [0, 4], blur: 20, spread: 0, color: Color32::from_black_alpha(140) }))
         .show(ctx, |ui| {
@@ -4653,13 +4881,13 @@ fn status_label(status: &str) -> &'static str {
 fn paint_avatar(ui: &egui::Ui, rect: Rect, name: &str, url: &str, status: Option<&str>, bg: Color32) {
     let size = rect.width();
     let pic = egui::Image::new(url).corner_radius((size / 2.0) as u8);
-    if !url.is_empty() && matches!(pic.load_for_size(ui.ctx(), rect.size()), Ok(egui::load::TexturePoll::Ready { .. })) {
-        pic.paint_at(ui, rect);
-    } else {
-        ui.painter().circle_filled(rect.center(), size / 2.0, name_color(name).linear_multiply(0.85));
+    let t = faded(ui, &pic, url, rect.size());
+    if t < 1.0 {
+        ui.painter().circle_filled(rect.center(), size / 2.0, name_color(name).linear_multiply(0.85 * (1.0 - t)));
         let first: String = name.chars().take(1).flat_map(char::to_uppercase).collect();
-        ui.painter().text(rect.center(), Align2::CENTER_CENTER, first, FontId::proportional(size * 0.45), Color32::WHITE);
+        ui.painter().text(rect.center(), Align2::CENTER_CENTER, first, FontId::proportional(size * 0.45), Color32::WHITE.gamma_multiply(1.0 - t));
     }
+    if t > 0.0 { pic.tint(Color32::WHITE.gamma_multiply(t)).paint_at(ui, rect); }
     if let Some(st) = status {
         let r = (size * 0.16).max(4.0);
         let c = rect.right_bottom() - Vec2::splat(r * 0.9);
@@ -4754,7 +4982,7 @@ const MENU: Color32 = Color32::from_rgb(0x28, 0x29, 0x2e);
 
 /// Discord's right-click menus: a dark rounded card at `pos`, kept on screen.
 fn menu_card<R>(ctx: &egui::Context, id: &str, pos: egui::Pos2, body: impl FnOnce(&mut egui::Ui) -> R) -> egui::InnerResponse<R> {
-    egui::Area::new(egui::Id::unique(id)).fixed_pos(pos).order(egui::Order::Foreground).constrain(true).show(ctx, |ui| {
+    egui::Area::new(egui::Id::unique(id)).fade_in(false).fixed_pos(pos).order(egui::Order::Foreground).constrain(true).show(ctx, |ui| {
         Frame::new().fill(MENU).stroke(Stroke::new(1.0, BORDER)).corner_radius(8).inner_margin(6)
             .shadow(Shadow { offset: [0, 4], blur: 16, spread: 0, color: Color32::from_black_alpha(150) })
             .show(ui, |ui| { ui.set_width(200.0); ui.spacing_mut().item_spacing.y = 2.0; body(ui) }).inner
@@ -4965,7 +5193,10 @@ fn media_ui(ui: &mut egui::Ui, media: &Media, playing: Option<&voice::Playing>, 
         Media::Spoiler(inside) => return media_ui(ui, inside, playing, video, vid_vol, vid_drag, vid_drag_now), // opened
         Media::Image { url, full, w, h, link } => {
             let (dw, dh) = discord::fit(*w, *h);
-            let r = ui.add(egui::Image::new(url.as_str()).fit_to_exact_size(vec2(dw, dh)).corner_radius(6).sense(Sense::click()));
+            let pic = egui::Image::new(url.as_str()).fit_to_exact_size(vec2(dw, dh)).corner_radius(6).sense(Sense::click());
+            let (t, back) = (faded(ui, &pic, url, vec2(dw, dh)), ui.painter().add(egui::Shape::Noop));
+            let r = ui.add(if t > 0.0 { pic.tint(Color32::WHITE.gamma_multiply(t)) } else { pic }); // not here yet: a spinner
+            if t < 1.0 { ui.painter().set(back, egui::Shape::rect_filled(r.rect, 6.0, INPUT.gamma_multiply(1.0 - t))); }
             if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() { return Some(Action::View(full.clone(), link.clone())); }
         }
         Media::Video { thumb, src, w, h, link } => {
@@ -5413,15 +5644,20 @@ fn voice_badge(ui: &egui::Ui, rect: Rect, flags: discord::VoiceFlags, ring: Colo
     ui.painter().line_segment([c + vec2(-4.0, -4.0), c + vec2(4.0, 4.0)], Stroke::new(1.3, DELETED));
 }
 
-/// Discord's red mention count, centred on `at`, ringed in the background colour so it stands off the icon.
-fn mention_badge(ui: &egui::Ui, at: egui::Pos2, n: u32, ring: Color32) {
-    let text = if n > 99 { "99+".to_owned() } else { n.to_string() };
+/// Discord's red mention count, centred on `at`, ringed in the background colour so it stands off the icon. It pops up, and
+/// shrinks away once `n` is 0. `id`: whose it is.
+fn mention_badge(ui: &egui::Ui, id: egui::Id, at: egui::Pos2, n: u32, ring: Color32) {
+    let size = spring(ui.ctx(), id.with("badge"), f32::from(n > 0), if n > 0 { BOUNCY } else { (0.2, 1.0) });
+    if size <= 0.01 { return; }
+    let from = ui.painter().add(egui::Shape::Noop);
+    let text = match n { 0 => String::new(), 1..=99 => n.to_string(), _ => "99+".to_owned() };
     let p = ui.painter();
     let label = p.layout_no_wrap(text, FontId::proportional(11.0), Color32::WHITE);
     let r = Rect::from_center_size(at, vec2((label.size().x + 9.0).max(16.0), 16.0));
     p.rect_filled(r.expand(3.0), 11.0, ring);
     p.rect_filled(r, 8.0, DELETED);
     p.galley(r.center() - label.size() / 2.0, label, Color32::WHITE);
+    shift(ui, from, scaled(at, size));
 }
 
 /// Server icon (or initials) as a rounded square, with the pill marking the open server.
@@ -5430,19 +5666,19 @@ fn guild_icon(ui: &mut egui::Ui, g: &Guild, selected: bool, unread: bool, pings:
     const RADIUS: u8 = 12; // Discord's rounded squares
     let pic = egui::Image::new(g.icon.as_str()).corner_radius(RADIUS);
     let p = ui.painter();
-    if !g.icon.is_empty() && matches!(pic.load_for_size(ui.ctx(), rect.size()), Ok(egui::load::TexturePoll::Ready { .. })) {
-        pic.paint_at(ui, rect);
-    } else {
+    let t = faded(ui, &pic, &g.icon, rect.size());
+    if t < 1.0 {
         let fill = INPUT.lerp_to_gamma(ACCENT, glow(ui, resp.id, selected || resp.hovered()));
-        p.rect_filled(rect, RADIUS, fill);
-        p.text(rect.center(), Align2::CENTER_CENTER, initials(&g.name), FontId::proportional(15.0), TEXT);
+        p.rect_filled(rect, RADIUS, fill.gamma_multiply(1.0 - t));
+        p.text(rect.center(), Align2::CENTER_CENTER, initials(&g.name), FontId::proportional(15.0), TEXT.gamma_multiply(1.0 - t));
     }
+    if t > 0.0 { pic.tint(Color32::WHITE.gamma_multiply(t)).paint_at(ui, rect); }
     // the white pill on the rail's left edge: tall when open, half on hover, a dot for unread messages
-    let pill = ui.ctx().animate_value_with_time(resp.id, if selected { 40.0 } else if resp.hovered() { 20.0 } else if unread { 8.0 } else { 0.0 }, ui.style().animation_time * 0.6);
+    let pill = spring(ui.ctx(), egui::Id::unique(("pill", &g.id)), if selected { 40.0 } else if resp.hovered() { 20.0 } else if unread { 8.0 } else { 0.0 }, SNAPPY);
     if pill > 1.0 {
         p.rect_filled(Rect::from_center_size(egui::pos2(rect.left() - 20.0, rect.center().y), vec2(8.0, pill)), 4.0, Color32::WHITE);
     }
-    if pings > 0 { mention_badge(ui, rect.right_bottom() - vec2(4.0, 4.0), pings, RAIL); }
+    mention_badge(ui, egui::Id::unique(("server", &g.id)), rect.right_bottom() - vec2(4.0, 4.0), pings, RAIL);
     resp.on_hover_text(&g.name)
 }
 
@@ -5454,7 +5690,7 @@ fn category_row(ui: &mut egui::Ui, key: &str, name: &str, shut: bool) -> egui::R
     let id = egui::Id::unique(("category", key));
     let color = MUTED.lerp_to_gamma(TEXT, glow(ui, id, resp.hovered()));
     let c = egui::pos2(rect.left() + 8.0, rect.center().y);
-    let turn = egui::emath::Rot2::from_angle(ui.ctx().animate_bool_responsive(id, !shut) * std::f32::consts::FRAC_PI_2);
+    let turn = egui::emath::Rot2::from_angle(spring(ui.ctx(), id, f32::from(!shut), SNAPPY) * std::f32::consts::FRAC_PI_2);
     ui.painter().line([vec2(-1.5, -3.5), vec2(2.0, 0.0), vec2(-1.5, 3.5)].map(|v| c + turn * v).to_vec(), Stroke::new(1.6, color));
     ui.painter().text(egui::pos2(rect.left() + 16.0, rect.center().y), Align2::LEFT_CENTER, name.to_uppercase(), FontId::proportional(12.0), color);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -5486,7 +5722,8 @@ fn channel_row(ui: &mut egui::Ui, c: &discord::Channel, dm: bool, status: Option
     }
     let color = if unread { TEXT } else { CHANNEL.lerp_to_gamma(TEXT, lit) }; // unread: white and bold, as in Discord
     let mut right = rect.right() - 6.0;
-    if pings > 0 { mention_badge(ui, egui::pos2(right - 10.0, rect.center().y), pings, fill); right -= 28.0; }
+    mention_badge(ui, egui::Id::unique(("channel", &c.id)), egui::pos2(right - 10.0, rect.center().y), pings, fill);
+    if pings > 0 { right -= 28.0; }
     if let Some((n, live)) = call {
         let p = ui.painter();
         p.text(egui::pos2(right, rect.center().y), Align2::RIGHT_CENTER, format!("🔊 {n}"), FontId::proportional(12.0), ONLINE);
@@ -6217,17 +6454,79 @@ mod tests {
     }
 
     #[test]
+    fn springs_settle_and_turn_round_smoothly() {
+        for feel in [SMOOTH, SNAPPY, BOUNCY] {
+            let mut s = (0.0, 0.0);
+            for _ in 0..6 { s = spring_step(s, 1.0, feel, 1.0 / 60.0); }
+            // twice as many half frames: the same place
+            let mut half = (0.0, 0.0);
+            for _ in 0..12 { half = spring_step(half, 1.0, feel, 1.0 / 120.0); }
+            assert!((s.0 - half.0).abs() < 1e-3 && (s.1 - half.1).abs() < 0.02, "{s:?} {half:?}");
+            // called back on the way: no jump, and still moving on for a moment
+            let back = spring_step(s, 0.0, feel, 1.0 / 600.0);
+            assert!((back.0 - s.0).abs() < 0.02 && back.1 > 0.0, "{s:?} {back:?}");
+            for _ in 0..90 { s = spring_step(s, 0.0, feel, 1.0 / 60.0); assert!(s.0.abs() < 1.5); }
+            assert!(s.0.abs() < 1e-3 && s.1.abs() < 0.02, "{s:?}");
+        }
+        // Windows' animation effects off: there at once, nothing left moving
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        ctx.run_ui(Default::default(), |ui| {
+            let id = egui::Id::unique("x");
+            assert_eq!((spring(ui.ctx(), id, 0.0, SMOOTH), spring(ui.ctx(), id, 1.0, SMOOTH)), (0.0, 1.0));
+        }).textures_delta.clear();
+    }
+
+    /// A message that comes while the chat is at its end: the list is where it was, then glides up to its new place.
+    #[test]
+    fn new_messages_glide_in() {
+        let (mut app, _gw) = headless_app();
+        app.ctx.global_style_mut(|s| s.animation_time = 0.2);
+        app.guilds = vec![test_guild("@me", "Direct Messages", vec![]), test_guild("g1", "Server", vec![test_channel("c1", "# general", false)])];
+        (app.guild, app.channel) = (1, Some("c1".into()));
+        let msgs = (0..40).map(|i| test_msg(&format!("m{i}"), "c1", "200", "hello", false)).collect();
+        app.msgs.insert("c1".into(), msgs);
+        let by = |app: &App| app.ctx.data(|d| d.get_temp::<Spring>(egui::Id::unique(("glide", "c1")).with("by"))).map_or(0.0, |s| s.x);
+        for _ in 0..5 { headless_frame(&mut app, egui::RawInput::default()); }
+        assert_eq!((by(&app), app.more.fresh.is_none()), (0.0, true)); // opening a channel moves nothing
+        app.msgs.get_mut("c1").unwrap().push(test_msg("new", "c1", "201", "hi", false));
+        headless_frame(&mut app, egui::RawInput::default());
+        assert!(by(&app) > 20.0 && app.more.fresh.as_ref().is_some_and(|(id, _)| id == "new"), "{}", by(&app));
+        for _ in 0..60 { headless_frame(&mut app, egui::RawInput::default()); }
+        assert_eq!(by(&app), 0.0);
+    }
+
+    /// The phone layout: both screens show while one slides over the other, then only the new one is kept.
+    #[test]
+    fn phone_screens_slide_over_each_other() {
+        let (mut app, _gw) = headless_app();
+        app.ctx.global_style_mut(|s| s.animation_time = 0.2);
+        app.guilds = vec![test_guild("@me", "Direct Messages", vec![]), test_guild("g1", "Server", vec![test_channel("c1", "# general", false)])];
+        (app.guild, app.channel, app.pane) = (1, Some("c1".into()), Pane::List);
+        let phone = || egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 700.0))), ..Default::default() };
+        for _ in 0..3 { headless_frame(&mut app, phone()); }
+        assert!(app.more.left.is_none());
+        for pane in [Pane::Chat, Pane::List, Pane::Chat, Pane::Members] { // back, or on, before it's there
+            app.pane = pane;
+            for _ in 0..4 { headless_frame(&mut app, phone()); }
+            assert!(app.more.left.as_ref().is_some_and(|l| l.0 != pane) && app.more.shown.as_ref().is_some_and(|s| s.0 == pane));
+        }
+        for _ in 0..60 { headless_frame(&mut app, phone()); }
+        assert!(app.more.left.is_none());
+    }
+
+    #[test]
     fn closed_popups_fade_out() {
         let (mut app, _gw) = headless_app();
         app.ctx.global_style_mut(|s| s.animation_time = 0.2); // also where Windows has animations turned off
         app.guilds = vec![test_guild("@me", "Direct Messages", vec![])];
         app.show_settings = true;
         for _ in 0..3 { headless_frame(&mut app, egui::RawInput::default()); }
-        assert!(app.more.ghosts["settings"].closed.is_none());
+        assert!(app.more.ghosts["settings"].open);
         headless_frame(&mut app, press(Key::Escape));
         headless_frame(&mut app, egui::RawInput::default());
-        assert!(!app.show_settings && app.more.ghosts["settings"].closed.is_some());
-        for _ in 0..20 { headless_frame(&mut app, egui::RawInput::default()); } // a third of a second
+        assert!(!app.show_settings && !app.more.ghosts["settings"].open);
+        for _ in 0..30 { headless_frame(&mut app, egui::RawInput::default()); } // half a second
         assert!(app.more.ghosts.is_empty());
     }
 
